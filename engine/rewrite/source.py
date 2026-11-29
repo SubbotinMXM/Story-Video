@@ -157,25 +157,46 @@ def _subtitle_text(formats: list[dict]) -> str:
 
 
 def _whisper_text(url: str, language: str, cancel: CancelToken | None, progress: ProgressCb | None) -> str:
-    """Субтитров нет: скачать только звук и распознать локально."""
+    """Субтитров нет: скачать только звук и распознать локально. Звук не распознался (тишина, оборванный файл) —
+    ещё раз другим форматом, прежде чем сдаваться."""
     import yt_dlp
 
     from engine.slides.ffmpeg_util import find_ffmpeg
-    from engine.slides.whisper_timings import transcribe_words
+    from engine.slides.whisper_timings import WhisperError, transcribe_words
 
-    with tempfile.TemporaryDirectory() as tmp:
-        opts = {**_ydl_opts(), "skip_download": False, "format": "bestaudio/best",
-                "outtmpl": str(Path(tmp) / "audio.%(ext)s"), "ffmpeg_location": str(Path(find_ffmpeg()).parent)}
-        if progress:
-            progress(0.1, "Субтитров нет — скачиваю звук ролика для распознавания…")
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
-        audio = next(Path(tmp).glob("audio.*"), None)
-        if audio is None:
-            raise SourceError("Не скачал звук ролика")
-        res = transcribe_words(audio, language=language or "", cancel=cancel,
-                               on_progress=(lambda p, m: progress(0.15 + 0.35 * p, m)) if progress else None)
-        return _clean(res.text)
+    last: Exception | None = None
+    for n, fmt in enumerate(("bestaudio/best", "worstaudio/worst")):
+        with tempfile.TemporaryDirectory() as tmp:
+            opts = {**_ydl_opts(), "skip_download": False, "format": fmt,
+                    "outtmpl": str(Path(tmp) / "audio.%(ext)s"), "ffmpeg_location": str(Path(find_ffmpeg()).parent)}
+            if progress:
+                progress(0.1, "Субтитров нет — скачиваю звук ролика для распознавания…" if not n
+                         else "Звук не распознался — скачиваю другим форматом…")
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                if n:
+                    break
+                continue
+            audio = next(Path(tmp).glob("audio.*"), None)
+            if audio is None:
+                last = SourceError("Не скачал звук ролика")
+                continue
+            try:
+                res = transcribe_words(audio, language=language or "", cancel=cancel,
+                                       on_progress=(lambda p, m: progress(0.15 + 0.35 * p, m)) if progress else None)
+            except WhisperError as exc:
+                log(f"Распознавание звука ролика не удалось ({str(exc)[:200]})")
+                last = exc
+                continue
+            return _clean(res.text)
+    if isinstance(last, WhisperError):
+        raise SourceError(f"В ролике не нашлось речи для распознавания — {last}") from last
+    if isinstance(last, SourceError):
+        raise last
+    raise last if last is not None else SourceError("Не скачал звук ролика")  # сетевые сбои — как раньше, на повтор
 
 
 def fetch_source(url: str, *, cancel: CancelToken | None = None, progress: ProgressCb | None = None) -> Source:

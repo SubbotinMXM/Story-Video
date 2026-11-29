@@ -245,15 +245,15 @@ class ShortfallEndpointTests(unittest.TestCase):
             return TestClient(app_mod.app).post("/api/rewrite/channels", json={"channels": list(per_channel), "count": count, "params": {}})
 
     def test_fewer_found_than_asked_says_so(self) -> None:
-        r = self.call({"https://y/@A": ["a1", "a2"]}, 5)
+        r = self.call({"https://www.youtube.com/@A": ["a1", "a2"]}, 5)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(len(r.json()["jobs"]), 2)
         self.assertIn("2 из 5", r.json()["notes"][0])
 
     def test_enough_means_no_note_and_nothing_left_is_an_error(self) -> None:
-        ok = self.call({"https://y/@A": ["a1", "a2", "a3"], "https://y/@B": ["b1", "b2"]}, 4)
+        ok = self.call({"https://www.youtube.com/@A": ["a1", "a2", "a3"], "https://www.youtube.com/@B": ["b1", "b2"]}, 4)
         self.assertEqual((len(ok.json()["jobs"]), ok.json()["notes"]), (4, []))
-        empty = self.call({"https://y/@A": []}, 3)
+        empty = self.call({"https://www.youtube.com/@A": []}, 3)
         self.assertEqual(empty.status_code, 400)
         self.assertIn("брать больше нечего", empty.json()["detail"])
 

@@ -333,6 +333,8 @@ def sync(api_key: str, url: str, *, profile_ids: list[str] | None = None, cancel
         raise AnalyticsError("нет каналов: в «Выкладке» нажми «Синхронизировать с AdsPower» и «Обновить каналы»")
     ok: list[str] = []
     failed: list[str] = []
+    read_ok: set[str] = set()
+    failed_ids: dict[str, str] = {}
     added: list[str] = []
     total = 0
 
@@ -349,11 +351,21 @@ def sync(api_key: str, url: str, *, profile_ids: list[str] | None = None, cancel
 
         def keep(st: Stats, p=p, state=state, tick=tick) -> None:
             nonlocal total
+            state["done"] += 1
+            if st.error and st.channel_id in read_ok:
+                # один канал виден из двух профилей: из одного уже прочитан — сбой второго (не вошли, лаг) не в счёт
+                return
             st.profile_id, st.profile = p.id, p.label()
             st.synced_at = time.time()
             save_one(st)
-            (failed if st.error else ok).append(f"{st.name}: {st.error}" if st.error else st.name)
-            state["done"] += 1
+            if st.error:
+                failed.append(f"{st.name}: {st.error}")
+                failed_ids[st.channel_id] = failed[-1]
+            else:
+                read_ok.add(st.channel_id)
+                ok.append(st.name)
+                if st.channel_id in failed_ids:  # раньше из другого профиля не вышло, теперь прочитан
+                    failed.remove(failed_ids.pop(st.channel_id))
             total += 1
             count = max(1, len(state["channels"]))
             tick(f"Аналитика: {p.label()} — {state['done']} из {count}, {st.name}", 0.2 + 0.8 * state["done"] / count)

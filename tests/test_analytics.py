@@ -309,6 +309,57 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(seen[-1], 1.0)
         self.assertEqual(an.load()["UCa"].profile, "№1 Один")
 
+    def test_channel_in_two_profiles_failure_of_second_does_not_count(self) -> None:
+        """Один канал виден из двух профилей (как «Точки на карте» в №6 и №14): прочитан из первого — сбой второго
+        (там не выполнен вход) не затирает удачное чтение и не попадает в «не обновлён»."""
+        registry.save({
+            "p1": registry.ProfileEntry("p1", "1", "Один", channels=[registry.Channel("UCa", "A", "@a")]),
+            "p2": registry.ProfileEntry("p2", "2", "Два", channels=[registry.Channel("UCa", "A", "@a")]),
+        })
+        opened = []
+
+        def in_profile(key, url, pid, work, *, headless, timeout, what, again, cancel=None):
+            opened.append(pid)
+            return work("ws://x", mock.Mock())
+
+        def collect(cdp, channels, *, cancel=None, on_channel=None, pulse=None):
+            for ch in channels:
+                if opened[-1] == "p2":
+                    on_channel(an.Stats(ch.id, ch.name, ch.handle, error="в профиле не выполнен вход в Google"))
+                else:
+                    on_channel(an.Stats(ch.id, ch.name, ch.handle, subscribers=5))
+
+        with mock.patch("engine.publish.scan.in_profile", in_profile), mock.patch.object(an, "collect", collect):
+            out = an.sync("k", "u", discover=False)
+        self.assertEqual(opened, ["p1", "p2"])
+        self.assertEqual(out["failed"], [])
+        self.assertEqual(out["ok"], ["A"])
+        self.assertEqual(an.load()["UCa"].subscribers, 5)
+        self.assertFalse(an.load()["UCa"].error)
+
+    def test_channel_failed_in_first_profile_then_read_in_second_is_not_failed(self) -> None:
+        registry.save({
+            "p1": registry.ProfileEntry("p1", "1", "Один", channels=[registry.Channel("UCa", "A", "@a")]),
+            "p2": registry.ProfileEntry("p2", "2", "Два", channels=[registry.Channel("UCa", "A", "@a")]),
+        })
+        opened = []
+
+        def in_profile(key, url, pid, work, *, headless, timeout, what, again, cancel=None):
+            opened.append(pid)
+            return work("ws://x", mock.Mock())
+
+        def collect(cdp, channels, *, cancel=None, on_channel=None, pulse=None):
+            for ch in channels:
+                if opened[-1] == "p1":
+                    on_channel(an.Stats(ch.id, ch.name, ch.handle, error="не вошли"))
+                else:
+                    on_channel(an.Stats(ch.id, ch.name, ch.handle, subscribers=9))
+
+        with mock.patch("engine.publish.scan.in_profile", in_profile), mock.patch.object(an, "collect", collect):
+            out = an.sync("k", "u", discover=False)
+        self.assertEqual(out["failed"], [])
+        self.assertFalse(an.load()["UCa"].error)
+
     def test_no_channels(self) -> None:
         registry.save({})
         with self.assertRaises(an.AnalyticsError):

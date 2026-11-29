@@ -160,63 +160,89 @@ def _transcribe_words(
     if on_progress:
         on_progress(0.15, f"Whisper: распознаю ({model_size}, lang={lang or 'auto'})…")
 
-    try:
-        segments_gen, info = model.transcribe(
-            samples,
-            language=lang,
-            word_timestamps=True,
-            vad_filter=True,
-            beam_size=5,
-        )
-    except CancelledError:
-        raise
-    except Exception as exc:
-        raise WhisperError(f"Whisper transcribe failed: {exc}") from exc
+    sound_sec = len(samples) / 16000.0
+    peak = float(np.abs(samples).max()) if len(samples) else 0.0
+    if peak < 0.003:
+        raise WhisperError(
+            f"В аудио тишина (длина {sound_sec:.0f} с, громкость почти нулевая) — распознавать нечего. "
+            "Если это звук скачанного ролика — он не скачался нормально, запусти ещё раз.")
 
-    duration = float(getattr(info, "duration", 0.0) or 0.0)
-    detected = str(getattr(info, "language", lang or "") or lang or "")
-    if lang is None and on_progress:
-        prob = float(getattr(info, "language_probability", 0.0) or 0.0)
-        on_progress(0.16, f"Whisper: язык определён — {detected} ({prob:.0%})")
-    words: list[WordTiming] = []
-    text_parts: list[str] = []
-
-    # Итерация генератора — тут идёт реальная работа
-    last_pct = 0.15
-    for segment in segments_gen:
-        if cancel is not None:
-            cancel.check()
-        seg_text = (segment.text or "").strip()
-        if seg_text:
-            text_parts.append(seg_text)
-        seg_words = getattr(segment, "words", None) or []
-        for w in seg_words:
-            token = (getattr(w, "word", None) or "").strip()
-            if not token:
-                continue
-            words.append(
-                WordTiming(
-                    word=token,
-                    start=float(w.start or 0.0),
-                    end=float(w.end or 0.0),
-                    probability=float(getattr(w, "probability", 0.0) or 0.0),
-                )
+    def attempt(use_lang: str | None, vad: bool, base: float) -> tuple[list[WordTiming], list[str], float, str]:
+        try:
+            segments_gen, info = model.transcribe(
+                samples,
+                language=use_lang,
+                word_timestamps=True,
+                vad_filter=vad,
+                beam_size=5,
             )
-        if duration > 0 and on_progress:
-            end = float(getattr(segment, "end", 0.0) or 0.0)
-            pct = 0.15 + 0.80 * min(1.0, end / duration)
-            if pct - last_pct >= 0.02:
-                last_pct = pct
-                on_progress(
-                    pct, f"Whisper: {end:.0f}/{duration:.0f}с, слов: {len(words)}"
+        except CancelledError:
+            raise
+        except Exception as exc:
+            raise WhisperError(f"Whisper transcribe failed: {exc}") from exc
+
+        duration = float(getattr(info, "duration", 0.0) or 0.0)
+        detected = str(getattr(info, "language", use_lang or "") or use_lang or "")
+        if use_lang is None and on_progress:
+            prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            on_progress(base + 0.01, f"Whisper: язык определён — {detected} ({prob:.0%})")
+        words: list[WordTiming] = []
+        text_parts: list[str] = []
+
+        # Итерация генератора — тут идёт реальная работа
+        last_pct = base
+        for segment in segments_gen:
+            if cancel is not None:
+                cancel.check()
+            seg_text = (segment.text or "").strip()
+            if seg_text:
+                text_parts.append(seg_text)
+            seg_words = getattr(segment, "words", None) or []
+            for w in seg_words:
+                token = (getattr(w, "word", None) or "").strip()
+                if not token:
+                    continue
+                words.append(
+                    WordTiming(
+                        word=token,
+                        start=float(w.start or 0.0),
+                        end=float(w.end or 0.0),
+                        probability=float(getattr(w, "probability", 0.0) or 0.0),
+                    )
                 )
+            if duration > 0 and on_progress:
+                end = float(getattr(segment, "end", 0.0) or 0.0)
+                pct = base + (0.95 - base) * min(1.0, end / duration)
+                if pct - last_pct >= 0.02:
+                    last_pct = pct
+                    on_progress(
+                        pct, f"Whisper: {end:.0f}/{duration:.0f}с, слов: {len(words)}"
+                    )
+        return words, text_parts, duration, detected
+
+    # Подстраховка: пусто — значит либо фильтр тишины (VAD) вырезал всё (музыка, тихий голос, шум),
+    # либо язык задан неверно. Пробуем без VAD, потом с автоопределением языка — прежде чем сдаваться.
+    tries: list[tuple[str | None, bool, str]] = [(lang, True, "")]
+    tries.append((lang, False, "без фильтра тишины"))
+    if lang:
+        tries.append((None, False, "язык определяю сам"))
+    words, text_parts, duration, detected = [], [], 0.0, lang or ""
+    for n, (use_lang, vad, why) in enumerate(tries):
+        if n:
+            log(f"Whisper: слов нет — повторяю {why}")
+            if on_progress:
+                on_progress(0.2, f"Whisper: слов нет — повторяю {why}…")
+        words, text_parts, duration, detected = attempt(use_lang, vad, 0.15 if not n else 0.2)
+        if words:
+            break
 
     if on_progress:
         on_progress(0.97, f"Whisper: готово, слов={len(words)}")
 
     if not words:
         raise WhisperError(
-            "Whisper не вернул ни одного слова. Проверь аудио и язык ролика."
+            f"Whisper не нашёл речи (аудио {sound_sec:.0f} с, громкость {peak:.2f}, язык {lang or 'авто'}; "
+            "пробовал без фильтра тишины и с автоопределением языка). Вероятно, в ролике музыка или нет голоса."
         )
 
     return TimingsResult(

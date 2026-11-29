@@ -84,8 +84,8 @@ def require_ready(what: str = "Загрузка") -> None:
         raise StudioError(f"{what}: {NOT_READY}")
 
 
-@dataclass(frozen=True)
-class UploadJob:
+@dataclass
+class UploadJob:  # не frozen: после создания плейлиста на пустом канале playlist_hint уточняется в ходе загрузки
     file: Path
     title: str
     description: str
@@ -596,6 +596,13 @@ def scan_channels(cdp_url: str, *, cancel: CancelToken | None = None, pulse=None
                 cancel.check()
             step_(0.05 + 0.02 * authuser, f"Поиск каналов: аккаунт Google {authuser + 1} — список его каналов")
             items = _switcher_items(page, authuser)
+            for again in range(2 if authuser == 0 else 0):
+                if items:
+                    break
+                # у профиля, где вход выполнен, первый аккаунт есть всегда: пустой список — лаг прокси, не «каналов нет»
+                log(f"Поиск каналов: список аккаунтов не открылся (лаг сети) — повторяю ({again + 1}/2)")
+                page.wait_for_timeout(8000 * (again + 1))
+                items = _switcher_items(page, authuser)
             gaia = next((i["gaia"] for i in items if i["gaia"]), "") or f"#{authuser}"
             if not items or gaia in seen_accounts:
                 break  # аккаунтов больше нет: Google вернул уже виденный

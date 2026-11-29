@@ -1678,6 +1678,31 @@ class RenamedChannelTest(unittest.TestCase):
         self.assertEqual((p.number, p.name, p.group), ("5", "Новое имя", "Б"))
         self.assertEqual([c.id for c in p.channels], ["UCx"], "каналы профиля при этом не теряются")
 
+    def test_scan_retries_when_account_list_empty_from_lag(self) -> None:
+        """Лаг прокси: список аккаунтов не открылся с первого раза — повтор, а не «каналов в профиле нет»."""
+        calls = []
+
+        def items(page, au):
+            calls.append(au)
+            if au == 0 and calls.count(0) < 2:
+                return []  # первая попытка — страница не загрузилась
+            return [{"name": "К", "handle": "@k", "gaia": "g0", "selected": True}] if au == 0 else []
+
+        page = mock.MagicMock()
+        cm = mock.MagicMock()
+        cm.__enter__.return_value = page
+        with mock.patch.object(youtube, "studio_page", lambda url: cm), \
+             mock.patch.object(youtube, "_switcher_items", items), \
+             mock.patch.object(youtube, "channel_id", lambda p, h: "UCk"), \
+             mock.patch("engine.publish.studio_kit.switch_to", lambda *a, **k: None, create=True), \
+             mock.patch.object(youtube, "switch_to", lambda *a, **k: None), \
+             mock.patch.object(youtube, "_playlists", lambda p, c: []), \
+             mock.patch.object(youtube, "_last_date", lambda p, c: ""), \
+             mock.patch.object(youtube, "_titles_language", lambda p: "ru"):
+            found = youtube.scan_channels("ws://x")
+        self.assertEqual([c.id for c in found], ["UCk"])
+        self.assertGreaterEqual(calls.count(0), 2)
+
     def test_switch_finds_renamed_channel_by_id(self) -> None:
         registry.sync([Profile(id="p1", number="1", name="Первый", group_name="")])
         ch = registry.Channel(id="UCx", name="Старое", handle="@old", authuser=0)
@@ -2006,3 +2031,14 @@ class ThumbLimitTest(unittest.TestCase):
             youtube._raise_if_thumb_limit(self._page([self.RU]))
         self.assertGreater(cm.exception.retry_at, __import__("time").time() + 23 * 3600)
         self.assertIsInstance(cm.exception, youtube.UploadLimit, "шаг Studio пропускает его как есть")
+
+
+class UploadJobMutableTests(unittest.TestCase):
+    def test_playlist_hint_can_be_set_after_creating_playlist(self) -> None:
+        """Канал без плейлистов: «Для вас» создаётся прямо в окне загрузки, имя дописывается в задачу.
+        (Раньше UploadJob был frozen — шаг «плейлист» падал с «cannot assign to field».)"""
+        job = youtube.UploadJob(file=Path("/x.mp4"), title="Т", description="Д", thumbnail=None,
+                                publish_at=datetime(2026, 12, 1, 19, 0), playlist_hint=[], coauthors=[],
+                                new_playlist="Для вас")
+        job.playlist_hint = ["Для вас"]
+        self.assertEqual(job.playlist_hint, ["Для вас"])

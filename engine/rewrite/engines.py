@@ -362,9 +362,56 @@ def note_limit(engine: str, exc: "RewriteError") -> None:
 def sub_ready(engine: str) -> bool:
     """Подписка готова к запросу: установлена и выполнен вход (быстро, без запроса к модели)."""
     try:
-        return bool((codex_status() if engine == "codex" else claude_account()).get("logged_in"))
+        return bool((codex_status() if engine == "codex" else claude_account()).get("logged_in")) and not plan_problem(engine)
     except Exception:  # noqa: BLE001
         return False
+
+
+FREE_PLANS = frozenset({"free", "guest", "anonymous"})
+_PLAN_TTL = 600.0
+_plan_cache: dict[str, tuple[float, str]] = {}
+
+
+def _plan_of(engine: str) -> dict:
+    return codex_account() if engine == "codex" else claude_account()
+
+
+def plan_problem(engine: str, *, force: bool = False) -> str:
+    """Проверка тарифа ДО рерайта: аккаунт на бесплатном тарифе (free) — лимиты крошечные, рассказ оборвётся.
+    → предупреждение (пусто — всё хорошо или не проверить: тогда не мешаем). Ответ помнится 10 минут.
+    Claude: тариф спрашивается у самой программы (claude auth status) — всегда свежий. Codex: тариф записан в токене входа,
+    а токен обновляется только при работе — «free» из старого токена перепроверяем настоящим коротким запросом
+    (он заодно обновляет токен), чтобы не остановить работу из-за только что оплаченной подписки."""
+    import time as _t
+
+    if engine not in ("claude_code", "codex") or os.environ.get("STORY_VIDEO_SUBS_OFF"):
+        return ""
+    now = _t.time()
+    hit = _plan_cache.get(engine)
+    if hit and not force and now - hit[0] < _PLAN_TTL:
+        return hit[1]
+    msg = ""
+    try:
+        if (claude_binary() if engine == "claude_code" else codex_binary()) is not None:
+            acct = _plan_of(engine)
+            plan = str(acct.get("plan") or "").lower()
+            if plan in FREE_PLANS and engine == "codex" and acct.get("email"):
+                try:  # токен мог устареть: настоящий короткий запрос обновит его, потом читаем тариф заново
+                    run_codex("Ответь одним словом: ok", timeout=60)
+                except Exception:  # noqa: BLE001 — не получилось (лимит free, сеть) — решает тариф из токена
+                    pass
+                acct = _plan_of(engine)
+                plan = str(acct.get("plan") or "").lower()
+            if plan in FREE_PLANS:
+                name = SUB_ENGINES.get(engine, engine)
+                who = f" ({acct['email']})" if acct.get("email") else ""
+                msg = (f"{name}: аккаунт{who} на бесплатном тарифе — лимитов не хватит на рассказ, текст оборвётся. "
+                       f"Оформи платную подписку {'ChatGPT (Plus или выше)' if engine == 'codex' else 'Claude (Pro или выше)'}, "
+                       "либо выбери другую нейросеть: «Исходник → Чем переписывать» или Настройки → Переписывание.")
+    except Exception:  # noqa: BLE001 — проверка не удалась: рерайту не мешаем
+        msg = ""
+    _plan_cache[engine] = (now, msg)
+    return msg
 
 
 def claude_account() -> dict:

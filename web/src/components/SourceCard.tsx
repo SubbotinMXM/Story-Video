@@ -2,6 +2,7 @@ import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import { AudioLines, FilePlus2, FileText, Link2, Play, Plus, Trash2, Tv, Upload } from "lucide-react";
 import { api, type ChannelStat, type JobIn } from "../lib/api";
 import { useJobs, useLoadedSettings, useToasts } from "../lib/store";
+import { checkLinks, linksOnly } from "../lib/sourceInput";
 import { Button, Card, Field, NumberInput, PathInput, Select, TextInput, Textarea, Toggle } from "./ui";
 
 export type Section = "broll" | "slides";
@@ -56,11 +57,17 @@ export function useSource(section: Section) {
   };
 
   const channelText = settings.rewrite_channels?.[section] ?? "";
-  const channelUrls = channelText.split(/[\s,]+/).map((s) => s.trim()).filter((s) => /youtube\.com|^@/.test(s));
+  // поля не путаются: в каждое — только своё; чужое слово/ссылка = ошибка и «Пуск» закрыт (а не молчаливый запуск не того)
+  const channelCheck = checkLinks(channelText, "channel");
+  const channelUrls = channelCheck.error ? [] : channelCheck.good;
   const perChannel = settings.rewrite_channels_count || 5;
-  const linkUrls = [...new Set(links.split(/[\s,]+/).map((s) => s.trim()).filter((s) => /^https?:\/\//.test(s)))];
+  const linkCheck = checkLinks(links, "video");
+  const linkUrls = linkCheck.error ? [] : [...new Set(linkCheck.good.map((u) => (/^https?:\/\//i.test(u) ? u : `https://${u}`)))];
   const filledTexts = texts.filter((t) => t.text.trim());
   const filledAudios = audios.filter((a) => a.path.trim());
+  const TEXT_IS_LINKS = "Это ссылки, а не текст рассказа. Ссылки на ролики и каналы вставляют в свои варианты «Исходника».";
+  const textProblem = kind === "text" && filledTexts.some((t) => linksOnly(t.text)) ? TEXT_IS_LINKS : "";
+  const problem = kind === "links" ? linkCheck.error : kind === "channels" ? channelCheck.error : textProblem;
 
   useEffect(() => {
     if (kind === "channels") void api.rewriteChannelStats().then((r) => setStats(r.channels)).catch(() => undefined);
@@ -75,7 +82,7 @@ export function useSource(section: Section) {
   const rewriting = kind === "links" || kind === "channels" || (kind === "text" && rewriteText);
 
   const count =
-    kind === "text" ? filledTexts.length : kind === "audio" ? filledAudios.length : kind === "links" ? linkUrls.length : channelUrls.length ? perChannel : 0;
+    problem ? 0 : kind === "text" ? filledTexts.length : kind === "audio" ? filledAudios.length : kind === "links" ? linkUrls.length : channelUrls.length ? perChannel : 0;
 
   // ---------- тексты ----------
   const addTexts = (list: { text: string; name: string | null }[]) => {
@@ -171,7 +178,9 @@ export function useSource(section: Section) {
               onChange={(v) => setTexts((prev) => prev.map((x) => (x.id === t.id ? { ...x, text: v } : x)))}
               rows={texts.length > 1 ? 4 : 7}
               placeholder={rewriteText ? "Вставь текст или расшифровку с таймкодами — программа их уберёт…" : "Вставь текст рассказа…"}
+              invalid={linksOnly(t.text)}
             />
+            {linksOnly(t.text) && <div className="field-error">{TEXT_IS_LINKS}</div>}
           </div>
         ))}
         {over && (
@@ -224,20 +233,23 @@ export function useSource(section: Section) {
     ) : kind === "links" ? (
       <Field
         label="Ссылки на ролики YouTube"
+        error={linkCheck.error}
         hint={linkUrls.length > 1 ? `Роликов: ${linkUrls.length} — каждый пройдёт полный цикл по очереди` : "По одной в строке: каждая пройдёт полный цикл по очереди. Уже переписанный ролик — программа спросит."}
       >
-        <Textarea value={links} onChange={setLinks} rows={4} placeholder={"https://www.youtube.com/watch?v=…\nhttps://www.youtube.com/watch?v=…"} />
+        <Textarea value={links} onChange={setLinks} rows={4} invalid={!!linkCheck.error} placeholder={"https://www.youtube.com/watch?v=…\nhttps://www.youtube.com/watch?v=…"} />
       </Field>
     ) : (
       <div className="stack">
         <Field
           label="Каналы конкурентов"
+          error={channelCheck.error}
           hint="По одному в строке: youtube.com/@имя или youtube.com/channel/UC… Берутся самые залетевшие ролики со всех каналов вместе: скорость просмотров × отрыв от обычного уровня своего канала (200 тыс. за 2 дня сильнее 300 тыс. за месяц; старые ролики — тоже по скорости). Shorts, трансляции и короткие пропускаются. Уже переписанные не берутся."
         >
           <Textarea
             value={channelText}
             onChange={(v) => update({ rewrite_channels: { ...(settings.rewrite_channels || {}), [section]: v } })}
             rows={3}
+            invalid={!!channelCheck.error}
             placeholder={"https://www.youtube.com/@канал1\nhttps://www.youtube.com/@канал2"}
           />
         </Field>
@@ -345,7 +357,7 @@ export function useSource(section: Section) {
     publishOn ? `выкладка на ${publishTo} канал(а/ов)` : "без выкладки",
   ];
   const howMany = kind === "channels" ? `${count} ${count === 1 ? "ролик" : "роликов"} (по очереди с ${channelUrls.length} ${channelUrls.length === 1 ? "канала" : "каналов"})` : `роликов: ${count}`;
-  const plan = count === 0 ? empty : `${howMany} · ${steps.join(" → ")}`;
+  const plan = problem ? "Исправь поле выше — Пуск закрыт" : count === 0 ? empty : `${howMany} · ${steps.join(" → ")}`;
 
   const bar = (
     <div className="action-bar">

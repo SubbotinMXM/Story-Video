@@ -162,12 +162,14 @@ export function Field({
   children,
   htmlFor,
   span,
+  error,
 }: {
   label?: ReactNode;
   hint?: ReactNode;
   children: ReactNode;
   htmlFor?: string;
   span?: boolean;
+  error?: ReactNode;
 }) {
   return (
     <div className={`field ${span ? "span-all" : ""}`}>
@@ -177,7 +179,7 @@ export function Field({
         </label>
       )}
       {children}
-      {hint && <div className="field-hint">{hint}</div>}
+      {error ? <div className="field-error">{error}</div> : hint && <div className="field-hint">{hint}</div>}
     </div>
   );
 }
@@ -227,10 +229,11 @@ export function Textarea({
   placeholder,
   rows = 6,
   mono,
-}: InputProps & { rows?: number }) {
+  invalid,
+}: InputProps & { rows?: number; invalid?: boolean }) {
   return (
     <textarea
-      className={`input textarea ${mono ? "mono" : ""}`}
+      className={`input textarea ${mono ? "mono" : ""} ${invalid ? "invalid" : ""}`}
       value={value}
       rows={rows}
       placeholder={placeholder}

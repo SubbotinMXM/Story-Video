@@ -472,6 +472,13 @@ code {
   font-size: 12px;
   color: var(--text-3);
 }
+.field-error {
+  font-size: 12px;
+  color: var(--bad);
+}
+.input.invalid {
+  border-color: var(--bad);
+}
 
 .input {
   width: 100%;

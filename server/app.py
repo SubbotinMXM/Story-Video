@@ -630,9 +630,14 @@ def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
     from engine.rewrite.channels import ChannelError, pick, spread
     from engine.slides.stocks_base import parse_keys
 
+    from engine.rewrite.inputs import check_links
+
     urls = [u.strip() for u in body.channels if u.strip()]
     if not urls:
         raise HTTPException(400, "Укажи хотя бы один канал")
+    urls, why = check_links("\n".join(urls), "channel")
+    if why:
+        raise HTTPException(400, why)
     count = max(1, min(50, int(body.count or 1)))
     cfg = load_config()
     keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
@@ -705,7 +710,9 @@ def _template_view(tpl: dict[str, Any]) -> dict[str, Any]:
 
 def _competitor_links(text: str) -> list[str]:
     """Каналы конкурентов из поля «Ссылки на каналы» (как в интерфейсе: через пробел/запятую/строку)."""
-    return [u for u in (x.strip() for x in re.split(r"[\s,]+", text or "")) if u and re.search(r"youtube\.com|^@", u)]
+    from engine.rewrite.inputs import classify, tokens
+
+    return [u for u in tokens(text) if classify(u) == "channel"]  # ролики, плейлисты и слова текста — не каналы
 
 
 @app.get("/api/templates")
@@ -902,7 +909,19 @@ def _job_states() -> dict[str, str]:
 def add_jobs(items: list[JobIn]) -> list[dict[str, Any]]:
     # ролик по ссылке уже переписывался — спросить (409); «всё равно переписать» — params.force
     from engine.rewrite.channels import duplicates, video_id
+    from engine.rewrite.inputs import check_links, links_only
 
+    for i in items:  # поля «Исходник» не путаются: ссылка — только ссылка на ролик, текст — только текст
+        if i.kind not in ("rewrite", "broll", "slides_full"):
+            continue
+        url, text = str(i.params.get("url") or "").strip(), str(i.params.get("text") or "")
+        if url and text.strip():
+            raise HTTPException(400, "В одной задаче и ссылка, и текст — нужно что-то одно")
+        if i.kind == "rewrite" and url and (check_links(url, "video")[1] or len(url.split()) > 1):
+            raise HTTPException(400, check_links(url, "video")[1] or "Вставь одну ссылку на ролик")
+        if text.strip() and links_only(text):
+            raise HTTPException(400, "Вместо текста — ссылки. Ссылки на ролики и каналы вставляют в свои варианты "
+                                     "«Исходника»; в «Текст» — сам рассказ.")
     urls = [str(i.params.get("url") or "") for i in items if i.kind == "rewrite" and not i.params.get("force")]
     dups = duplicates([u for u in urls if u], _job_states())
     seen: dict[str, str] = {}

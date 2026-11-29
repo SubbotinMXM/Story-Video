@@ -1576,6 +1576,10 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     _need_tts(cfg, None)
     if engine == "llm" and not _llm_opt(cfg):
         raise ValueError("Нет ключа встроенной нейросети (Настройки → LLM) — или выбери Claude / Codex через подписку")
+    from engine.rewrite.engines import plan_problem
+
+    if why := plan_problem(engine):  # бесплатный тариф: останавливаем до рерайта, а не на половине текста
+        raise ValueError(why)
     # призывы — только тексты из полей раздела (вставляются при сборке ролика), нейросеть своих не пишет
     prompt_text = str(prompt["text"]) + NO_CTA
     req = RewriteRequest(
@@ -1589,6 +1593,8 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
         from engine.slides.paths import DESKTOP
 
+        if why := plan_problem(engine):  # задача могла ждать в очереди: тариф проверяем заново перед самим рерайтом
+            raise ValueError(why)
         out = rewrite_video(req, cancel=cancel, progress=progress)
         if out.source.origin != "text":  # ролик переписан — с канала конкурента повторно не возьмётся
             from engine.rewrite.channels import mark_done
