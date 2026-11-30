@@ -30,7 +30,9 @@ class PromptTests(unittest.TestCase):
     def test_fill_variables_and_legacy_placeholders(self) -> None:
         text = pr.fill("ЯЗЫК: {язык}. Пиши на {языке} языке, {слов} слов. Старое: {указать язык}, {указать количество слов, по умолчанию 7000-8000}",
                        language="ro", words="5000–6000")
-        self.assertEqual(text, "ЯЗЫК: румынский. Пиши на румынском языке, 5000–6000 слов. Старое: румынском, 5000–6000")
+        # правила об ударениях дописываются в конец своего промпта — до них текст подставлен как раньше
+        self.assertTrue(text.startswith("ЯЗЫК: румынский. Пиши на румынском языке, 5000–6000 слов. Старое: румынском, 5000–6000"))
+        self.assertIn("ПРОИЗНОШЕНИЕ", text)
 
     def test_default_prompts_use_variables(self) -> None:
         for p in pr.DEFAULT_PROMPTS:
