@@ -46,6 +46,10 @@ class WhisperError(RuntimeError):
     pass
 
 
+class NoSpeechError(WhisperError):
+    """В звуке нет речи (тишина, музыка) — это свойство самого ролика, а не сбой распознавания (его ловит и WhisperError)."""
+
+
 def get_model(
     *,
     model_size: str = DEFAULT_MODEL_SIZE,
@@ -163,7 +167,7 @@ def _transcribe_words(
     sound_sec = len(samples) / 16000.0
     peak = float(np.abs(samples).max()) if len(samples) else 0.0
     if peak < 0.003:
-        raise WhisperError(
+        raise NoSpeechError(
             f"В аудио тишина (длина {sound_sec:.0f} с, громкость почти нулевая) — распознавать нечего. "
             "Если это звук скачанного ролика — он не скачался нормально, запусти ещё раз.")
 
@@ -240,7 +244,7 @@ def _transcribe_words(
         on_progress(0.97, f"Whisper: готово, слов={len(words)}")
 
     if not words:
-        raise WhisperError(
+        raise NoSpeechError(
             f"Whisper не нашёл речи (аудио {sound_sec:.0f} с, громкость {peak:.2f}, язык {lang or 'авто'}; "
             "пробовал без фильтра тишины и с автоопределением языка). Вероятно, в ролике музыка или нет голоса."
         )

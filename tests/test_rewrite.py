@@ -565,6 +565,105 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(res["follow"]["kind"], "broll")
             self.assertEqual(res["follow"]["params"]["text_file"], str(desk / "Рерайты" / "История.txt"))
 
+    def test_video_without_speech_is_blacklisted_and_job_finishes_quietly(self) -> None:
+        from engine.publish.store import write_json
+        from engine.rewrite import channels as ch
+        from engine.rewrite.source import NoSpeech
+        from server import runners
+
+        write_json(ch.FILE, {})
+        vid = "abcdefghijk"
+
+        def boom(req, **kw):
+            raise NoSpeech("В ролике не нашлось речи для распознавания — музыка")
+
+        with mock.patch("engine.rewrite.run.rewrite_video", boom):
+            _t, run = runners._rewrite_job(self.cfg(), {"url": f"https://youtu.be/{vid}", "section": "broll",
+                                                         "video_title": "Музыка", "channel_title": "Канал"}, {})
+            res = run(None, lambda p, m: None, None)  # не падает
+        self.assertIn("чёрный список", res["summary"])
+        self.assertNotIn("follow", res, "рассказа нет — собирать нечего")
+        self.assertEqual(ch.ledger()[vid]["status"], "blocked")
+        self.assertIn(vid, ch.taken({}), "с канала больше не берётся")
+
+    def _channel_job(self, results, *, replacements):
+        """Рерайт ролика с канала: rewrite_video отвечает по списку results (исключение — NoSpeech), replacement — по очереди."""
+        from engine.publish.store import write_json
+        from engine.rewrite import channels as ch
+        from server import runners
+
+        write_json(ch.FILE, {})
+        calls: list[str] = []
+
+        def fake(req, **kw):
+            calls.append(req.url)
+            r = results.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        reps = list(replacements)
+        job = mock.MagicMock()
+        job.id = "job1"
+        mgr = mock.MagicMock()
+        mgr.list.return_value = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch("engine.rewrite.run.rewrite_video", fake), \
+             mock.patch("engine.rewrite.channels.replacement", side_effect=lambda *a, **k: reps.pop(0) if reps else None), \
+             mock.patch("server.jobs.get_manager", return_value=mgr), \
+             mock.patch("engine.slides.paths.DESKTOP", Path(tmp) / "desk"):
+            params = {"url": "https://youtu.be/aaaaaaaaaaa", "section": "broll", "video_title": "Музыка",
+                      "channel_title": "Канал", "channel_url": "https://youtube.com/@k", "review": True}
+            _t, run = runners._rewrite_job(self.cfg(), params, {})
+            res = run(job, lambda p, m: None, None)
+        return res, calls, params, job
+
+    def test_silent_donor_is_replaced_by_next_video_of_the_channel(self) -> None:
+        from engine.rewrite import channels as ch
+        from engine.rewrite.source import NoSpeech
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(Path(tmp))
+            nxt = ch.Video(id="bbbbbbbbbbb", title="Хороший рассказ", views=1, published=1.0, duration=1200)
+            res, calls, params, job = self._channel_job([NoSpeech("нет речи"), out], replacements=[nxt])
+        self.assertEqual(calls, ["https://youtu.be/aaaaaaaaaaa", nxt.url], "второй раз — уже новый ролик")
+        self.assertEqual(params["url"], nxt.url, "повтор после сбоя возьмёт новый ролик")
+        self.assertEqual(ch.ledger()["aaaaaaaaaaa"]["status"], "blocked")
+        self.assertEqual(ch.ledger()["bbbbbbbbbbb"]["status"], "queued")
+        self.assertIn("follow", res)
+        self.assertTrue(any("Без речи" in x and "Хороший рассказ" in x for x in res["lines"]))
+
+    def test_no_replacement_left_finishes_quietly(self) -> None:
+        from engine.rewrite.source import NoSpeech
+
+        res, calls, params, job = self._channel_job([NoSpeech("нет речи")], replacements=[])
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("follow", res)
+        self.assertIn("замены на этом канале нет", " ".join(res["lines"]))
+
+    def test_replacements_are_limited(self) -> None:
+        from engine.rewrite import channels as ch
+        from engine.rewrite.source import NoSpeech
+        from server import runners
+
+        vids = [ch.Video(id=c * 11, title=f"v{c}", views=1, published=1.0, duration=1200) for c in "bcde"]
+        res, calls, params, job = self._channel_job([NoSpeech("нет речи") for _ in range(10)], replacements=vids)
+        self.assertEqual(len(calls), runners.MAX_DONOR_SWAPS + 1)
+        self.assertNotIn("follow", res)
+        self.assertIn("подряд отбракованы", " ".join(res["lines"]))
+
+    def test_pasted_text_without_speech_still_errors(self) -> None:
+        from engine.rewrite.source import NoSpeech
+        from server import runners
+
+        def boom(req, **kw):
+            raise NoSpeech("В тексте почти нет речи")
+
+        with mock.patch("engine.rewrite.run.rewrite_video", boom):
+            _t, run = runners._rewrite_job(self.cfg(), {"section": "broll", "text": "слово " * 80, "name": "файл"}, {})
+            with self.assertRaises(NoSpeech):
+                run(None, lambda p, m: None, None)
+
     def test_auto_mode_queues_build(self) -> None:
         from server import runners
 

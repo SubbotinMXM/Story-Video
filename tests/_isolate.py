@@ -5,6 +5,8 @@ import tempfile
 
 # выбранная в настройках папка роликов не для тестов: пишем только туда, куда подменили Desktop
 os.environ["STORY_VIDEO_NO_OUTPUT_DIR"] = "1"
+# «Рабочий стол» тестов — временная папка: фоновые задачи в тестах не мусорят на настоящем рабочем столе (папки x_…)
+os.environ.setdefault("STORY_VIDEO_DESKTOP", tempfile.mkdtemp(prefix="story-video-desktop-"))
 # прайс моделей LLM — встроенный: тесты не ходят в сеть и не пишут data/llm_pricing.json
 os.environ["STORY_VIDEO_LLM_OFFLINE"] = "1"
 # главы оригиналов (для переводов роликов) — во временную папку, не в data/chapters

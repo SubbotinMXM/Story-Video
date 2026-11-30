@@ -77,6 +77,24 @@ cinematically. Anything merely "fine" gets quality 6 at most.
 """
 
 
+# то же для роликов «по смыслу» (история, война, эпохи): зацепить динамикой, но кадр — про сам сюжет
+_OPENING_STORY = """THIS SHOT OPENS THE FILM (first 1-2 minutes): it must hook the viewer AND be about this film's subject.
+"beat" and "context" matter most here. Rate "beat" 0-3 and "quality" at most 5 for generic scenery that has nothing
+to do with the film's subject (empty sea or sky, clouds, sunset, forest, a random city, modern people) — however
+beautiful it is. Quality 8-10: gripping, dynamic footage OF THE SUBJECT (its people, machines, events, in the film's
+era): authentic archival film or newsreel with a clear picture and readable action, or cinematic footage of the real
+surviving subject (a preserved aircraft/ship/vehicle in motion, a period-accurate reenactment), strong light, motion,
+drama. Old black-and-white or grainy archival film is FINE — do not penalise age or grain, only blur, damage, tiny
+size, watermarks. Give quality 0-4 to: a flag or emblem filling the frame, charts, maps, documents, posters,
+screenshots, museum displays of static objects, dark or unreadable shots, shaky amateur footage, modern anachronisms.
+"""
+
+_PRIME_STORY = """THIS SHOT IS IN THE FIRST 30 SECONDS — the most important moment of the whole film. Only a shot that is
+both ON THE FILM'S SUBJECT and gripping (the subject in action, dramatic, readable) deserves quality 8-10.
+Anything generic or merely "fine" gets quality 6 at most.
+"""
+
+
 @dataclass
 class Verdict:
     context: int
@@ -207,6 +225,9 @@ class Judge:
         self.client = client
         self.client.busy_wait = _BUSY_WAIT
         self.brief = brief_of(plan)
+        from engine.slides.hook import hook_mode
+
+        self.story = hook_mode(plan.context) == "story"  # начало — по смыслу ролика, а не «красивые виды»
         self.enabled = True
         self._fails = 0
         self._down_said = False
@@ -250,8 +271,8 @@ class Judge:
             if thematic or not moment.strip()
             else f"Narration at this moment (original language): «{moment.strip()[:400]}»\nSearch intent: {query}"
         )
-        user = (f"FILM PASSPORT:\n{self.brief}\n\n{what}\n\n" + (_OPENING if opening else "")
-                + (_PRIME if prime else "") + f"Rate all {len(paths)} candidates.")
+        user = (f"FILM PASSPORT:\n{self.brief}\n\n{what}\n\n" + ((_OPENING_STORY if self.story else _OPENING) if opening else "")
+                + ((_PRIME_STORY if self.story else _PRIME) if prime else "") + f"Rate all {len(paths)} candidates.")
         try:
             raw = self.client.complete_vision(label=label, system=_SYSTEM, user_text=user, image_b64=image, model=model)
         except CancelledError:

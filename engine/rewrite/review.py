@@ -129,6 +129,66 @@ def fix_yo(text: str) -> tuple[str, int]:
     return out, n
 
 
+_LATIN = re.compile(r"[A-Za-zÀ-ɏ]")
+_CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+_TOKEN = re.compile(r"[\w'’-]+")
+CYRILLIC_LANGS = ("ru", "uk")
+MAX_FOREIGN = 80  # больше мест за раз не правим (текст явно испорчен — это уже не точечные правки)
+
+_FOREIGN_SYSTEM = """Ты — корректор. В тексте для озвучки на {prep} языке затесались слова другого языка или алфавита — сбой нейросети
+(например, «она dala ему» вместо «она дала ему», «znalazła», «knew»). Тебе дан список фрагментов с такими словами.
+Для каждого исправь ТОЛЬКО чужое слово: замени его на правильное слово на {prep} языке в нужной по смыслу форме (род, число, падеж,
+время); если это имя собственное — запиши его на {prep} языке. Больше в фрагменте ничего не меняй.
+Ответь только JSON: {{"fixes": [{{"find": "фрагмент точно как в списке", "replace": "тот же фрагмент с исправленным словом"}}]}}"""
+
+
+def foreign_tokens(text: str, language: str) -> list[str]:
+    """Слова чужого алфавита в тексте: в русском/украинском — с латиницей, в остальных — с кириллицей.
+    (Чужой язык той же латиницы — «dala» в польском тексте — так не найти; это забота проверки смысла.)"""
+    bad = _LATIN if (language or "").split("-")[0].lower() in CYRILLIC_LANGS else _CYRILLIC
+    return [t for t in _TOKEN.findall(text) if bad.search(t)]
+
+
+def fix_foreign(story: str, *, language: str, llm, subs: list[tuple[str, str]] | None = None,
+                cancel: CancelToken | None = None) -> tuple[str, int]:
+    """Чужие слова в тексте («dala», «znalazła», «encontró» среди русских) → правильные слова языка рассказа
+    точечными правками. Нет ключа/сбой — текст как был. → (текст, сколько мест исправлено)."""
+    found = foreign_tokens(story, language)
+    if not found:
+        return story, 0
+    from engine.rewrite.prompts import language_names
+
+    prep = language_names(language)[1] or "языке рассказа"
+    words = story.split()
+    snippets: list[str] = []
+    seen: set[str] = set()
+    for i, w in enumerate(words):
+        if w.strip(".,!?…«»\"'():;—-") and any(t in w for t in set(found)):
+            frag = " ".join(words[max(0, i - 7):i + 8])
+            if frag not in seen:
+                seen.add(frag)
+                snippets.append(frag)
+        if len(snippets) >= MAX_FOREIGN:
+            break
+    log(f"Рерайт: в тексте {len(found)} слов чужого алфавита ({', '.join(sorted(set(found))[:8])}) — исправляю")
+    system = _FOREIGN_SYSTEM.format(prep=prep)
+    user = "ФРАГМЕНТЫ:\n" + "\n".join(f"- {sn}" for sn in snippets)
+    raw = _ask(system, user, llm if (llm and llm[0]) else None, subs or [], cancel)
+    if raw is None:
+        log("Чужие слова не исправлены: проверка недоступна — они останутся в тексте")
+        return story, 0
+    text, n = story, 0
+    for fx in (_parse(raw).get("fixes") or [])[:MAX_FOREIGN]:
+        if not isinstance(fx, dict):
+            continue
+        new = apply_fix(text, str(fx.get("find") or ""), str(fx.get("replace") or ""))
+        if new is not None:
+            text, n = new, n + 1
+    left = len(foreign_tokens(text, language))
+    log(f"Рерайт: чужие слова — исправлено мест {n}, осталось слов {left}")
+    return text, n
+
+
 def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 

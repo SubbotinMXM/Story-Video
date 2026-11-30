@@ -659,7 +659,7 @@ def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
         entries.append(entry)
     for ent, v in spread(entries, count):
         items.append(JobIn(kind="rewrite", params={**body.params, "url": v.url, "video_title": v.title,
-                                                   "channel_title": ent["channel"], "force": True}))
+                                                   "channel_title": ent["channel"], "channel_url": ent["url"], "force": True}))
     for ent in entries:
         report.append({"url": ent["url"], "channel": ent["channel"], "taken": ent["taken"], "left": ent["left"],
                        "titles": [v.title for v in ent["videos"][:ent["taken"]]]})
@@ -858,7 +858,7 @@ def templates_launch(tid: str, body: TemplateLaunchIn) -> dict[str, Any]:
     items: list[JobIn] = []
     for ent, v in spread(lists, count):  # самые залетевшие со всех каналов вместе, ровно N
         items.append(JobIn(kind="rewrite", params={**common, "url": v.url, "video_title": v.title,
-                                                   "channel_title": ent["channel"], "force": True}))
+                                                   "channel_title": ent["channel"], "channel_url": ent["url"], "force": True}))
     if not items:
         errors = "; ".join(r["error"] for r in report if r.get("error"))
         raise HTTPException(400, errors or "С каналов шаблона брать больше нечего — все подходящие ролики уже переписаны")

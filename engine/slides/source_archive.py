@@ -2,12 +2,34 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import quote
 
 import httpx
 
 from engine.core.logutil import log
 from engine.slides.stocks_base import StockCandidate
+
+
+# слова запроса «для камеры», которых нет в названиях архивных роликов (поиск archive.org требует ВСЕ слова сразу)
+_FILLER = frozenset({
+    "archival", "archive", "footage", "cinematic", "aerial", "drone", "4k", "close-up", "closeup", "wide", "shot",
+    "photograph", "photo", "video", "vintage", "historic", "historical", "old", "slow", "motion", "tracking", "macro",
+    "golden", "hour", "timelapse", "real", "scene", "the", "of", "a", "an", "and", "in", "on", "with", "to", "from",
+})
+MIN_HITS = 3  # меньше — пробуем запрос короче
+
+
+def shorter_queries(query: str) -> list[str]:
+    """Длинный запрос «Mitsubishi G4M bomber carrying Yokosuka MXY7 Ohka airborne archival» archive.org не находит
+    (ищет все слова разом): оставляем смысловые слова и укорачиваем до 4, 3, 2 слов."""
+    words = [w for w in re.findall(r"[\w'-]+", query or "") if w.lower() not in _FILLER]
+    out: list[str] = []
+    for n in (4, 3, 2):
+        q = " ".join(words[:n])
+        if q and q != (query or "").strip() and q not in out and len(words) >= n:
+            out.append(q)
+    return out
 
 
 class ArchiveOrgClient:
@@ -38,12 +60,24 @@ class ArchiveOrgClient:
         q = (query or "").strip()
         if not q:
             return []
+        out = self._search_all(q, prefer_video=prefer_video, per_page=per_page)
+        seen = {c.id for c in out}
+        for short in shorter_queries(q):
+            if len(out) >= MIN_HITS:
+                break
+            for cand in self._search_all(short, prefer_video=prefer_video, per_page=per_page):
+                if cand.id not in seen:
+                    seen.add(cand.id)
+                    out.append(cand)
+        return out[:per_page]
+
+    def _search_all(self, q: str, *, prefer_video: bool, per_page: int) -> list[StockCandidate]:
         out: list[StockCandidate] = []
         if prefer_video:
             out.extend(self._search_media(q, mediatype="movies", per_page=per_page))
         if len(out) < 3:
             out.extend(self._search_media(q, mediatype="image", per_page=per_page))
-        return out[:per_page]
+        return out
 
     def _search_media(
         self, query: str, *, mediatype: str, per_page: int

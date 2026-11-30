@@ -57,6 +57,30 @@ def _verify_steps(profile: str) -> list[str]:
     ]
 
 
+def phone_channels(text: str) -> list[str]:
+    """Каналы, на которых YouTube просит телефон, из итоговой строки выкладки «✗ Канал @имя (№…): шаг…: …по телефону…»."""
+    out: list[str] = []
+    for part in (text or "").split("✗ ")[1:]:
+        if "подтвердить канал по телефону" not in part.lower():
+            continue
+        head = part.split(": ", 1)[0].strip()[:140]
+        if head and head not in out:
+            out.append(head)
+    return out
+
+
+def _phone_steps(text: str) -> list[str]:
+    chans = phone_channels(text)
+    where = ("Каналы: " + "; ".join(chans) + ".") if chans else "Канал указан в тексте ошибки."
+    return [
+        f"{where} Повторы сами здесь не помогут — YouTube пустит ролики длиннее 15 минут только после подтверждения номера.",
+        "Откройте профиль канала в AdsPower → YouTube Studio → Create → Upload videos (или любой экран «Unlock more on YouTube») "
+        "и нажмите Verify: введите номер телефона и код из SMS. Программа телефон не вводит — это делает только человек.",
+        "Обновите страницу Studio и убедитесь, что окно «Unlock more on YouTube» больше не появляется. Закройте профиль.",
+        "Вернитесь сюда и нажмите «Продолжить» — выкладка повторится только для каналов, где она не вышла.",
+    ]
+
+
 def diagnose(text: str, *, profile: str = "") -> dict[str, Any]:
     """Сырой текст ошибки → {tag, cause, mode, steps}. mode: auto | wait | manual."""
     low = (text or "").lower()
@@ -64,6 +88,9 @@ def diagnose(text: str, *, profile: str = "") -> dict[str, Any]:
     def out(tag: str, cause: str, mode: str, steps: list[str] | None = None) -> dict[str, Any]:
         return {"tag": tag, "cause": cause, "mode": mode, "steps": steps or []}
 
+    if "подтвердить канал по телефону" in low:
+        return out("phone", "YouTube просит подтвердить номер телефона на канале — без этого ролики длиннее 15 минут "
+                   "не загрузить", "manual", _phone_steps(text))
     if any(w in low for w in ("verify it", "подтвердить вход", "подтвердите, что это", "выкладка ждёт тебя",
                               "не выполнен вход в google", "подтвердить канал по телефону")):
         return out("verify", "Google просит подтвердить вход в аккаунт (окно «Verify it's you»)", "manual",
@@ -82,6 +109,12 @@ def diagnose(text: str, *, profile: str = "") -> dict[str, Any]:
         return out("money", "На счёте сервиса закончились деньги", "manual", [
             "Пополните баланс сервиса, на котором остановилась работа (название — в тексте ошибки ниже).",
             "Вернитесь сюда и нажмите «Исправить» — задача продолжится."])
+    if "unable to download video data" in low or ("http error 403" in low and "forbidden" in low):
+        return out("ytdl", "YouTube не отдал файл ролика (ошибка 403) — ограничение с этого адреса или устаревший загрузчик", "wait", [
+            "Ничего делать не нужно: программа уже пробовала другие способы скачивания и сама повторит позже.",
+            "Если повторы не проходят несколько часов: смените сервер VPN (ограничение привязано к адресу) "
+            "или перезапустите Story Video через run.sh — загрузчик yt-dlp обновляется при запуске раз в неделю.",
+            "Это не ключ и не настройки: менять ничего в приложении не нужно."])
     if any(w in low for w in ("invalid api key", "unauthorized", "неверный ключ", "нужен ключ", " 401", " 403", "api key")):
         return out("key", "Ключ доступа к сервису не подошёл или не задан", "manual", [
             "Откройте «Настройки» и проверьте ключ сервиса (название — в тексте ошибки ниже).",

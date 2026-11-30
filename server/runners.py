@@ -59,6 +59,9 @@ def _tts(cfg: dict) -> tuple[str, dict[str, Any]]:
     return provider_id, provider_options(cfg, provider_id)
 
 
+MAX_DONOR_SWAPS = 3  # сколько раз подряд заменяем донора без речи, прежде чем остановиться
+
+
 def _copies(cfg: dict) -> int:
     if not cfg.get("speed_copies"):
         return 0
@@ -372,10 +375,19 @@ def _with_texts(cfg: dict, params: dict, section: str, text: str, *, audio: bool
                        cache_dir=REWRITES_DIR)
 
 
-def _publish_copies(publish: dict) -> int:
+def _publish_copies(publish: dict, cfg: dict | None = None) -> int:
+    """Копий к основному ролику под выкладку. Перевод на другие языки включён (cfg) — каждый канал берёт ролик своего
+    языка, копии нужны только каналам одного языка между собой."""
     from engine.publish.run import copies_for
 
-    return copies_for(publish["channels"])
+    dub = False
+    if cfg is not None:
+        try:
+            provider_id, opts = _tts(cfg)
+            dub = bool(get_provider(provider_id).dub_languages(opts))
+        except Exception:  # noqa: BLE001
+            dub = False
+    return copies_for(publish["channels"], by_language=dub)
 
 
 def _queue_publish(job: Job, publish: dict, params: dict, versions: list[tuple[str, Path, Path]], copies: int) -> list[str]:
@@ -1069,7 +1081,7 @@ def _broll(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         tts_provider=tts_id,
         tts_options=tts_opts,
         # выкладка включена — копий ровно по числу каналов (настройка копий в этом случае не действует)
-        speed_copies=_publish_copies(publish) if publish else _copies(cfg),
+        speed_copies=_publish_copies(publish, cfg) if publish else _copies(cfg),
         llm=_llm_opt(cfg),
     )
 
@@ -1188,7 +1200,7 @@ def _slides_pipeline(cfg: dict, params: dict, state: dict, *, voice_only: bool) 
         llm_model=model,
         stock_keys=stock_keys_from_config(cfg),
         # выкладка включена — копий скорости столько, сколько каналов (как в «Футажах»)
-        speed_copies=_publish_copies(publish) if publish else _copies(cfg),
+        speed_copies=_publish_copies(publish, cfg) if publish else _copies(cfg),
         **_media_mode(cfg, params),
         ai=_ai(cfg),
         stop_after_chunks=voice_only,
@@ -1595,7 +1607,55 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
 
         if why := plan_problem(engine):  # задача могла ждать в очереди: тариф проверяем заново перед самим рерайтом
             raise ValueError(why)
-        out = rewrite_video(req, cancel=cancel, progress=progress)
+        nonlocal url, req
+        from dataclasses import replace as _replace
+
+        from engine.rewrite.channels import block, replacement, reserve, video_id
+        from engine.rewrite.prompts import SECTIONS
+        from engine.rewrite.source import NoSpeech
+        from engine.slides.stocks_base import parse_keys
+
+        swaps: list[str] = []  # «отбракован → взят вместо него» — в итог задачи
+        while True:
+            try:
+                out = rewrite_video(req, cancel=cancel, progress=progress)
+                break
+            except NoSpeech as exc:
+                # у ролика нет речи — повторы и ожидание человека бессмысленны: в чёрный список доноров; ролик с канала —
+                # заменяем следующим залетевшим, иначе задача закрывается без ошибки, очередь идёт дальше
+                vid = video_id(url or "")
+                if not vid:
+                    raise  # свой текст/файл: донора нет — это ошибка данных, пусть покажется
+                old_title = str(params.get("video_title") or "") or url
+                block(vid, title=str(params.get("video_title") or ""), channel=str(params.get("channel_title") or ""),
+                      reason="в ролике нет речи (музыка или тишина)")
+                nxt = None
+                if params.get("channel_url") and len(swaps) < MAX_DONOR_SWAPS:
+                    from server.jobs import get_manager
+
+                    keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
+                    states = {j["id"]: j["status"] for j in get_manager().list()}
+                    nxt = replacement(str(params["channel_url"]), section=section, keys=keys, jobs=states)
+                if nxt is None:
+                    why = ("замены на этом канале нет" if params.get("channel_url")
+                           else "ролик указан ссылкой — заменить некем")
+                    if len(swaps) >= MAX_DONOR_SWAPS:
+                        why = f"подряд отбракованы {MAX_DONOR_SWAPS + 1} ролика — на канале что-то не то"
+                    return {"summary": "Ролик без речи — пропущен, добавлен в чёрный список доноров",
+                            "lines": [*swaps, f"Ролик-донор: {url}", f"Причина: {exc}",
+                                      f"Ролик добавлен в чёрный список: с каналов он больше не берётся ({why}).",
+                                      "Ничего исправлять не нужно — эту задачу можно удалить."]}
+                swaps.append(f"Без речи: «{old_title}» — в чёрном списке; вместо него «{nxt.title}»")
+                log(f"Донор без речи ({vid}) заменён на {nxt.id} «{nxt.title}»")
+                url = nxt.url
+                req = _replace(req, url=url)
+                params.update(url=url, video_title=nxt.title)
+                if job is not None:
+                    reserve(nxt.id, title=nxt.title, channel=str(params.get("channel_title") or ""), section=section,
+                            job=job.id)
+                    job.title = f"Рерайт ({SECTIONS[section]}): {url}"
+                    job.save_state(donor_url=url)  # сохраняет очередь вместе с новой ссылкой: повтор возьмёт её
+                progress(0.0, f"Донор без речи — беру следующий: «{nxt.title}»")
         if out.source.origin != "text":  # ролик переписан — с канала конкурента повторно не возьмётся
             from engine.rewrite.channels import mark_done
 
@@ -1614,7 +1674,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
                   SETTINGS_KEY: params.get(SETTINGS_KEY)}
         if section == "slides":
             follow["media_mode"] = params.get("media_mode")
-        lines = [f"Ролик-донор: {url}",
+        lines = [*swaps, f"Ролик-донор: {url}",
                  f"Исходник: «{out.source.title}» — {out.source.words} слов",
                  f"Рерайт: {out.words} слов, язык {out.language}, промпт «{prompt.get('name')}»",
                  f"Писал: {out.engine_note}", *([out.review] if out.review else []), *[f"Призывы: {n}" for n in framing]]

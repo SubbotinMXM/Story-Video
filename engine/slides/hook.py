@@ -21,6 +21,18 @@ NO_AI_SEC = 120.0
 _VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm"}
 
 
+def hook_mode(ctx) -> str:
+    """Каким должно быть начало: spectacle — красивые планы места (природа, путешествия, места, ролики про человека);
+    story — динамичные кадры ПО СМЫСЛУ ролика (история, война, эпохи, наука, прочее): архивная хроника, техника,
+    события. Красота там — второй критерий после «про то ли это»."""
+    subject = str(getattr(ctx, "subject", "") or "").lower()
+    if subject == "person":
+        return "spectacle"
+    if getattr(ctx, "historical", False) or subject in ("history", "other"):
+        return "story"
+    return "spectacle"
+
+
 def add_beauty(items: list[dict], base_dir: Path) -> None:
     """Проставить item["beauty"] (CLIP) тем, у кого ещё нет. Видео — по кадру из середины."""
     from engine.slides.clip_ranker import beauty_scores

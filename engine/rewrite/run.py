@@ -121,15 +121,33 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
                         codex_model=req.codex_model, fallback=req.fallback, cancel=cancel)
         prompt = with_analysis(prompt, found)
         step(0.22, f"Шаг 2: рерайт с учётом разбора ({ANALYSIS_FILE})" if found else "Шаг 2: рерайт (разбор не получился)")
+    plan_check = None
+    if req.section == "broll":
+        # «Рассказы»: рерайт — та же история в другой обёртке. Каркас оригинала (жанр, роли, повороты, финал) —
+        # отдельным коротким запросом; он уходит в рерайт, а готовый план сверяется с ним
+        from engine.rewrite import skeleton
+
+        step(0.21, "Каркас оригинала: жанр, герои по ролям, повороты, финал…")
+        skel = skeleton.extract(src.text, folder, engine=req.engine, llm=req.llm, claude_model=req.claude_model,
+                                codex_model=req.codex_model, fallback=req.fallback, cancel=cancel)
+        if skel:
+            prompt = skeleton.with_skeleton(prompt, skel)
+
+            def plan_check(plan_text: str) -> str:
+                ok, problem = skeleton.check_plan(skel, plan_text, llm=req.llm, subs=_review_subs(req), cancel=cancel)
+                return "" if ok else problem
+
     def llm(prefix: str = "") -> Result:
         if not req.llm or not req.llm[0]:
             raise RewriteError("Нет ключа встроенной нейросети (Настройки → LLM)")
         return rewrite_llm(prompt, src.text, words=req.words, llm=req.llm, state_file=folder / "state.json",
-                           cancel=cancel, progress=lambda p, m: step(0.2 + 0.75 * p, m), prefix=prefix)
+                           cancel=cancel, progress=lambda p, m: step(0.2 + 0.75 * p, m), prefix=prefix,
+                           plan_check=plan_check)
 
     note = "встроенная нейросеть"
     if req.engine in SUB_ENGINES:
-        res, note = _rewrite_claude_or_fallback(req, prompt, src.text, folder, sig, llm, step, cancel)
+        res, note = _rewrite_claude_or_fallback(req, prompt, src.text, folder, sig, llm, step, cancel,
+                                                plan_check=plan_check)
     else:
         res = llm()
     lo, _hi = word_range(req.words)
@@ -142,6 +160,9 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     rv = review_story(res.story, section=req.section, llm=req.llm, source=src.text, cast=_cast(folder), cancel=cancel,
                       subs=_review_subs(req))
     res.story = rv.text
+    from engine.rewrite.review import fix_foreign
+
+    res.story, _foreign = fix_foreign(res.story, language=language, llm=req.llm, subs=_review_subs(req), cancel=cancel)
     if language == "ru":
         from engine.rewrite.review import fix_yo
 
@@ -233,7 +254,7 @@ def _why(exc: RewriteError) -> str:
 
 
 def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, folder: Path, sig: str, llm, step, cancel,
-                                task: str = "рерайт"):
+                                task: str = "рерайт", plan_check=None):
     """Подписки по приоритету — Claude → Codex (начиная с выбранной), потом встроенная нейросеть. Подписка не
     смогла (лимит, нет входа, ошибка) — следующая; запасная берётся, только если в неё выполнен вход.
     Оборвалась на середине — её начало остаётся, встроенная дописывает с места обрыва. О каждой смене —
@@ -271,7 +292,7 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
             step(0.22, f"Пишу через {name}: у {SUB_ENGINES.get(prev, prev)} {reason}")
         try:
             res = rewrite_claude(prompt, source, words=req.words, model=_model_for(req, engine), cancel=cancel,
-                                 progress=lambda p, m: step(0.2 + 0.75 * p, m), engine=engine)
+                                 progress=lambda p, m: step(0.2 + 0.75 * p, m), engine=engine, plan_check=plan_check)
         except RewriteError as exc:
             if exc.kind == "limit":
                 _block_claude(exc.until, engine)

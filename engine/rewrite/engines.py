@@ -502,7 +502,8 @@ def _split_marks(raw: str) -> tuple[str, str, str]:
 
 
 def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = "", cancel: CancelToken | None = None,
-                   progress: ProgressCb | None = None, engine: str = "claude_code") -> Result:
+                   progress: ProgressCb | None = None, engine: str = "claude_code",
+                   plan_check: Callable[[str], str] | None = None) -> Result:
     """Claude по частям ~CLAUDE_PART_WORDS слов: план + первая часть, дальше продолжения. Объём следующей части —
     по остатку до цели (недобор/перебор выравнивают следующие части — без переписывания), последняя часть —
     повтор, только если итог вне ±10%. Пересказ вместо текста — повтор. Срыв посреди (лимит, сеть) —
@@ -558,6 +559,19 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
                 raise
             log(f"Claude сорвался на {done} словах ({exc}) — дальше допишет встроенная нейросеть")
             return Result(written, "", complete=False, error=exc)
+        if call == 0 and plan_check is not None and part_plan:
+            # план сверяем с каркасом исходника: ушёл в другой жанр / потерял повороты — одна переделка с замечанием
+            problem = plan_check(part_plan)
+            if problem:
+                log(f"{SUB_ENGINES.get(engine, 'Claude')}: план ушёл от каркаса исходника ({problem[:200]}) — прошу переделать")
+                note = (f"\n\nПЛАН И ПЕРВАЯ ЧАСТЬ ОТКЛОНИЛИСЬ ОТ КАРКАСА ИСХОДНИКА: {problem}\n"
+                        "Составь план и напиши первую часть заново: тот же жанр, те же роли героев, предмет конфликта и ВСЕ "
+                        "повороты каркаса в том же порядке; меняй только имена, город, профессии, предметы и сами сцены.")
+                try:
+                    part_plan2, text2, _pkg2 = _claude_part(head + fmt + note, ask_words, model, cancel, engine)
+                    part_plan, text = part_plan2 or part_plan, text2
+                except RewriteError as exc:
+                    log(f"Переделка плана не получилась ({str(exc)[:120]}) — оставляю прежний")
         if call == 0:
             plan = part_plan or "(план не прислан — продолжай по смыслу уже написанного)"
         written = f"{written} {text}".strip()
@@ -693,8 +707,10 @@ def rewrite_llm(
     cancel: CancelToken | None = None,
     progress: ProgressCb | None = None,
     prefix: str = "",
+    plan_check: Callable[[str], str] | None = None,
 ) -> Result:
-    """prefix — начало, которое уже написал другой способ (Claude оборвался): продолжаем с места обрыва."""
+    """prefix — начало, которое уже написал другой способ (Claude оборвался): продолжаем с места обрыва.
+    plan_check — сверка плана с каркасом исходника: возвращает замечание или "" (план подходит)."""
     from engine.slides.llm_client import LLMClient
 
     lo, hi = word_range(words)
@@ -739,6 +755,19 @@ def rewrite_llm(
                                       .replace("{lo}", str(lo)).replace("{hi}", str(hi)),
                                       user=f"ЗАДАНИЕ АВТОРА:\n{prompt}\n\nИСХОДНИК:\n{source[:90000]}")
             plan = _json(raw)
+            if plan_check is not None and not written:
+                outline_text = "\n".join(f"{p.get('n', i + 1)}. {p.get('beats', '')}"
+                                         for i, p in enumerate(plan.get("parts") or []) if isinstance(p, dict))
+                problem = plan_check(outline_text + "\nГерои: " + json.dumps(plan.get("characters"), ensure_ascii=False))
+                if problem:
+                    step(0.1, f"Переписывание: план ушёл от каркаса исходника ({problem[:160]}) — переделываю")
+                    raw2 = client.complete(label="rewrite_plan", system=_PLAN.replace("{parts}", str(n_parts))
+                                           .replace("{lo}", str(lo)).replace("{hi}", str(hi)),
+                                           user=f"ЗАДАНИЕ АВТОРА:\n{prompt}\n\nИСХОДНИК:\n{source[:90000]}\n\n"
+                                                f"ПРОШЛЫЙ ПЛАН ОТКЛОНИЛСЯ ОТ КАРКАСА: {problem}\nСоставь план заново по каркасу.")
+                    plan2 = _json(raw2)
+                    if [p for p in plan2.get("parts") or [] if isinstance(p, dict)]:
+                        plan = plan2
             parts = [p for p in plan.get("parts") or [] if isinstance(p, dict)]
             if len(parts) < min(n_parts, 2):
                 raise RewriteError("LLM не составила план рерайта — попробуй ещё раз или через Claude")

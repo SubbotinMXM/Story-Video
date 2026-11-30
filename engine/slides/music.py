@@ -19,8 +19,9 @@ from pathlib import Path
 from engine.core.config import PROJECT_ROOT
 
 MUSIC_DIR = PROJECT_ROOT / "assets" / "music"
-# громкость музыки под голосом: ~−24 дБ — тихий фон, чтец всегда на первом плане (было −20 дБ — громковато)
-MUSIC_VOLUME = 0.063
+# громкость музыки под голосом: ~−25 дБ — тихий фон, чтец всегда на первом плане (было −20, потом −24 дБ — 0.063;
+# 30.11 ещё на 10% тише)
+MUSIC_VOLUME = 0.0567
 
 
 @lru_cache(maxsize=1)

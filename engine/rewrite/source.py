@@ -41,6 +41,11 @@ class SourceError(RuntimeError):
     pass
 
 
+class NoSpeech(SourceError):
+    """В самом ролике нет речи (музыка, тишина, почти без слов): сколько ни повторяй — рассказа из него не выйдет.
+    Такой ролик попадает в чёрный список доноров (engine.rewrite.channels.block)."""
+
+
 def _ydl_opts() -> dict:
     from engine.slides.source_youtube import _SilentLogger
 
@@ -159,10 +164,9 @@ def _subtitle_text(formats: list[dict]) -> str:
 def _whisper_text(url: str, language: str, cancel: CancelToken | None, progress: ProgressCb | None) -> str:
     """Субтитров нет: скачать только звук и распознать локально. Звук не распознался (тишина, оборванный файл) —
     ещё раз другим форматом, прежде чем сдаваться."""
-    import yt_dlp
-
     from engine.slides.ffmpeg_util import find_ffmpeg
-    from engine.slides.whisper_timings import WhisperError, transcribe_words
+    from engine.slides.source_youtube import ydl_download
+    from engine.slides.whisper_timings import NoSpeechError, WhisperError, transcribe_words
 
     last: Exception | None = None
     for n, fmt in enumerate(("bestaudio/best", "worstaudio/worst")):
@@ -173,8 +177,7 @@ def _whisper_text(url: str, language: str, cancel: CancelToken | None, progress:
                 progress(0.1, "Субтитров нет — скачиваю звук ролика для распознавания…" if not n
                          else "Звук не распознался — скачиваю другим форматом…")
             try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([url])
+                ydl_download(opts, url, cleanup=lambda t=tmp: [f.unlink(missing_ok=True) for f in Path(t).glob("*")])
             except Exception as exc:  # noqa: BLE001
                 last = exc
                 if n:
@@ -192,8 +195,10 @@ def _whisper_text(url: str, language: str, cancel: CancelToken | None, progress:
                 last = exc
                 continue
             return _clean(res.text)
-    if isinstance(last, WhisperError):
-        raise SourceError(f"В ролике не нашлось речи для распознавания — {last}") from last
+    if isinstance(last, NoSpeechError):
+        raise NoSpeech(f"В ролике не нашлось речи для распознавания — {last}") from last
+    if isinstance(last, WhisperError):  # сбой самого распознавания (модель, декодирование) — ролик тут ни при чём
+        raise SourceError(f"Звук ролика не удалось распознать — {last}") from last
     if isinstance(last, SourceError):
         raise last
     raise last if last is not None else SourceError("Не скачал звук ролика")  # сетевые сбои — как раньше, на повтор
@@ -223,7 +228,7 @@ def fetch_source(url: str, *, cancel: CancelToken | None = None, progress: Progr
         origin = "whisper"
         text = _whisper_text(url, lang, cancel, progress)
     if len(text.split()) < 50:
-        raise SourceError("В ролике почти нет речи — переписывать нечего")
+        raise NoSpeech("В ролике почти нет речи — переписывать нечего")
     if not lang:
         from engine.core.langdetect import detect_language
 

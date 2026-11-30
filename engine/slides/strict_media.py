@@ -68,7 +68,7 @@ from engine.slides.theme_media import (
     _middle_first,
 )
 from engine.slides.hook import HOOK_SEC as HOOK_SEC_COMMON
-from engine.slides.hook import NO_AI_SEC, add_beauty, head_rank, hook_first
+from engine.slides.hook import NO_AI_SEC, add_beauty, head_rank, hook_first, hook_mode
 from engine.slides.look import fingerprint, seen
 from engine.slides.story_context import AMBIGUITY_RULE
 from engine.slides.theme_plan import ThemePlan, ensure_theme_plan, hero_names
@@ -91,6 +91,10 @@ VIDEO_PHASE_SEC = HEAD_SEC  # старое имя: так называлось �
 HOOK_SEC = HOOK_SEC_COMMON
 HOOK_BEAUTY_OK = 0.03  # кадр уже «цепляет» — дальше не ищем
 HOOK_BEAUTY_WEIGHT = 50  # красота ±0.08 → ±4 балла к оценке смысла (0–10)
+# Архивная хроника (archive.org) почти вся 240–480p: в начале роликов «по смыслу» берём от 360p — это единственная
+# настоящая хроника сюжета, судья отсеет совсем мутную; стоковые и YouTube-видео — по общему полу
+ARCHIVE_MIN_HEIGHT_STORY = 360
+HOOK_BEAUTY_WEIGHT_STORY = 12  # ролики по смыслу (история, война…): красота — лишь добавка к «про то ли это»
 # пометка запроса: кусок — призыв подписаться (кадр по теме ролика, не буквальный)
 CTA_MARK = "CTA|"
 # пометка запроса: кусок про цифры/графики/статистику — живой кадр к нему почти не найти,
@@ -145,6 +149,31 @@ Rules:
 """
 
 _QUERY_SYSTEM = _QUERY_SYSTEM.rstrip() + "\n" + AMBIGUITY_RULE + "\n"
+
+# Ролики по смыслу (история, война, эпохи, наука…): начало цепляет динамикой, но кадры — про сам сюжет
+_STORY_HOOK_RULES = """\
+Beats ending with ★ open the film and must hook the viewer — but here a hook is a dynamic, gripping shot that is ABOUT
+THE STORY, not pretty scenery. Show what the beat (for an abstract beat — the whole story in STORY CONTEXT) is about:
+its people, machines, vehicles, ships, aircraft, weapons, events, craft, in the story's own era and place.
+For historical subjects prefer authentic archival film or newsreel of the real subject ("WWII Japanese Zero fighter
+takeoff archival footage", "kamikaze pilots 1945 newsreel") and cinematic footage of the real surviving subject
+(a preserved warbird flying, a restored locomotive in motion, a period reenactment) — in motion, with energy and drama.
+NEVER generic scenery unrelated to the subject (empty ocean, sky, clouds, sunset, forest) for a beat about people,
+machines or events, and never modern life in a historical film. An aerial or landscape of a place only when the beat
+itself talks about that place — and then the place as it was in the story. Never DATA, charts, maps, flags, documents
+or museum displays for ★.
+Beats ending with ★★ are the first 30 seconds — the most important moment of the film: the single most gripping shot of
+the story's own subject in action (the very thing the film is about), as dramatic and visually striking as real
+footage of that subject can be.
+"""
+
+
+def _query_system(story: bool) -> str:
+    if not story:
+        return _QUERY_SYSTEM
+    a = _QUERY_SYSTEM.index("Beats ending with ★ open the film")
+    b = _QUERY_SYSTEM.index("If a beat is mainly about numbers")
+    return _QUERY_SYSTEM[:a] + _STORY_HOOK_RULES + _QUERY_SYSTEM[b:]
 
 
 @dataclass(frozen=True)
@@ -701,7 +730,7 @@ def collect_strict_timeline(
                                      trials=trials, frames=frames, slots=slots, cancel=cancel, progress=progress,
                                      judge=judge)
             _fill_head_from_pool(beats, slots, *late_pool, run_dir)
-            _upgrade_head(beats, slots, late_pool[0], run_dir)
+            _upgrade_head(beats, slots, late_pool[0], run_dir, hook_mode(plan.context) == "story")
         else:
             late_pool = ([], [])
             _fill_head_holes_by_theme(
@@ -941,6 +970,7 @@ def _pick_mixed(
     """
     # первые 2 минуты — видео в приоритете (пролёты, виды), фото — только если видео не нашлось
     head = beat.start < NO_AI_SEC
+    story_head = head and hook_mode(getattr(plan, "context", None)) == "story"
     video_first = head or index % 2 == 0
     order = (True, False) if video_first else (False, True)
     best: dict | None = None
@@ -950,8 +980,10 @@ def _pick_mixed(
             break
         if best is not None and beat.shot > 0:
             break  # второй кадр куска: слабый, но найденный — берём, второй вид не ищем (скорость)
-        if best is not None and head and best.get("kind") == "video":
-            break  # начало ролика: видео есть (пусть не идеальное) — фото не нужно
+        if best is not None and head and best.get("kind") == "video" and not (
+                story_head and int(best.get("fit") or 0) < STORY_VIDEO_FIT_MIN):
+            break  # начало ролика: видео есть (пусть не идеальное) — фото не нужно (кроме роликов «по смыслу»: слабое
+            # по теме видео уступает архивному фото, которое про сюжет — релевантность важнее движения)
         if best is not None and mix.budget.phase == "hard":
             break  # время вышло — второй тип не ищем
         hit, rej = _try_kind(
@@ -981,6 +1013,13 @@ def _pick_mixed(
         else:
             _drop_slot(pool, hit, mix)
     return best, rejected, bool(best and best.get("weak"))
+
+
+def _min_height(cand: StockCandidate, story_hook: bool, video: bool) -> int:
+    """Пол разрешения: общий; для хроники archive.org в начале ролика «по смыслу» — ARCHIVE_MIN_HEIGHT_STORY."""
+    if story_hook and video and cand.provider == "archive":
+        return ARCHIVE_MIN_HEIGHT_STORY
+    return MIN_HEIGHT
 
 
 def _drop_slot(pool: Path, slot: dict, mix: MixState) -> None:
@@ -1031,6 +1070,7 @@ def _try_kind(
             http, clients, plan, beat, query, index=index, trials=trials, frames=frames, pool=pool,
             prefer_video=prefer_video, mix=mix, tries=tries, thematic=thematic,
         )
+    story_hook = hook and hook_mode(plan.context) == "story"
     found = _candidates(clients, query, plan, prefer_video=prefer_video, index=index, mix=mix, hook=hook)
     rejected = 0
     best: tuple[tuple[int, int], int, Path, StockCandidate, int | None] | None = None
@@ -1069,8 +1109,9 @@ def _try_kind(
                 trial.unlink(missing_ok=True)
                 continue
             height = _media_height(trial, video=prefer_video)
-            if height < MIN_HEIGHT:
-                log(f"skip low-res {trial.name} ({height}p < {MIN_HEIGHT}p)")
+            floor = _min_height(cand, story_hook, prefer_video)
+            if height < floor:
+                log(f"skip low-res {trial.name} ({height}p < {floor}p)")
                 rejected += 1
                 trial.unlink(missing_ok=True)
                 continue
@@ -1102,7 +1143,7 @@ def _try_kind(
             marked = bool((cand.meta or {}).get("watermark"))
             beauty = _beauty_of(trial, prefer_video) if hook else 0.0
             # начало ролика: берём сразу, только если кадр и по смыслу, и красивый, и чёткий
-            pretty = not hook or (beauty >= HOOK_BEAUTY_OK and sharp)
+            pretty = not hook or story_hook or (beauty >= HOOK_BEAUTY_OK and sharp)
             if fit >= IMAGE_FIT_MIN and not overused and not marked and (sharp or phase != "normal") and pretty:
                 if best is not None:
                     best[2].unlink(missing_ok=True)
@@ -1115,7 +1156,7 @@ def _try_kind(
                 return slot, rejected
             # лучший из проверенных: оценка (минус 1 за перекос источника; в начале ролика — плюс
             # красота кадра), при равенстве — 1080p
-            bonus = round(beauty * HOOK_BEAUTY_WEIGHT) if hook else 0
+            bonus = round(beauty * (HOOK_BEAUTY_WEIGHT_STORY if story_hook else HOOK_BEAUTY_WEIGHT)) if hook else 0
             key = (fit - (1 if overused else 0) - (2 if marked else 0) + bonus, 1 if sharp else 0)
             if (allow_weak or keep_any or fit >= IMAGE_FIT_MIN) and (best is None or key > best[0]):
                 if best is not None:
@@ -1159,6 +1200,11 @@ JUDGE_BEAT_CAP_PRIME = 240.0
 CANDIDATE_CAP_PRIME = 12
 # начало ролика: красота CLIP (±0.08) → ±1.2 балла к оценке LLM (она и так смотрит на качество)
 JUDGE_BEAUTY_WEIGHT = 15
+JUDGE_BEAUTY_WEIGHT_STORY = 4  # ролики по смыслу: красота кадра почти не влияет, решает «про то ли это»
+# в них начало — архивная хроника и техника: старая плёнка чуть мягче, главное — попасть в сюжет
+STORY_QUALITY_MIN = 5
+STORY_VIDEO_FIT_MIN = 6  # видео в начале «по смыслу» с оценкой темы ниже этой — пробуем ещё и фото, берём лучшее
+STORY_QUALITY_MIN_PRIME = 6
 # потолок времени на кусок (с учётом ожидания LLM): дальше — лучшее из проверенного
 JUDGE_BEAT_CAP_HOOK = 150.0
 # первые минуты: съёмка не ниже этого (0–10), иначе место закрывает лучший кадр пула
@@ -1204,6 +1250,7 @@ def _try_kind_judged(
     judge = mix.judge
     hook = beat.start < HOOK_SEC
     prime = beat.start < PRIME_SEC
+    story = hook and bool(getattr(judge, "story", False))  # начало по смыслу ролика, а не «красивые виды»
     found = _candidates(clients, query, plan, prefer_video=prefer_video, index=index, mix=mix, hook=hook)
     batch_n = JUDGE_BATCH_HOOK if hook else JUDGE_BATCH
     rejected = 0
@@ -1249,8 +1296,9 @@ def _try_kind_judged(
             trial.unlink(missing_ok=True)
             return None
         height = _media_height(trial, video=prefer_video)
-        if height < MIN_HEIGHT:
-            log(f"skip low-res {trial.name} ({height}p < {MIN_HEIGHT}p)")
+        floor = _min_height(cand, story, prefer_video)
+        if height < floor:
+            log(f"skip low-res {trial.name} ({height}p < {floor}p)")
             trial.unlink(missing_ok=True)
             return None
         fp = fingerprint(trial)
@@ -1298,18 +1346,23 @@ def _try_kind_judged(
                 if not by_clip:
                     log(f"Кусок {index + 1}: {t.cand.provider} {'видео' if prefer_video else 'фото'} — {v.note()}"
                         + (f", тряска {t.shake:.1f}" if t.shake is not None and t.shake > SHAKY else ""))
-                head_min = HEAD_QUALITY_MIN_PRIME if prime else HEAD_QUALITY_MIN
+                head_min = (STORY_QUALITY_MIN_PRIME if prime else STORY_QUALITY_MIN) if story \
+                    else HEAD_QUALITY_MIN_PRIME if prime else HEAD_QUALITY_MIN
                 if not by_clip and (not v.ok or (hook and v.quality < head_min)):
                     # начало ролика: только сильная съёмка — слабое место закроет лучший кадр пула
                     rejected += 1
                     t.path.unlink(missing_ok=True)
                     continue
                 # начало ролика: зрелищность важнее буквального смысла фразы
-                key = (0.3 * v.context + 0.15 * v.beat + 0.55 * v.quality) if hook and not by_clip else v.score
+                if hook and not by_clip:
+                    key = (0.3 * v.context + 0.4 * v.beat + 0.3 * v.quality) if story \
+                        else (0.3 * v.context + 0.15 * v.beat + 0.55 * v.quality)
+                else:
+                    key = v.score
                 key -= 1 if mix.stats.overused(t.cand.provider) else 0
                 key -= 2 if (t.cand.meta or {}).get("watermark") else 0
                 key += 0.5 if t.sharp else 0
-                key += t.beauty * JUDGE_BEAUTY_WEIGHT if hook else 0
+                key += t.beauty * (JUDGE_BEAUTY_WEIGHT_STORY if story else JUDGE_BEAUTY_WEIGHT) if hook else 0
                 if t.shake is not None and t.shake > SHAKY:
                     key -= 2 if t.shake > 2 * SHAKY else 1  # съёмка с рук — только если лучше нет
                 if best is None or key > best[0]:
@@ -1319,7 +1372,11 @@ def _try_kind_judged(
                 else:
                     t.path.unlink(missing_ok=True)
             good = JUDGE_GOOD_PRIME if prime else JUDGE_GOOD
-            if best is not None and ((best[2].quality if prime else best[2].score) >= good or by_clip):
+            if story:  # по смыслу ролика: хватает кадра с хорошей общей оценкой, «вау» по съёмке не требуем
+                enough = best is not None and best[2].score >= JUDGE_GOOD
+            else:
+                enough = best is not None and (best[2].quality if prime else best[2].score) >= good
+            if best is not None and (enough or by_clip):
                 break
             if mix.budget.phase == "hard":
                 break
@@ -1398,10 +1455,43 @@ def _fetch_candidate(
                 rng=rng,
             )
         )
-    return _download(http, cand.download_url, trial, retries=3)
+    ok = _download(http, cand.download_url, trial, retries=3)
+    if ok and prefer_video and cand.provider == "archive":
+        _trim_archive_clip(trial)
+    return ok
 
 
 CLIP_FROM_YT = 10.0
+ARCHIVE_SKIP = 0.2  # доля длины, с которой берём архивный ролик: в начале у хроники обычно титры и заставки
+ARCHIVE_KEEP_SEC = 14.0
+ARCHIVE_MIN_TRIM_SEC = 24.0
+
+
+def _trim_archive_clip(path: Path) -> None:
+    """Архивная хроника начинается с титров и заставки («Bombing of Darwin… Turn on subtitles»), а в кадре мы
+    играем клип с первой секунды. Длинный ролик (≥ ARCHIVE_MIN_TRIM_SEC) режем: берём ARCHIVE_KEEP_SEC с отметки
+    ARCHIVE_SKIP его длины — туда же смотрит проверка кадров (20% и 75%), то есть в эфир идёт то, что она одобрила.
+    Не вышло — клип остаётся как был."""
+    import subprocess
+
+    from engine.slides.ffmpeg_util import find_ffmpeg
+    from engine.slides.ffprobe_util import probe_duration
+
+    try:
+        dur = probe_duration(path)
+        if dur < ARCHIVE_MIN_TRIM_SEC:
+            return
+        out = path.with_name(path.stem + "_cut" + path.suffix)
+        res = subprocess.run(
+            [find_ffmpeg(), "-v", "error", "-y", "-ss", f"{dur * ARCHIVE_SKIP:.2f}", "-i", str(path),
+             "-t", f"{ARCHIVE_KEEP_SEC:.1f}", "-c", "copy", "-movflags", "+faststart", str(out)],
+            capture_output=True, timeout=120)
+        if res.returncode == 0 and out.is_file() and out.stat().st_size > 1000:
+            out.replace(path)
+        else:
+            out.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 — обрезка необязательна
+        log(f"Архивный клип {path.name}: обрезать начало не вышло ({str(exc)[:80]})")
 
 
 def _keep(
@@ -1576,7 +1666,8 @@ def _candidates(
 ) -> list[StockCandidate]:
     """Кандидаты со всех источников сразу: места делятся по долям темы и статистике."""
     base = mix.weights(video=prefer_video)
-    if hook and prefer_video and mix.subject != "person" and "stocks" in base:
+    if hook and prefer_video and mix.subject != "person" and "stocks" in base \
+            and hook_mode(plan.context) != "story":
         # начало ролика: стоковые видео — профессиональная съёмка (дроны, таймлапсы), YouTube CC — чаще любительская
         base["stocks"] = base["stocks"] + 2
     weights = mix.stats.adjusted(base)
@@ -1665,6 +1756,8 @@ def _plan_queries(
     # второй кадр того же куска текста запрос не просит — берёт запрос первого
     video_beats = [(i, b) for i, b in enumerate(beats) if (b.video_phase or all_beats) and b.shot == 0]
     ctx = json.dumps(plan.context.to_dict(), ensure_ascii=False)
+    story = hook_mode(plan.context) == "story"
+    system = _query_system(story)
 
     def ask_chunk(chunk: list[tuple[int, Beat]], start: int) -> list[str]:
         if cancel:
@@ -1679,7 +1772,7 @@ def _plan_queries(
             + "\n\nWrite one VIDEO search query per beat."
         )
         raw = client.complete(
-            label=f"beat_queries_{start}", system=_QUERY_SYSTEM, user=user
+            label=f"beat_queries_{start}", system=system, user=user
         )
         return _parse_queries(raw)
 
@@ -1819,18 +1912,23 @@ def _fill_head_from_pool(beats: list[Beat], slots: list[dict | None], videos: li
     log(f"Начало ролика: {n} кусков без своего кадра — лучшие кадры пула вместо повторов")
 
 
-def _head_weak(slot: dict | None) -> bool:
-    """Кадр начала, который стоит заменить: фото или слабая по оценке LLM съёмка."""
+def _head_weak(slot: dict | None, story: bool = False) -> bool:
+    """Кадр начала, который стоит заменить: фото или слабая по оценке LLM съёмка.
+    Ролик по смыслу (story): подобранное под фразу фото (архив) не слабое — оно про сюжет, а «красивое видео
+    пула» может оказаться не про него; слабое только видео с низкой съёмкой."""
     if slot is None:
         return True
     q = slot.get("quality")
+    if story:
+        return slot.get("kind") == "video" and isinstance(q, (int, float)) and q < STORY_QUALITY_MIN
     return slot.get("kind") != "video" or (isinstance(q, (int, float)) and q < HEAD_QUALITY_MIN)
 
 
-def _upgrade_head(beats: list[Beat], slots: list[dict | None], videos: list[dict], run_dir: Path) -> None:
+def _upgrade_head(beats: list[Beat], slots: list[dict | None], videos: list[dict], run_dir: Path,
+                  story: bool = False) -> None:
     """Страховка первых минут: фото и слабые по съёмке кадры начала — на лучшие видео пула
     (съёмка от POOL_QUALITY_FOR_HEAD). Взятые видео уходят из пула: после 2 минут не повторятся."""
-    weak = [i for i, b in enumerate(beats) if b.start < HEAD_SEC and slots[i] is not None and _head_weak(slots[i])]
+    weak = [i for i, b in enumerate(beats) if b.start < HEAD_SEC and slots[i] is not None and _head_weak(slots[i], story)]
     strong = sorted(
         (v for v in videos if isinstance(v.get("quality"), (int, float)) and v["quality"] >= POOL_QUALITY_FOR_HEAD),
         key=head_rank, reverse=True,
@@ -1858,7 +1956,8 @@ def _upgrade_head(beats: list[Beat], slots: list[dict | None], videos: list[dict
 def _fill_head_holes_by_theme(http, clients, plan: ThemePlan, beats: list[Beat], slots: list[dict | None],
                               queries: list[str], *, trials: Path, frames: Path, pool: Path, mix: MixState) -> None:
     """«Весь ролик» (пула нет): куски начала без своего кадра — видео по теме ролика, а не повтор."""
-    holes = [i for i, b in enumerate(beats) if b.start < HEAD_SEC and _head_weak(slots[i])]
+    story = hook_mode(plan.context) == "story"
+    holes = [i for i, b in enumerate(beats) if b.start < HEAD_SEC and _head_weak(slots[i], story)]
     if not holes:
         return
     log(f"Начало ролика: {len(holes)} кусков без своего кадра или со слабым кадром — ищу видео по теме ролика")
@@ -1877,7 +1976,7 @@ def _fill_head_holes_by_theme(http, clients, plan: ThemePlan, beats: list[Beat],
             if hit is None:
                 continue
             if slots[i] is not None:
-                if _head_weak(hit) and float(hit.get("quality") or 0) <= float(slots[i].get("quality") or 0):
+                if _head_weak(hit, story) and float(hit.get("quality") or 0) <= float(slots[i].get("quality") or 0):
                     _drop_slot(pool, hit, mix)  # новое не лучше прежнего
                     continue
                 _drop_slot(pool, slots[i], mix)

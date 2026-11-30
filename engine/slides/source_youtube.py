@@ -41,6 +41,47 @@ class _SilentLogger:
     info = warning = error = debug
 
 
+# Запасные «клиенты» YouTube для скачивания. Обычный клиент на части адресов получает ссылку на файл, которую
+# googlevideo не отдаёт (HTTP 403 «unable to download video data»), «подтвердите, что вы не робот» или «No video formats».
+# Другой клиент отдаёт ту же дорожку по другой ссылке: проверено — tv_embedded скачивает там, где обычный получил 403.
+DOWNLOAD_CLIENTS: tuple[list[str] | None, ...] = (None, ["tv_embedded"], ["android_vr"], ["mweb", "web_safari"], ["tv"])
+_CLIENT_MARKS = ("403", "forbidden", "not a bot", "sign in", "no video formats", "page needs to be reloaded",
+                 "unable to download video data")
+
+
+def client_failure(msg: str) -> bool:
+    """Отказ YouTube, который лечится другим клиентом (а не «ролик удалён» или «нет такого формата»)."""
+    low = (msg or "").lower()
+    return any(m in low for m in _CLIENT_MARKS)
+
+
+def ydl_download(opts: dict, url: str, *, cleanup=None) -> str:
+    """ydl.download([url]) с перебором клиентов YouTube при отказе (403 и т. п.). → какой клиент сработал
+    ("" — обычный). cleanup() вызывается между попытками: недокачанные куски другого клиента не склеиваем.
+    Другая ошибка (удалён, нет формата, сеть) — сразу наружу; все клиенты отказали — ошибка первого (обычного)."""
+    import yt_dlp
+
+    first: Exception | None = None
+    for clients in DOWNLOAD_CLIENTS:
+        run = dict(opts)
+        if clients:
+            run["extractor_args"] = {**(opts.get("extractor_args") or {}), "youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(run) as ydl:
+                ydl.download([url])
+            if clients:
+                log(f"youtube: обычный клиент получил отказ ({str(first)[:80]}), скачалось через {clients[0]}")
+            return clients[0] if clients else ""
+        except Exception as exc:  # noqa: BLE001
+            first = first or exc
+            if not client_failure(str(exc)):
+                raise
+            if cleanup:
+                cleanup()
+    assert first is not None
+    raise first
+
+
 class YouTubeClient:
     name = "youtube"
     SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
@@ -255,14 +296,15 @@ class YouTubeClient:
         except Exception:
             pass
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+            ydl_download(opts, url, cleanup=lambda: self._cleanup_glob(tmp))
         except Exception as exc:
             self._cleanup_glob(tmp)
             if "format is not available" in str(exc):
                 log(f"youtube {cand.id}: нет видео от {self.min_height}p, пропускаю")
                 return False
             log(f"youtube ydl fail {cand.id}: {exc}")
+            if client_failure(str(exc)):
+                return False  # все клиенты уже пробовали — повторять тем же путём без толку
             return self._download_and_cut(url, dest, start=start, clip_sec=clip_sec)
 
         raw = self._resolve_out(tmp)
@@ -306,8 +348,7 @@ class YouTubeClient:
             "ffmpeg_location": str(Path(ff).parent),
         }
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
+            ydl_download(opts, url, cleanup=lambda: self._cleanup_glob(tmp))
         except Exception as exc:
             log(f"youtube head fail: {exc}")
             self._cleanup_glob(tmp)

@@ -101,9 +101,25 @@ def run_full_pipeline(
     from engine.slides.dub_stage import run_dub_stage, source_language, start_dub
     from engine.tts import get_provider
 
+    n_dub = 0 if req.stop_after_chunks else len(get_provider(req.tts.provider).dub_languages(req.tts.options) or [])
+
+    # С переводами ролики на языках занимают большую часть времени (на каждый язык — своя сборка и копии скорости),
+    # поэтому полоса не должна быть «на 90%» в начале этой работы: под языки отдаём долю по их числу.
+    dub_lo = 1.0 - min(0.6, 0.25 * n_dub) if n_dub else 1.0
+    pre_hi = dub_lo * 0.5
+
+    def conv(a: float) -> float:
+        if not n_dub:
+            return a
+        if a <= 0.80:
+            return a / 0.80 * pre_hi
+        if a <= 0.90:
+            return pre_hi + (a - 0.80) / 0.10 * (dub_lo - pre_hi)
+        return dub_lo + (a - 0.90) / 0.10 * (1.0 - dub_lo)
+
     def span(lo: float, hi: float, pct: float, msg: str) -> None:
         if on_progress:
-            on_progress(lo + (hi - lo) * max(0.0, min(1.0, pct)), msg)
+            on_progress(conv(lo + (hi - lo) * max(0.0, min(1.0, pct))), msg)
 
     resume_dir = req.resume_dir
     stage = detect_stage(resume_dir) if resume_dir else "none"

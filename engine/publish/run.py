@@ -142,9 +142,20 @@ def language_mismatch(video_language: str, channel) -> str:
             "если канал выбран по ошибке — ролик лежит в папке, его можно залить вручную куда нужно")
 
 
-def copies_for(channels: list[str]) -> int:
-    """Сколько копий скорости к основному ролику: по одной на каждый канал, кроме первого."""
-    return max(0, len(registry.resolve(channels)) - 1)
+def copies_for(channels: list[str], *, by_language: bool = False) -> int:
+    """Сколько копий скорости к основному ролику: по одной на каждый канал, кроме первого.
+
+    by_language — ролик собирается на нескольких языках, и каждый канал получает версию СВОЕГО языка: копии нужны
+    только каналам одного языка между собой (2 канала на язык → основной + 1 копия на язык, а не 5 копий на 6 каналов).
+    У какого-то канала язык не указан — неизвестно, какая версия ему достанется: считаем по всем каналам."""
+    targets = registry.resolve(channels)
+    total = max(0, len(targets) - 1)
+    if not by_language:
+        return total
+    langs = [registry.normalize(t.channel.language) for t in targets]
+    if not langs or not all(langs):
+        return total
+    return max(0, max(langs.count(x) for x in set(langs)) - 1)
 
 
 def run_publish(req: PublishRequest, state: dict[str, Any], save: Callable[..., None], *,

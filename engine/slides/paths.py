@@ -11,7 +11,8 @@ from pathlib import Path
 from engine.core.config import DATA_DIR, PROJECT_ROOT
 
 RUNS_DIR = DATA_DIR / "runs"
-DESKTOP = Path.home() / "Desktop"
+# STORY_VIDEO_DESKTOP — только для автотестов: готовые папки и копии падают во временную папку, а не на рабочий стол
+DESKTOP = Path(os.environ.get("STORY_VIDEO_DESKTOP") or Path.home() / "Desktop")
 
 DEFAULT_SUBSCRIBE_PATH = PROJECT_ROOT / "assets" / "subscribe.mp4"
 

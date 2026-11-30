@@ -212,8 +212,98 @@ def channel_id(page, handle: str) -> str:
 
 SWITCH_WAIT_SEC = 120  # YouTube подхватывает выбранный канал за 10–50 с (живая проверка) — с запасом
 
+# Пункты меню аватара опознаём не по тексту (он на языке интерфейса), а по значку и команде выбора языка
+_MARK_LANG_ITEM_JS = """() => {
+    const items = [...document.querySelectorAll('ytd-multi-page-menu-renderer ytd-compact-link-renderer')];
+    items.forEach(e => e.removeAttribute('data-sv-pick'));
+    const item = items.find(e => ((e.data || {}).icon || {}).iconType === 'TRANSLATE');
+    if (!item) return false;
+    item.setAttribute('data-sv-pick', '1');
+    return true;
+}"""
+_MARK_ENGLISH_JS = """() => {
+    const items = [...document.querySelectorAll('ytd-multi-page-menu-renderer ytd-compact-link-renderer')];
+    items.forEach(e => e.removeAttribute('data-sv-pick'));
+    const hit = (e) => JSON.stringify((e.data || {}).serviceEndpoint || {}).match(/"selectLanguageCommand":\\{"hl":"([\\w-]+)"/);
+    const item = items.find(e => (hit(e) || [])[1] === 'en') || items.find(e => /^en(-|$)/.test((hit(e) || [])[1] || ''));
+    if (!item) return false;
+    item.setAttribute('data-sv-pick', '1');
+    return true;
+}"""
+
+
+def interface_language(page) -> str:
+    """Язык интерфейса YouTube/Studio на открытой странице (атрибут lang), '' — страница не YouTube или не прочиталась."""
+    try:
+        if "youtube.com" not in page.url:
+            return ""
+        return str(page.evaluate("document.documentElement.lang || ''") or "").strip()
+    except Exception:
+        return ""
+
+
+def is_english(lang: str) -> bool:
+    return lang.lower() == "en" or lang.lower().startswith("en-")
+
+
+def ensure_english(page, *, cancel: CancelToken | None = None) -> str:
+    """Быстрая проверка языка интерфейса; не английский — меняем на English в меню аватара (как человек):
+    весь код выкладки ищет кнопки по английским подписям. Язык хранится в браузере профиля — меняется один раз.
+    → пояснение, что сделано («язык интерфейса был «ru» — переключил на English»), '' если менять не пришлось.
+    Не вышло — не роняем работу (кнопки могут и найтись), а пишем в журнал и возвращаем пояснение с причиной."""
+    lang = interface_language(page)
+    if not lang:  # страница не YouTube (пустая вкладка, вход в Google) — язык читаем на главной
+        try:
+            goto(page, "https://www.youtube.com/")
+        except StudioError:
+            return ""
+        lang = interface_language(page)
+    if not lang or is_english(lang):
+        return ""
+    log(f"Язык интерфейса YouTube «{lang}» — переключаю на English (кнопки Studio ищутся по английским подписям)")
+    why = ""
+    for attempt in (1, 2):
+        try:
+            if "youtube.com" not in page.url or "studio." in page.url:
+                goto(page, "https://www.youtube.com/")
+            pause(cancel)
+            human.click(page, page.locator("button#avatar-btn").first, timeout=20000)
+            page.wait_for_selector("ytd-multi-page-menu-renderer ytd-compact-link-renderer", timeout=10000)
+            if not page.evaluate(_MARK_LANG_ITEM_JS):
+                raise StudioError("в меню аватара нет пункта выбора языка")
+            human.click(page, page.locator('[data-sv-pick="1"]').first, timeout=10000)
+            page.wait_for_timeout(1200)
+            if not page.evaluate(_MARK_ENGLISH_JS):
+                raise StudioError("в списке языков нет English")
+            with page.expect_navigation(wait_until="commit", timeout=30000):
+                human.click(page, page.locator('[data-sv-pick="1"]').first, timeout=10000)
+            page.wait_for_timeout(2500)
+            now = interface_language(page)
+            if is_english(now):
+                msg = f"язык интерфейса YouTube был «{lang}» — переключил на English"
+                log(f"Язык интерфейса: {msg}")
+                return msg
+            why = f"после выбора English интерфейс остался «{now or '?'}»"
+        except CancelledError:
+            raise
+        except Exception as exc:
+            why = str(exc).splitlines()[0][:150] if str(exc) else type(exc).__name__
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+    msg = f"язык интерфейса YouTube «{lang}», на English переключить не удалось ({why}) — поставь English (US) вручную"
+    log(f"Язык интерфейса: {msg}")
+    return msg
+
 
 def switch_to(page, channel, *, cancel: CancelToken | None = None) -> None:
+    """Сделать канал активным в профиле и проверить язык интерфейса (не English — переключить на English)."""
+    _switch_to_channel(page, channel, cancel=cancel)
+    ensure_english(page, cancel=cancel)
+
+
+def _switch_to_channel(page, channel, *, cancel: CancelToken | None = None) -> None:
     """Сделать канал активным в профиле (клик в списке каналов) и убедиться, что он активен ВЕЗДЕ:
     на youtube.com (от его имени пишутся комментарии) и в Studio (выкладка).
 
@@ -839,12 +929,51 @@ def _dialog_text(page) -> str:
         return ""
 
 
+def _open_dialogs_text(page) -> str:
+    """Текст ВСЕХ открытых окон Studio: «подтвердите телефон» и «лимит» показываются отдельным окном поверх окна
+    загрузки (ytcp-dialog), а не внутри него — одно окно загрузки их не покажет."""
+    try:
+        return " ".join(page.eval_on_selector_all("ytcp-uploads-dialog, ytcp-dialog, tp-yt-paper-dialog",
+                                                  "els => els.map(e => e.innerText || '')"))
+    except Exception:
+        return _dialog_text(page)
+
+
+_PHONE_WORDS = (("verify", "phone"), ("подтверд", "телефон"), ("verifica", "tel"), ("überprüf", "telefon"),
+                ("vérifi", "téléphone"), ("weryfik", "telefon"), ("verific", "telefon"))
+
+
+def phone_wanted(text: str) -> bool:
+    """Окно «подтвердите номер телефона» (ролик длиннее 15 минут, свои обложки и т. п.) — на любом языке интерфейса."""
+    low = text.lower()
+    return any(a in low and b in low for a, b in _PHONE_WORDS)
+
+
 def _check_dialog_problems(page) -> None:
-    text = _dialog_text(page).lower()
+    text = _open_dialogs_text(page).lower()
     if any(w in text for w in _LIMIT_WORDS) and ("upload" in text or "загруз" in text):
         raise UploadLimit("YouTube: на канале исчерпан суточный лимит загрузок", time.time() + 24 * 3600)
-    if ("verify" in text and "phone" in text) or ("подтверд" in text and "телефон" in text):
-        raise NeedsUser("YouTube просит подтвердить канал по телефону — сделай это вручную в YouTube Studio")
+    if phone_wanted(text):
+        raise NeedsUser("YouTube просит подтвердить канал по телефону — сделай это вручную в YouTube Studio "
+                        "(для роликов длиннее 15 минут номер телефона обязателен)")
+
+
+def _wait_title(page, cancel: CancelToken | None, timeout_ms: int = 120000) -> None:
+    """Ждём поле названия в окне загрузки. Параллельно смотрим, не встало ли поверх окно с просьбой подтвердить
+    телефон/лимитом: тогда ждать нечего (человек должен вмешаться), а не 2 минуты и столько же повторов."""
+    from engine.publish.studio_kit import LayoutError, el
+
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        if cancel:
+            cancel.check()
+        _check_dialog_problems(page)
+        try:
+            el(page, "title", timeout=3000)
+            return
+        except LayoutError:
+            if time.monotonic() >= deadline:
+                raise
 
 
 def _profile_offset(page) -> tuple[int, int] | None:
@@ -996,7 +1125,7 @@ def upload(cdp_url: str, channel, job: UploadJob, *, cancel: CancelToken | None 
                 how = human.choose_file(page, _UPLOAD_BUTTONS, job.file, what="файл ролика",
                                         fallback_input=el(page, "file_input", state="attached"))
                 log(f"Studio {channel.handle}: файл ролика выбран {how}")
-                el(page, "title", timeout=120000)
+                _wait_title(page, cancel)
                 page.wait_for_timeout(2000)
                 _check_dialog_problems(page)
         if on_draft is not None:

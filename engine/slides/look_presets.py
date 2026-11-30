@@ -32,13 +32,15 @@ SUBS_PRESETS: list[dict[str, str]] = [
 ]
 
 # ---------- цветовая подача (мягко: чтобы кадры одного ролика были «из одного фильма») ----------
+# Тон сдвигается прямо в YUV (lutyuv): colorbalance работает только в RGB — каждый кадр туда и обратно, это
+# в 2,7 раза медленнее всего кодирования и ещё и портит цвет пересчётом. Сдвиг мягкий (≈1–4 уровня из 255).
 GRADES: list[tuple[str, str]] = [
     ("без обработки", ""),
-    ("тёплая", "colorbalance=rs=0.04:rm=0.03:bs=-0.04:bm=-0.03,eq=saturation=1.05"),
-    ("холодная", "colorbalance=rs=-0.03:rm=-0.02:bs=0.05:bm=0.03,eq=saturation=0.97"),
+    ("тёплая", "lutyuv=u=val-1:v=val+1,eq=saturation=1.05"),
+    ("холодная", "lutyuv=u=val+1:v=val-1,eq=saturation=0.97"),
     ("контрастная", "eq=contrast=1.08:saturation=1.08:gamma=0.98"),
     ("выцветшая", "eq=contrast=0.94:saturation=0.88:brightness=0.01"),
-    ("кино", "colorbalance=rs=-0.03:bs=0.04:rh=0.04:bh=-0.03,eq=contrast=1.05"),
+    ("кино", "lutyuv=u=val-1:v=val+1,eq=contrast=1.08"),
 ]
 
 _MOTION_MODES = 6

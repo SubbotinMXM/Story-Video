@@ -82,7 +82,7 @@ def ledger() -> dict:
 
 def _alive(rec: dict, jobs: dict | None) -> bool:
     """Запись держит ролик: переписан, или стоит в очереди и задача жива (не удалена и не отменена)."""
-    if rec.get("status") == "done":
+    if rec.get("status") in ("done", "blocked"):  # чёрный список не снимается удалением задачи
         return True
     if jobs is None:
         return True
@@ -102,9 +102,43 @@ def reserve(vid: str, *, title: str, channel: str, section: str, job: str) -> No
         videos = data.setdefault("videos", {})
         old = videos.get(vid) or {}
         videos[vid] = {**old, "title": title, "channel": channel or old.get("channel", ""), "section": section,
-                       "job": job, "status": old.get("status") if old.get("status") == "done" else "queued",
+                       "job": job, "status": old.get("status") if old.get("status") in ("done", "blocked") else "queued",
                        "at": time.time(), "times": int(old.get("times") or 0) + (1 if old.get("status") == "done" else 0)}
         write_json(FILE, data)
+
+
+def block(vid: str, *, title: str = "", reason: str = "", channel: str = "") -> None:
+    """Чёрный список доноров: ролик без речи (и подобное) не годится для рерайта — с канала больше не берётся,
+    по ссылке не принимается. Один раз и навсегда; снять — unblock()."""
+    if not vid:
+        return
+    with LOCK:
+        data = read_json(FILE, {})
+        rec = data.setdefault("videos", {}).setdefault(vid, {})
+        rec.update(status="blocked", reason=reason, blocked_at=time.time(),
+                   **({"title": title} if title and not rec.get("title") else {}),
+                   **({"channel": channel} if channel and not rec.get("channel") else {}))
+        write_json(FILE, data)
+    log(f"Чёрный список доноров: {vid} «{title or rec.get('title') or ''}» — {reason}")
+
+
+def unblock(vid: str) -> bool:
+    with LOCK:
+        data = read_json(FILE, {})
+        rec = (data.get("videos") or {}).get(vid)
+        if not rec or rec.get("status") != "blocked":
+            return False
+        del data["videos"][vid]
+        write_json(FILE, data)
+    return True
+
+
+def blocked() -> list[dict]:
+    """Чёрный список: [{id, title, channel, reason, at}], новые первыми."""
+    rows = [{"id": vid, "title": rec.get("title") or vid, "channel": rec.get("channel") or "",
+             "reason": rec.get("reason") or "", "at": rec.get("blocked_at") or 0}
+            for vid, rec in ledger().items() if rec.get("status") == "blocked"]
+    return sorted(rows, key=lambda r: -float(r["at"]))
 
 
 def mark_done(vid: str, *, title: str = "") -> None:
@@ -113,6 +147,8 @@ def mark_done(vid: str, *, title: str = "") -> None:
     with LOCK:
         data = read_json(FILE, {})
         rec = data.setdefault("videos", {}).setdefault(vid, {})
+        if rec.get("status") == "blocked":
+            return
         rec.update(status="done", done_at=time.time(), **({"title": title} if title and not rec.get("title") else {}))
         write_json(FILE, data)
 
@@ -126,7 +162,9 @@ def duplicates(urls: list[str], jobs: dict | None = None) -> list[dict]:
         if vid and vid in held:
             rec = held[vid]
             out.append({"url": url, "id": vid, "title": rec.get("title") or vid,
-                        "status": "переписан" if rec.get("status") == "done" else "уже в очереди"})
+                        "status": ("в чёрном списке: " + (rec.get("reason") or "не годится для рерайта")
+                                   if rec.get("status") == "blocked"
+                                   else "переписан" if rec.get("status") == "done" else "уже в очереди")})
     return out
 
 
@@ -378,6 +416,17 @@ def pick(url: str, count: int, *, section: str, keys: list[str], jobs: dict | No
         f"останется {left}")
     return {"channel": title, "id": cid, "videos": chosen, "left": left, "total": len(ranked),
             "all": len(videos), "taken_before": len(ranked) - len(fresh)}
+
+
+def replacement(channel_url: str, *, section: str, keys: list[str], jobs: dict | None = None) -> Video | None:
+    """Следующий залетевший ролик того же канала вместо отбракованного (нет речи и т. п.); None — брать нечего или
+    канал не ответил (задача тогда просто закроется без замены)."""
+    try:
+        got = pick(channel_url, 1, section=section, keys=keys, jobs=jobs)
+    except ChannelError as exc:
+        log(f"Замена донора: канал не ответил ({exc})")
+        return None
+    return got["videos"][0] if got["videos"] else None
 
 
 def spread(entries: list[dict], count: int) -> list[tuple[dict, Video]]:

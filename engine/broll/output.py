@@ -9,7 +9,9 @@ from engine.slides.paths import mkdir_unique, output_root
 
 
 def desktop_dir() -> Path:
-    return Path.home() / "Desktop"
+    from engine.slides.paths import DESKTOP
+
+    return DESKTOP
 
 
 def sanitize_folder_name(text: str, *, max_len: int = 80) -> str:

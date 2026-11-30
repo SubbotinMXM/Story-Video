@@ -57,11 +57,12 @@ def with_analysis(prompt: str, analysis: str) -> str:
 
 
 def analyze(task: str, source: str, folder: Path, *, engine: str, llm, claude_model: str = "",
-            codex_model: str = "", fallback: bool = True, cancel: CancelToken | None = None) -> str:
+            codex_model: str = "", fallback: bool = True, cancel: CancelToken | None = None,
+            fmt: str = _FORMAT, file: str = FILE, what: str = "разбор исходника", report: bool = True) -> str:
     """Шаг 1: разбор исходника → текст разбора (и файл «разбор.txt»). Готовый разбор того же исходника и
     задания берётся из файла. Не вышло — пустая строка: рерайт идёт без разбора (с пометкой в журнале)."""
     sig = hashlib.sha256(f"{task}␟{source}".encode("utf-8")).hexdigest()[:16]
-    path = folder / FILE
+    path = folder / file
     mark = f"[{sig}]\n"
     try:
         saved = path.read_text(encoding="utf-8")
@@ -69,7 +70,7 @@ def analyze(task: str, source: str, folder: Path, *, engine: str, llm, claude_mo
             return saved[len(mark):].strip()
     except OSError:
         pass
-    ask = task + _FORMAT
+    ask = task + fmt
     text = ""
     if engine in ("claude_code", "codex"):
         from engine.core import switches
@@ -80,8 +81,8 @@ def analyze(task: str, source: str, folder: Path, *, engine: str, llm, claude_mo
         for n, eng in enumerate(chain):
             if n > 0 and not sub_ready(eng):
                 continue
-            if prev:
-                switches.report("разбор исходника", prev, eng, why)
+            if prev and report:
+                switches.report(what, prev, eng, why)
             try:
                 text = run_sub(eng, f"{ask}\n\nИСХОДНИК:\n{source}",
                                model=codex_model if eng == "codex" else claude_model, cancel=cancel)
@@ -89,13 +90,13 @@ def analyze(task: str, source: str, folder: Path, *, engine: str, llm, claude_mo
             except RewriteError as exc:
                 if cancel is not None:
                     cancel.check()
-                log(f"Разбор исходника: {SUB_ENGINES[eng]} не ответил ({str(exc)[:120]})")
+                log(f"{what.capitalize()}: {SUB_ENGINES[eng]} не ответил ({str(exc)[:120]})")
                 prev, why = eng, str(exc)[:160]
         if not text:
             if not (fallback and llm and llm[0]):
                 return ""
-            if prev:
-                switches.report("разбор исходника", prev, "llm", why)
+            if prev and report:
+                switches.report(what, prev, "llm", why)
     if not text and llm and llm[0]:
         from engine.slides.llm_client import LLMClient
 
@@ -110,7 +111,7 @@ def analyze(task: str, source: str, folder: Path, *, engine: str, llm, claude_mo
 
         def ask_llm() -> None:
             try:
-                box["text"] = client.complete(label="rewrite_analysis", system=ask, user=f"ИСХОДНИК:\n{source}")
+                box["text"] = client.complete(label="rewrite_analysis" if file == FILE else "rewrite_skeleton", system=ask, user=f"ИСХОДНИК:\n{source}")
             except Exception as exc:  # noqa: BLE001
                 box["error"] = exc
 
@@ -125,7 +126,7 @@ def analyze(task: str, source: str, folder: Path, *, engine: str, llm, claude_mo
             cancel.check()
         if "text" not in box:
             why = str(box.get("error") or f"нет ответа дольше {LLM_TIMEOUT // 60} мин")[:120]
-            log(f"Разбор исходника не получился ({why}) — переписываю без него")
+            log(f"{what.capitalize()} не получился ({why}) — переписываю без него")
             return ""
         text = box["text"]
     text = (text or "").strip()
@@ -134,6 +135,6 @@ def analyze(task: str, source: str, folder: Path, *, engine: str, llm, claude_mo
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(mark + text + "\n", encoding="utf-8")
         except OSError as exc:  # разбор всё равно уходит в шаг 2 — файл лишь для тебя и повторов
-            log(f"Разбор исходника: файл не записался ({exc})")
-        log(f"Разбор исходника готов: {len(text.split())} слов → {path.name}")
+            log(f"{what.capitalize()}: файл не записался ({exc})")
+        log(f"{what.capitalize()} готов: {len(text.split())} слов → {path.name}")
     return text

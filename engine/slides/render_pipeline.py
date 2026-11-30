@@ -95,7 +95,7 @@ def run_render_stage(
     on_progress: ProgressCb | None = None,
 ) -> RenderResult:
     """Рендер — по одному на приложение: параллельный ролик в это время подбирает кадры."""
-    with heavy_stage("Рендер", cancel):
+    with heavy_stage("Рендер", cancel, on_wait=(lambda m: on_progress(0.0, m)) if on_progress else None):
         return _run_render_stage(req, cancel=cancel, on_progress=on_progress)
 
 

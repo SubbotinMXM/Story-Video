@@ -192,7 +192,7 @@ def run_broll(
         )
 
     # сборка видео — по одной на приложение (озвучка выше идёт параллельно)
-    with heavy_stage("Сборка видео", cancel):
+    with heavy_stage("Сборка видео", cancel, on_wait=lambda m: progress(0.58, m)):
 
         def video_prog(pct: float, msg: str) -> None:
             check()

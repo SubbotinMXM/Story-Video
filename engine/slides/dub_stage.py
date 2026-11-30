@@ -88,11 +88,15 @@ def render_dub(
     lang_dir = track.audio.parent
     if track.text is not None and track.text.name != "script.txt":
         shutil.copy2(track.text, lang_dir / "script.txt")
-    with heavy_stage(f"Ролик {lang}", cancel):
+    with heavy_stage(f"Ролик {lang}", cancel, on_wait=lambda m: progress(0.0, m)):
         silent = run_dir / SILENT_NAME
-        if not silent.is_file():
+        had_silent = silent.is_file()
+        # доли по реальному времени: копии скорости — почти всё время ролика (≈85%), сама сборка ≈10%
+        silent_hi = 0.0 if had_silent else 0.3
+        finish_hi = silent_hi + 0.1
+        if not had_silent:
             # видеоряд удалили (старый запуск) — собираем тот же самый заново
-            build_silent(replace(req, keep_segments=False), cancel=cancel, progress=lambda p, m: progress(p * 0.6, f"{lang}: {m}"))
+            build_silent(replace(req, keep_segments=False), cancel=cancel, progress=lambda p, m: progress(p * silent_hi, f"{lang}: {m}"))
         srt = dub_subtitles(track, lang_dir / "subs.srt") if req.subtitles else None
         final = finish_video(
             req,
@@ -100,14 +104,14 @@ def render_dub(
             voice=track.audio,
             srt_path=srt,
             dest=lang_dir / "final.mp4",
-            progress=lambda p, m: progress(0.6 + p * 0.3, f"{lang}: {m}"),
+            progress=lambda p, m: progress(silent_hi + p * (finish_hi - silent_hi), f"{lang}: {m}"),
         )
         folder = export_dub_folder(run_dir, lang_dir, track.language) if req.copy_to_desktop else None
         if folder is not None:
             # копии со сдвигом скорости — в папку своего языка, как у оригинала
             if req.speed_copies > 0:
                 write_speed_copies(final, folder, req.speed_copies, cancel=cancel,
-                                   on_progress=lambda p, m: progress(0.9 + p * 0.1, f"{lang}: {m}"))
+                                   on_progress=lambda p, m: progress(finish_hi + p * (1.0 - finish_hi), f"{lang}: {m}"))
             export_chapters(
                 req, folder, script=lang_dir / "script.txt", timings=track.timings, voice=track.audio, video=final,
                 language=track.language, cache=lang_dir / "chapters.json",
