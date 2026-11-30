@@ -769,6 +769,13 @@ def remove_videos(folder: Path, uploaded: list[Path]) -> str:
     ролик можно пересобрать. Безликие имена файлов получают тему и дату, чтобы в них было легко ориентироваться."""
     if not folder.is_dir():
         return ""
+    # копии скорости, которых нет в списке выложенных (сделаны сверх нужного: запуск начался с другим числом копий,
+    # задачу возобновили после правки настроек), — тоже лишние: ролик выложен, они только занимают место
+    from engine.slides.speed_copies import copy_filename
+
+    extra = [f.with_name(copy_filename(pct, f.name)) for f in uploaded
+             if not re.match(r"^\d+ процент", f.name) for pct in range(90, 111) if pct != 100]
+    uploaded = [*uploaded, *[e for e in extra if e not in uploaded]]
     gone, size = 0, 0
     for f in uploaded:
         try:

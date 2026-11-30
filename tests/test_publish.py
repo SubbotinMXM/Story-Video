@@ -474,6 +474,16 @@ class RunTests(Fixture):
             "Конец терпению.mp3", "Конец терпению.txt", "чужое.mp4"]), "удалено только выложенное видео")
         self.assertIn("Видео удалено", line)
 
+    def test_extra_speed_copies_are_removed_too(self) -> None:
+        folder = self.tmp / "Ролик 30.11 (ES)"
+        folder.mkdir()
+        for name in ("ролик.mp4", "99 процентов ролик.mp4", "101 процент ролик.mp4", "98 процентов ролик.mp4",
+                     "102 процента ролик.mp4", "97 процентов ролик.mp4", "чужое.mp4", "99 процентов чужое.mp4"):
+            (folder / name).write_bytes(b"x")
+        # выложены только основной и 99% — остальные копии сверх нужного тоже уходят, чужие файлы остаются
+        pub.remove_videos(folder, [folder / "ролик.mp4", folder / "99 процентов ролик.mp4"])
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["99 процентов чужое.mp4", "чужое.mp4"])
+
     def test_slides_folder_names(self) -> None:
         folder = self.tmp / "Архимед 30.09"
         folder.mkdir()
