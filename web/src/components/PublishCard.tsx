@@ -25,6 +25,7 @@ import { goTo } from "../lib/nav";
 import { LANGS } from "../lib/langs";
 import { CoverSettingsFields } from "./CoverSettings";
 import { GroupFilter, inFilter, useGroupFilter } from "./GroupFilter";
+import { useProvider } from "./TtsFields";
 
 export type PublishSection = "broll" | "slides";
 
@@ -66,11 +67,40 @@ export function stepOptions(current: number) {
 const key = (profileId: string, channelId: string) =>
   `${profileId}/${channelId}`;
 
-/** Сколько каналов отмечено для выкладки (копий скорости будет столько же). */
+/** Сколько каналов отмечено для выкладки. */
 export function usePublishCount(section: PublishSection = "broll"): number {
   const { settings } = useLoadedSettings();
   const K = keys(section);
   return settings[K.on] ? (settings[K.channels] as string[]).length : 0;
+}
+
+const langCode = (l?: string | null) => String(l ?? "").trim().toLowerCase().split(/[-_]/)[0];
+
+/** Сколько копий скорости будет к каждому ролику (как считает сервер, engine.publish.run.copies_for):
+ *  без перевода — по одной на каждый канал, кроме первого; с переводом на другие языки каждый канал берёт ролик
+ *  своего языка, и копии нужны только каналам одного языка между собой (2 канала на язык → 1 копия). */
+export function useSpeedCopies(section: PublishSection = "broll"): number {
+  const { settings } = useLoadedSettings();
+  const { profiles } = useProfiles();
+  const { spec, values } = useProvider();
+  const K = keys(section);
+  if (!settings[K.on]) return 0;
+  const chosen = new Map<string, string>(); // id канала → язык (один канал в двух профилях считается раз)
+  for (const k of settings[K.channels] as string[]) {
+    const at = k.indexOf("/");
+    const pid = k.slice(0, at);
+    const cid = k.slice(at + 1);
+    const ch = profiles.find((p) => p.id === pid)?.channels.find((c) => c.id === cid);
+    if (ch && !chosen.has(cid)) chosen.set(cid, langCode(ch.language));
+  }
+  const total = Math.max(0, chosen.size - 1);
+  const dubField = spec.fields.find((f) => f.kind === "multi_choice");
+  const dubOn = dubField ? ((values[dubField.key] as string[] | undefined) ?? []).length > 0 : false;
+  const langs = [...chosen.values()];
+  if (!dubOn || !langs.length || langs.some((l) => !l)) return total;
+  const counts = new Map<string, number>();
+  for (const l of langs) counts.set(l, (counts.get(l) ?? 0) + 1);
+  return Math.max(0, Math.max(...counts.values()) - 1);
 }
 
 /** Ролики раздела → YouTube через профили AdsPower: каналы, соавторы, материалы, даты.
@@ -86,6 +116,7 @@ export function PublishCard({
   const { settings: all, update: updateAll } = useLoadedSettings();
   const K = keys(section);
   const slides = section === "slides";
+  const copies = useSpeedCopies(section);
   // поля выкладки раздела под «обычными» именами — дальше разметка одна для обоих разделов
   const settings = {
     ...all,
@@ -226,8 +257,8 @@ export function PublishCard({
                 Синхронизировать с AdsPower
               </Button>
               <span className="pub-count">
-                Выбрано каналов: <b>{count}</b> → копий скорости {count} (100%,
-                99%, 101%…)
+                Выбрано каналов: <b>{count}</b> → копий скорости к каждому ролику:{" "}
+                <b>{copies}</b> (100%, 99%, 101%…){copies < Math.max(0, count - 1) ? " — только между каналами одного языка" : ""}
               </span>
             </div>
             <ul className="pub-hints muted small">

@@ -9,7 +9,7 @@ import { BrollFootageCard, BrollIntroCard, MediaModeCard, MEDIA_MODES, SlidesInt
 import { AiCard } from "../components/AiCard";
 import { MixCard } from "../components/MixCard";
 import { MusicCard } from "../components/MusicCard";
-import { PublishCard, PublishMaterials, usePublishCount } from "../components/PublishCard";
+import { PublishCard, PublishMaterials, useSpeedCopies } from "../components/PublishCard";
 import { useProvider, useTtsNeedsSetup } from "../components/TtsFields";
 import { TemplateRows } from "../components/TemplateRows";
 import { api, type MusicCatalog } from "../lib/api";
@@ -77,7 +77,7 @@ export function StepsPage() {
   const broll = useSource("broll");
   const slides = useSource("slides");
   const src = section === "slides" ? slides : broll;
-  const publishCount = usePublishCount(section);
+  const publishCount = useSpeedCopies(section);
   const { spec, values } = useProvider();
   const ttsMissing = useTtsNeedsSetup();
   const { profiles } = useProfiles();
@@ -258,7 +258,7 @@ export function StepsPage() {
       <div className="page-cards-2">
         <VideoOptionsCard
           copiesNote={
-            publishOn ? `Копий будет ${publishCount} — по числу каналов для выкладки (своя настройка копий не действует)` : undefined
+            publishOn ? `Копий будет ${publishCount} — по каналам для выкладки (своя настройка копий не действует)` : undefined
           }
         />
         {section === "slides" ? (

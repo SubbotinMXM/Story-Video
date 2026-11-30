@@ -2,14 +2,14 @@ import { PageHeader } from "../components/ui";
 import { SaveTemplateButton } from "../components/SaveTemplate";
 import { VoiceTextsCard } from "../components/VoiceTextsCard";
 import { BrollFootageCard, BrollIntroCard } from "../components/SectionCards";
-import { PublishCard, usePublishCount } from "../components/PublishCard";
+import { PublishCard, useSpeedCopies } from "../components/PublishCard";
 import { useSource } from "../components/SourceCard";
 import { VideoOptionsCard, VoiceCard } from "../components/SharedCards";
 import { useLoadedSettings } from "../lib/store";
 
 export function BrollPage() {
   const { settings } = useLoadedSettings();
-  const publishCount = usePublishCount();
+  const publishCount = useSpeedCopies();
   const src = useSource("broll");
 
   return (
@@ -31,7 +31,7 @@ export function BrollPage() {
           <VideoOptionsCard
             copiesNote={
               settings.broll_publish
-                ? `Копий будет ${publishCount} — по числу каналов для выкладки (настройка копий не действует, пока включена выкладка)`
+                ? `Копий будет ${publishCount} — по каналам для выкладки (настройка копий не действует, пока включена выкладка)`
                 : undefined
             }
           />

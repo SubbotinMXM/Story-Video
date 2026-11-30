@@ -7,14 +7,14 @@ import { MusicCard } from "../components/MusicCard";
 import { MediaModeCard, SlidesIntroCard } from "../components/SectionCards";
 import { AiCard } from "../components/AiCard";
 import { MixCard } from "../components/MixCard";
-import { PublishCard, usePublishCount } from "../components/PublishCard";
+import { PublishCard, useSpeedCopies } from "../components/PublishCard";
 import { useLoadedSettings } from "../lib/store";
 
 
 
 export function SlidesPage({ goRuns }: { goRuns: () => void }) {
   const { settings } = useLoadedSettings();
-  const publishCount = usePublishCount("slides");
+  const publishCount = useSpeedCopies("slides");
   const src = useSource("slides");
 
   return (
@@ -43,7 +43,7 @@ export function SlidesPage({ goRuns }: { goRuns: () => void }) {
           <VideoOptionsCard
             copiesNote={
               settings.slides_publish
-                ? `Копий будет ${publishCount} — по числу каналов для выкладки (настройка копий не действует, пока включена выкладка)`
+                ? `Копий будет ${publishCount} — по каналам для выкладки (настройка копий не действует, пока включена выкладка)`
                 : undefined
             }
           />
