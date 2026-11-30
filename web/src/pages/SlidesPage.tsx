@@ -43,7 +43,7 @@ export function SlidesPage({ goRuns }: { goRuns: () => void }) {
           <VideoOptionsCard
             copiesNote={
               settings.slides_publish
-                ? `Копий будет ${publishCount} — по каналам для выкладки (настройка копий не действует, пока включена выкладка)`
+                ? `Копий будет ${publishCount} (с основным роликом — ${publishCount + 1}) — по каналам для выкладки (настройка копий не действует, пока включена выкладка)`
                 : undefined
             }
           />

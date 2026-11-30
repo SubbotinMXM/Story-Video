@@ -258,7 +258,7 @@ export function PublishCard({
               </Button>
               <span className="pub-count">
                 Выбрано каналов: <b>{count}</b> → копий скорости к каждому ролику:{" "}
-                <b>{copies}</b> (100%, 99%, 101%…){copies < Math.max(0, count - 1) ? " — только между каналами одного языка" : ""}
+                <b>{copies}</b> (с основным роликом — {copies + 1} вар.; скорости 100%, 99%, 101%…){copies < Math.max(0, count - 1) ? " — только между каналами одного языка" : ""}
               </span>
             </div>
             <ul className="pub-hints muted small">

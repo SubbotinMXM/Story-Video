@@ -31,7 +31,7 @@ export function BrollPage() {
           <VideoOptionsCard
             copiesNote={
               settings.broll_publish
-                ? `Копий будет ${publishCount} — по каналам для выкладки (настройка копий не действует, пока включена выкладка)`
+                ? `Копий будет ${publishCount} (с основным роликом — ${publishCount + 1}) — по каналам для выкладки (настройка копий не действует, пока включена выкладка)`
                 : undefined
             }
           />

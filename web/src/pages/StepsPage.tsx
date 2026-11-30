@@ -163,7 +163,7 @@ export function StepsPage() {
           note: [
             settings.subtitles ? "субтитры" : "без субтитров",
             settings.subscribe ? "призыв подписаться" : "",
-            copies ? `копий скорости: ${copies}` : "",
+            copies ? `копий скорости: ${copies} (с основным — ${copies + 1} вар.)` : "",
             outDir ? `в ${short(outDir)}` : "на рабочий стол",
           ].filter(Boolean).join(" · "),
         },
@@ -258,7 +258,7 @@ export function StepsPage() {
       <div className="page-cards-2">
         <VideoOptionsCard
           copiesNote={
-            publishOn ? `Копий будет ${publishCount} — по каналам для выкладки (своя настройка копий не действует)` : undefined
+            publishOn ? `Копий будет ${publishCount} (с основным роликом — ${publishCount + 1}) — по каналам для выкладки (своя настройка копий не действует)` : undefined
           }
         />
         {section === "slides" ? (
@@ -330,7 +330,7 @@ export function StepsPage() {
                   ? "исходник пуст"
                   : `${src.kind === "channels" ? `${src.count} (по очереди с каналов-доноров)` : src.count}` +
                     (extraLangs && src.kind !== "audio" ? ` + по ${extraLangs} на других языках` : "") +
-                    (copies ? ` · у каждого копий скорости: ${copies}` : "")
+                    (copies ? ` · у каждого копий скорости: ${copies} (с основным роликом — ${copies + 1} вар.)` : "")
               }
               warn={src.count === 0}
               onEdit={() => go("source")}
