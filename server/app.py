@@ -206,6 +206,14 @@ def _registry_out() -> dict[str, Any]:
     return {"profiles": out}
 
 
+@app.get("/api/publish/nexlev")
+def publish_nexlev() -> dict[str, Any]:
+    """Каналы на монетизации, в профиле которых сейчас нет расширения NexLev (плашка-предупреждение)."""
+    from engine.publish import nexlev
+
+    return {"channels": nexlev.warnings()}
+
+
 @app.get("/api/publish/profiles")
 def publish_profiles() -> dict[str, Any]:
     """Запомненные профили и каналы (без обращения к AdsPower)."""

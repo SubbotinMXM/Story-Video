@@ -53,6 +53,62 @@ class CommentTests(unittest.TestCase):
         with mock.patch("engine.publish.youtube._act", lambda c: None):
             self.assertEqual(comments._reply_text(page, thread, "ответ нейросети", None), ("ответ нейросети", False))
 
+    def _answer(self, todo, send, thread=lambda page, cid: mock.MagicMock()):
+        """Прогон answer_comments с подменённой Studio: «Без ответа» отдаёт todo, пока на них не ответили."""
+        import contextlib
+
+        channel = mock.MagicMock(id="UC1", handle="@k")
+        with mock.patch("engine.publish.youtube.studio_page", lambda url: contextlib.nullcontext(mock.MagicMock())), \
+                mock.patch("engine.publish.youtube.switch_to"), mock.patch("engine.publish.youtube.goto"), \
+                mock.patch("engine.publish.studio_kit.diagnose", return_value="папка"), \
+                mock.patch("engine.publish.youtube._check_dialog_problems"), \
+                mock.patch.object(comments, "_read_inbox", lambda page: list(todo)), \
+                mock.patch.object(comments, "generate_replies", lambda cs, llm: {c.id: "Спасибо!" for c in cs}), \
+                mock.patch.object(comments, "_thread", thread), \
+                mock.patch.object(comments, "_heart", return_value=False), \
+                mock.patch.object(comments, "_reply_text", lambda page, t, ai, cancel: (ai, False)), \
+                mock.patch.object(comments, "_send_reply", send):
+            return comments.answer_comments("ws://x", channel, llm=None)
+
+    def test_one_broken_comment_does_not_stop_the_rest(self) -> None:
+        sent = []
+
+        def send(page, cid, text, cancel):
+            if cid == "c2":
+                raise TimeoutError("поле ответа пропало")
+            sent.append(cid)
+            return True
+
+        lines = self._answer([comments.Comment(f"c{i}", "v", "@a", "ок") for i in (1, 2, 3)], send)
+        self.assertEqual(sent, ["c1", "c3"])
+        self.assertEqual(comments.answered("UC1"), {"c1", "c3"})  # на c2 попробуем в следующий раз
+        self.assertIn("не вышло ответить: 1", lines[0])
+
+    def test_stops_when_every_comment_fails(self) -> None:
+        from engine.publish import youtube
+
+        calls = []
+
+        def send(page, cid, text, cancel):
+            calls.append(cid)
+            raise TimeoutError("поле ответа пропало")
+
+        with self.assertRaises(youtube.StudioError):
+            self._answer([comments.Comment(f"c{i}", "v", "@a", "ок") for i in range(10)], send)
+        self.assertEqual(len(calls), comments.MAX_FAILS_IN_ROW)
+
+    def test_reply_not_sent_into_another_field(self) -> None:
+        from engine.publish import youtube
+
+        page, thread = mock.MagicMock(), mock.MagicMock()
+        thread.locator.return_value.first.input_value.return_value = "чужой текст"
+        with mock.patch.object(comments, "_thread", return_value=thread), \
+                mock.patch.object(comments.human, "click") as click, mock.patch.object(comments.human, "clear_field"), \
+                mock.patch.object(comments.human, "type_text"), mock.patch("engine.publish.youtube._act"):
+            with self.assertRaises(youtube.StudioError):
+                comments._send_reply(page, "c1", "Спасибо!", None)
+        self.assertEqual(click.call_count, 1)  # только по полю, «Отправить» не нажата
+
     def test_answered_remembered(self) -> None:
         comments.remember("UC1", "c1")
         self.assertEqual(comments.answered("UC1"), {"c1"})

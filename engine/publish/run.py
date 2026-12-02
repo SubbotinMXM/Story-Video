@@ -19,7 +19,7 @@ from typing import Any
 
 from engine.core.cancel import CancelToken
 from engine.core.logutil import log
-from engine.publish import collabs, materials, registry, schedule, youtube
+from engine.publish import collabs, materials, nexlev, registry, schedule, youtube
 from engine.publish.adspower import AdsPower, AdsPowerDown
 
 ProgressCb = Callable[[float, str], None]
@@ -255,6 +255,15 @@ def run_publish(req: PublishRequest, state: dict[str, Any], save: Callable[..., 
                         save(channels=results)
                         live.finish(t, rec)
                         continue
+                    if not rec.get("nexlev") and nexlev.blocked(t.channel.id):
+                        # на этом канале NexLev уже не нашёлся (человека позвала первая выкладка) — не открываем
+                        # профиль и не занимаем дату, ждём расширение. «Продолжить» на той первой пробует сразу
+                        rec.update(status=WAITING, error=nexlev.WAIT_TEXT)
+                        log(f"Выкладка: {t.label()} — {nexlev.WAIT_TEXT}")
+                        results[t.key] = rec
+                        save(channels=results)
+                        live.finish(t, rec)
+                        continue
                     if req.publish_now:
                         rec["publish_at"] = datetime.now(schedule.MSK).isoformat()  # сразу: день в расписании не занимаем
                     elif "publish_at" in rec and datetime.fromisoformat(rec["publish_at"]) < datetime.now(schedule.MSK) + schedule.MIN_AHEAD:
@@ -322,6 +331,11 @@ def run_publish(req: PublishRequest, state: dict[str, Any], save: Callable[..., 
                                 _coauthor_failed(rec, co, next((n for n in up.notes if "соавтор" in n),
                                                                "приглашение не создалось"))
                         live.set(t, pct=100)
+                        rec.pop("nexlev", None)
+                        if any(str(n).startswith("монетизация") for n in up.notes):
+                            nexlev.mark_ok(t.channel.id, pid, t.label())
+                        else:
+                            nexlev.forget(t.channel.id)
                         if req.comment.strip():
                             live.after_upload(t, "комментарий-призыв под вышедшими роликами")
                             # этот ролик ещё в отложке — призыв под теми, что уже вышли (обычно один)
@@ -361,6 +375,14 @@ def run_publish(req: PublishRequest, state: dict[str, Any], save: Callable[..., 
                         raise PublishLimit(ADSPOWER_DOWN, time.time() + ADSPOWER_POLL_SEC) from None
                     except youtube.UploadLimit as exc:
                         rec.update(status=LIMIT, error=str(exc), retry_at=exc.until)
+                    except youtube.NoNexLev as exc:
+                        told = nexlev.known_missing(t.channel.id) and not rec.get("nexlev")
+                        nexlev.mark_missing(t.channel.id, pid, t.label())
+                        if told:  # про этот канал человека уже позвали — эта выкладка просто ждёт
+                            rec.update(status=WAITING, error=nexlev.WAIT_TEXT)
+                        else:
+                            rec.update(status=FAILED, error=str(exc), needs_user=True, nexlev=True)
+                        log(f"Выкладка: {t.label()} — ✗ {rec['error']}")
                     except Exception as exc:
                         if cancel is not None and cancel.is_cancelled():
                             raise
@@ -387,6 +409,9 @@ def run_publish(req: PublishRequest, state: dict[str, Any], save: Callable[..., 
     failed = [t for t in targets if (results.get(t.key) or {}).get("status") == FAILED]
     limited = [t for t in targets if (results.get(t.key) or {}).get("status") == LIMIT]
     drafts = [d for t in targets for d in (results.get(t.key) or {}).get("drafts", [])]
+    held = [t for t in targets if (results.get(t.key) or {}).get("status") == WAITING]
+    if held and not failed and not limited:
+        raise PublishLimit("; ".join(_line(t, results[t.key]) for t in held), time.time() + nexlev.RECHECK_SEC)
     if failed or limited:
         summary = "; ".join(_line(t, results[t.key]) for t in failed + limited)
         if drafts:
@@ -571,7 +596,8 @@ class _Live:
     def finish(self, t, rec: dict) -> None:
         status = rec.get("status")
         stage = {"done": "выложено ✓", "limit": "лимит YouTube — продолжу позже",
-                 WAITING: "жду AdsPower — продолжу сам"}.get(status) or \
+                 WAITING: "жду NexLev — продолжу сам" if rec.get("error") == nexlev.WAIT_TEXT
+                 else "жду AdsPower — продолжу сам"}.get(status) or \
             f"ошибка: {str(rec.get('error') or '')[:160]}"
         self.set(t, status=status or "failed", stage=stage, pct=100 if status == DONE else self.rows[t.key]["pct"])
         self.current = ""
@@ -753,7 +779,7 @@ def _line(t: registry.Target, rec: dict) -> str:
     if status == SKIPPED:
         return f"— {t.label()}: {rec.get('error')}"
     if status == WAITING:
-        return f"⏸ {t.label()}: жду AdsPower"
+        return f"⏸ {t.label()}: " + ("жду AdsPower" if rec.get("error") in (None, "", ADSPOWER_DOWN) else str(rec["error"]))
     return f"… {t.label()}: не выкладывался"
 
 
@@ -899,13 +925,14 @@ def run_comments(channels: list[str], adspower: tuple[str, str], llm: tuple[str,
 
 
 def _remember_created_playlist(t, notes: list[str]) -> None:
-    """Программа создала на канале плейлист «Для вас» — в учёт: следующие ролики идут в него, второй не создаётся."""
-    name = youtube.created_playlist(notes)
+    """Программа создала на канале плейлист «Для вас» или нашла там единственный, о котором не знала, — в учёт:
+    следующие ролики идут в него."""
+    name = youtube.created_playlist(notes) or youtube.only_playlist(notes)
     if name:
         try:
             registry.add_playlist(t.channel.id, name)
         except Exception as exc:  # noqa: BLE001 — учёт не должен ронять выкладку
-            log(f"Плейлист «{name}» создан, но в учёт не записался: {exc}")
+            log(f"Плейлист «{name}» в учёт не записался: {exc}")
 
 
 def run_fix_video(key: str, url: str, adspower: tuple[str, str], *, thumbnail: Path | None = None,

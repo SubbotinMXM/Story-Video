@@ -74,6 +74,10 @@ class NeedsUser(StudioError):
     """Окно, которое программа не проходит сама: вход, «подтвердите, что это вы», новые правила."""
 
 
+class NoNexLev(NeedsUser):
+    """В профиле канала на монетизации нет расширения NexLev — рекламу расставить нечем."""
+
+
 NOT_READY = "загрузка в YouTube Studio подключается на следующем этапе (нужны профили с выполненным входом)"
 # работа с живой Studio подключена (поиск каналов и загрузка)
 READY = True
@@ -1147,8 +1151,9 @@ def upload(cdp_url: str, channel, job: UploadJob, *, cancel: CancelToken | None 
                 with step(page, "плейлист"):
                     picked = _pick_playlist(page, cancel, want=list(job.playlist_hint or []), create=job.new_playlist)
                     notes += picked
-                    if created_playlist(picked):
-                        job.playlist_hint = [created_playlist(picked)]  # заставка, подсказка и проверка — по нему
+                    actual = created_playlist(picked) or only_playlist(picked)
+                    if actual:
+                        job.playlist_hint = [actual]  # заставка, подсказка и проверка — по нему
             except StudioError as exc:
                 # плейлист ещё раз проверяется и ставится после сохранения (_audit_playlist) — из-за него
                 # выкладку не роняем; обрыв связи — роняем (очередь подождёт VPN)
@@ -1842,9 +1847,15 @@ def _audit_playlist(page, url: str, job: UploadJob, cancel) -> list[str]:
     trigger = page.locator("ytcp-video-metadata-playlists").first
     try:
         notes = _pick_playlist(page, cancel, trigger=trigger, want=names, create=job.new_playlist)
-        _act(cancel)
-        human.click(page, page.locator("ytcp-button#save").first)
-        page.wait_for_timeout(5000)
+        if only_playlist(notes):
+            names = [only_playlist(notes)]  # на канале один плейлист с другим названием — он и нужен
+            job.playlist_hint = list(names)
+        save = page.locator("ytcp-button#save").first
+        saved = save.get_attribute("aria-disabled") != "true"  # неактивна — ролик уже в плейлисте, менять нечего
+        if saved:
+            _act(cancel)
+            human.click(page, save)
+            page.wait_for_timeout(5000)
         goto(page, f"{STUDIO}/video/{_video_id(url)}/edit")
         page.wait_for_timeout(6000)
     except (StudioError, LayoutError):
@@ -1854,7 +1865,7 @@ def _audit_playlist(page, url: str, job: UploadJob, cancel) -> list[str]:
             raise
         return [f"плейлист «{names[0]}» не стоит и поставить не вышло ({str(exc).splitlines()[0][:80]}) — поставь в Studio"]
     if has(shown()):
-        return [f"плейлист «{names[0]}» не стоял — поставил после сохранения", *notes]
+        return [f"плейлист «{names[0]}» не стоял — поставил после сохранения", *notes] if saved else notes
     return [f"плейлист «{names[0]}» не стоит — поставь в Studio сам ({url})", *notes]
 
 
@@ -1962,9 +1973,12 @@ def fix_video(cdp_url: str, channel, url: str, *, thumbnail: Path | None = None,
         want_pl = len(names) == 1 and names[0].casefold() not in shown_playlist().casefold()
         if want_pl:
             with step(page, "доделка: плейлист"):
-                notes += _pick_playlist(page, cancel, trigger=page.locator("ytcp-video-metadata-playlists").first,
+                picked = _pick_playlist(page, cancel, trigger=page.locator("ytcp-video-metadata-playlists").first,
                                         want=names, create=create_playlist)
-                changed = True
+                notes += picked
+                names = [only_playlist(picked) or names[0]]
+                # «Save» неактивна — ролик уже в этом плейлисте: сохранять нечего, это не ошибка
+                changed = changed or el(page, "video_save").get_attribute("aria-disabled") != "true"
         if not changed:
             return notes or [f"ролик {url}: доделывать нечего — плейлист уже стоит"]
         with step(page, "доделка: сохранить"):
@@ -2065,6 +2079,18 @@ def created_playlist(notes: list[str]) -> str:
 _NEW_PLAYLIST_ITEM = re.compile(r"playlist|плейлист|playlista|plejlist|lista|liste", re.I)
 
 
+PLAYLIST_ONLY = "на канале один плейлист"
+
+
+def only_playlist(notes: list[str]) -> str:
+    """Название единственного плейлиста канала, если оно оказалось не тем, что ждали (по пометке), иначе ''."""
+    for n in notes or []:
+        m = re.match(re.escape(PLAYLIST_ONLY) + r" «(.+)» — ", str(n))
+        if m:
+            return m.group(1)
+    return ""
+
+
 def _create_playlist(page, cancel: CancelToken | None, name: str) -> None:
     """В открытом окне выбора плейлистов: «Новый плейлист» → «Новый плейлист» в меню → название → «Создать».
     Видимость Studio по умолчанию — «Открытый доступ». Ждём, пока плейлист появится в списке окна."""
@@ -2141,6 +2167,12 @@ def _pick_playlist(page, cancel: CancelToken | None, trigger=None, want: list[st
             notes.append(f"плейлиста «{names[0]}» нет в списке канала ({', '.join(labels)[:120]}) — не выбран")
     elif n == 1:
         target = 0
+        # плейлист на канале есть, а программа о нём не знала (завели после поиска каналов, переименовали):
+        # берём его и запоминаем, а не ждём на ролике название, которого нет
+        only = _box_label(boxes.nth(0))
+        expected = names[0] if len(names) == 1 else create
+        if only and expected and expected.casefold() not in only.casefold():
+            notes.append(f"{PLAYLIST_ONLY} «{only}» — ролик в нём (а не в «{expected}»), запомнил для следующих роликов")
     if target is not None:
         box = boxes.nth(target)
         for _try in range(2):

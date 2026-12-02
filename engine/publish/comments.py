@@ -22,6 +22,7 @@ from engine.publish.store import LOCK, read_json, write_json
 
 ANSWERED_FILE = "answered.json"
 MAX_PER_RUN = 300  # «все» — но с предохранителем от бесконечного прохода
+MAX_FAILS_IN_ROW = 3  # столько комментариев подряд не вышло — дело не в комментарии, останавливаемся
 BATCH = 25  # комментариев на один запрос к нейросети
 
 _SYSTEM = """Ты ведёшь YouTube-канал с аудиорассказами и отвечаешь зрителям в комментариях от имени канала.
@@ -106,6 +107,8 @@ def answer_comments(cdp_url: str, channel, *, llm: tuple[str, str, str] | None,
 
     set_channel(channel.handle or channel.id)
     hearts = replies = skipped = from_youtube = 0
+    broken: set[str] = set()  # не вышло в этот раз — не трогаем до следующего прохода
+    fails_in_row = 0
     with youtube.studio_page(cdp_url) as page:
         with step(page, "комментарии: переключение на канал"):
             youtube.switch_to(page, channel, cancel=cancel)
@@ -117,7 +120,7 @@ def answer_comments(cdp_url: str, channel, *, llm: tuple[str, str, str] | None,
                 youtube.goto(page, f"{youtube.STUDIO}/channel/{channel.id}/comments/inbox")
                 page.wait_for_timeout(6000)
                 done = answered(channel.id)
-                todo = [c for c in _read_inbox(page) if c.id not in done]
+                todo = [c for c in _read_inbox(page) if c.id not in done and c.id not in broken]
             if not todo:
                 break
             log(f"Studio {channel.handle}: комментариев без ответа — {len(todo)} (порция {rounds})")
@@ -138,22 +141,37 @@ def answer_comments(cdp_url: str, channel, *, llm: tuple[str, str, str] | None,
                     remember(channel.id, c.id)
                     log(f"Studio {channel.handle}: пропуск (спам/ссылка/оскорбление): «{c.text[:60]}»")
                     continue
-                with step(page, f"комментарий {c.author}: «{c.text[:40]}»"):
-                    thread = _thread(page, c.id)
-                    if thread is None:
-                        continue  # уже ушёл из «Без ответа» (ответили вручную)
-                    if _heart(page, thread, cancel):
-                        hearts += 1
-                    text, suggested = _reply_text(page, thread, ai.get(c.id), cancel)
-                    remember(channel.id, c.id)  # даже без ответа — не крутиться на нём бесконечно
+                try:
+                    with step(page, f"комментарий {c.author}: «{c.text[:40]}»"):
+                        thread = _thread(page, c.id)
+                        if thread is None:
+                            continue  # уже ушёл из «Без ответа» (ответили вручную)
+                        if _heart(page, thread, cancel):
+                            hearts += 1
+                        text, suggested = _reply_text(page, thread, ai.get(c.id), cancel)
+                        progressed = True
+                        if not text:
+                            remember(channel.id, c.id)  # без ответа — не крутиться на нём бесконечно
+                            log(f"Studio {channel.handle}: нет ни варианта YouTube, ни ответа нейросети — "
+                                f"«{c.text[:60]}»")
+                            continue
+                        sent = _send_reply(page, c.id, text, cancel)
+                        remember(channel.id, c.id)
+                        fails_in_row = 0
+                        if not sent:
+                            continue
+                        replies += 1
+                        from_youtube += int(suggested)
+                        log(f"Studio {channel.handle}: ответ{' (вариант YouTube)' if suggested else ''} на "
+                            f"«{c.text[:50]}» → «{text}»")
+                except youtube.StudioError as exc:
+                    # один комментарий не должен обрывать ответы остальным
+                    fails_in_row += 1
+                    if "нет связи" in str(exc) or fails_in_row >= MAX_FAILS_IN_ROW:
+                        raise
+                    broken.add(c.id)
                     progressed = True
-                    if not text:
-                        log(f"Studio {channel.handle}: нет ни варианта YouTube, ни ответа нейросети — «{c.text[:60]}»")
-                        continue
-                    _send_reply(page, thread, text, suggested, cancel)
-                    replies += 1
-                    from_youtube += int(suggested)
-                    log(f"Studio {channel.handle}: ответ{' (вариант YouTube)' if suggested else ''} на «{c.text[:50]}» → «{text}»")
+                    break  # открываем «Без ответа» заново: чистая страница без недописанных окон
                 if hearts + replies + skipped >= MAX_PER_RUN:
                     break
             if not progressed:
@@ -162,6 +180,8 @@ def answer_comments(cdp_url: str, channel, *, llm: tuple[str, str, str] | None,
         log(f"Studio {channel.handle}: новых комментариев без ответа нет")
         return ["комментарии: новых без ответа нет"]
     line = f"комментарии: ответов {replies} (вариантов YouTube {from_youtube}), сердечек {hearts}"
+    if broken:
+        line += f", не вышло ответить: {len(broken)} (повторю в следующий раз)"
     return [line + (f", пропущено (спам/ссылки/оскорбления) {skipped}" if skipped else "")]
 
 
@@ -219,14 +239,23 @@ def _scroll_list(page, threads) -> None:
     page.wait_for_timeout(random.randint(1800, 3000))
 
 
+# Studio на ходу убирает из списка отвеченные комментарии, и «седьмой по счёту» становится другим. Поэтому
+# нужный комментарий помечаем атрибутом и дальше работаем с ним по метке, а не по номеру.
+_PIN_JS = """(e, id) => { document.querySelectorAll('ytcp-comment-thread[data-sv-comment]')
+    .forEach(n => n.removeAttribute('data-sv-comment')); e.setAttribute('data-sv-comment', id); }"""
+
+
 def _thread(page, comment_id: str):
+    """Комментарий по его ID (искать заново перед каждым действием: список перестраивается). Нет в списке — None."""
     threads = page.locator("ytcp-comment-thread")
     for k in range(threads.count()):
         t = threads.nth(k)
         try:
             if t.evaluate(_DATA_JS).get("commentId") == comment_id:
-                human.reach(page, t)  # колесом до комментария
-                return t
+                t.evaluate(_PIN_JS, comment_id)
+                pinned = page.locator(f'ytcp-comment-thread[data-sv-comment="{comment_id}"]').first
+                human.reach(page, pinned)  # колесом до комментария
+                return pinned
         except Exception:
             continue
     return None
@@ -269,14 +298,31 @@ def _reply_text(page, thread, ai_reply: str | None, cancel) -> tuple[str, bool]:
     return ai_reply or "", False
 
 
-def _send_reply(page, thread, text: str, suggested: bool, cancel) -> None:
+def _send_reply(page, comment_id: str, text: str, cancel) -> bool:
+    """Набрать ответ под этим комментарием и отправить. False — комментария в списке уже нет (ответили вручную).
+    Перед отправкой комментарий ищется заново и проверяется, что в его поле именно наш текст: лучше не ответить,
+    чем отправить ответ под чужой комментарий."""
     from engine.publish import youtube
 
+    thread = _thread(page, comment_id)
+    if thread is None:
+        return False
     box = thread.locator("#reply-dialog-container textarea").first
+    if not box.count():  # список перестроился и поле ответа закрылось — открываем снова
+        youtube._act(cancel)
+        human.click(page, thread.locator("#reply-button").first)
+        box.wait_for(timeout=15000)
     youtube._act(cancel)
     human.click(page, box)
     human.clear_field(page)
     human.type_text(page, text, cancel)
+    thread = _thread(page, comment_id)  # пока печатали, список мог сдвинуться
+    if thread is None:
+        return False
+    typed = thread.locator("#reply-dialog-container textarea").first.input_value(timeout=5000)
+    if " ".join(typed.split()) != " ".join(text.split()):
+        raise youtube.StudioError("в поле ответа не наш текст (список комментариев сдвинулся) — не отправляю")
     youtube._act(cancel)
     human.click(page, thread.locator("#reply-dialog-container #submit-button").first)
     page.wait_for_timeout(3000)
+    return True

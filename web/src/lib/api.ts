@@ -459,6 +459,7 @@ export const api = {
       multiple,
     }),
   reveal: (path: string) => request<{ ok: boolean }>("POST", "/api/reveal", { path }),
+  nexlev: () => request<{ channels: { channel_id: string; label: string }[] }>("GET", "/api/publish/nexlev"),
   open: (path: string) => request<{ ok: boolean }>("POST", "/api/open", { path }),
   claudeStatus: () => request<SubStatus>("GET", "/api/claude/status"),
   claudeCheck: () => request<{ ok: boolean; message: string }>("POST", "/api/claude/check"),

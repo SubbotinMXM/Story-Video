@@ -459,6 +459,35 @@ class RunTests(Fixture):
         self.assertTrue(self.folder.is_dir(), "папка остаётся")
         self.assertFalse(list(self.folder.glob("*.mp4")), "все каналы готовы, «не оставлять» — видео удалено")
 
+    def test_missing_nexlev_asks_once_then_other_runs_wait(self) -> None:
+        """02.12: без NexLev на одном канале десять выкладок подряд упали одной и той же ошибкой."""
+        from engine.publish import nexlev
+
+        calls = []
+        installed = []
+
+        def upload(cdp, channel, job, cancel=None, progress=None, **kw):
+            calls.append(channel.id)
+            if not installed:
+                raise youtube.NoNexLev("в профиле нет расширения NexLev")
+            return youtube.Uploaded("u", ["монетизация: реклама каждые 20 с"], None, True)
+
+        first, second = {}, {}
+        req = self.request(["p1/UCa"])
+        with mock.patch.dict("os.environ", {"STORY_VIDEO_ADSPOWER_DIR": str(self.tmp / "ads")}):
+            with self.assertRaises(RuntimeError) as err:
+                self.run_job(req, first, upload)
+            self.assertIn("ждёт тебя", str(err.exception))
+            with self.assertRaises(pub.PublishLimit) as wait:
+                self.run_job(req, second, upload)
+            self.assertIn("жду NexLev", str(wait.exception))
+            self.assertEqual(calls, ["UCa"], "вторая выкладка профиль не открывает")
+            installed.append(True)
+            self.run_job(req, first, upload)  # «Продолжить» на первой пробует сразу
+            self.run_job(req, second, upload)  # и ждущая проходит
+            self.assertEqual(calls, ["UCa"] * 3)
+            self.assertFalse(nexlev.known_missing("UCa"))
+
     def test_remove_keeps_text_voice_chapters_and_names_them(self) -> None:
         folder = self.tmp / "Конец терпению_20261107-111324"
         folder.mkdir()
@@ -1406,6 +1435,62 @@ class PlaylistToggleTest(unittest.TestCase):
             notes = youtube._pick_playlist(page, None)
         self.assertEqual(notes, [])
         self.assertNotIn(boxes.first, clicks, "выбранный плейлист не трогаем")
+
+
+class UnknownPlaylistTest(unittest.TestCase):
+    """02.12: на канале был плейлист «истории», а программа о нём не знала — ждала «Для вас» и пыталась сохранить
+    ролик, в котором менять нечего («Save» неактивна), по кругу."""
+
+    NOTE = youtube.PLAYLIST_ONLY + " «истории» — ролик в нём (а не в «Для вас»), запомнил для следующих роликов"
+
+    def test_only_playlist_is_reported(self):
+        page, box = mock.MagicMock(), mock.MagicMock()
+        boxes = mock.MagicMock()
+        boxes.count.return_value = 1
+        boxes.nth.return_value = box
+        box.evaluate.return_value = "истории"
+        box.get_attribute.return_value = ""  # уже отмечен
+        page.locator.side_effect = lambda sel: boxes if "playlists-list" in sel else mock.MagicMock()
+        from engine.publish import human as human_mod
+
+        with mock.patch.object(youtube, "_act", lambda c=None: None), \
+                mock.patch("engine.publish.studio_kit.el", lambda p, key, **kw: mock.MagicMock()), \
+                mock.patch.object(human_mod, "click", lambda *a, **k: None):
+            notes = youtube._pick_playlist(page, None, create="Для вас")
+            self.assertEqual(youtube.only_playlist(notes), "истории")
+            self.assertEqual(youtube._pick_playlist(page, None, want=["истории"]), [])
+
+    def test_audit_accepts_it_without_saving(self):
+        page = mock.MagicMock()
+        field = page.locator.return_value.first
+        field.inner_text.return_value = "истории"
+        field.get_attribute.return_value = "true"  # «Save» неактивна
+        job = mock.MagicMock(playlist_hint=[], new_playlist="Для вас")
+        clicks = []
+        from engine.publish import human as human_mod
+
+        with mock.patch.object(youtube, "goto", lambda *a, **k: None), \
+                mock.patch.object(human_mod, "click", lambda *a, **k: clicks.append(a)), \
+                mock.patch.object(youtube, "_pick_playlist", return_value=[self.NOTE]):
+            notes = youtube._audit_playlist(page, "https://youtu.be/abcdefghijk", job, None)
+        self.assertEqual(notes, [self.NOTE])
+        self.assertEqual(clicks, [])
+        self.assertEqual(job.playlist_hint, ["истории"])
+
+    def test_fix_video_with_nothing_to_save_is_not_an_error(self):
+        page, save, cm = mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
+        page.locator.return_value.first.inner_text.return_value = "истории"
+        save.get_attribute.return_value = "true"
+        cm.__enter__.return_value = page
+        with mock.patch.object(youtube, "studio_page", return_value=cm), \
+                mock.patch.object(youtube, "switch_to", lambda *a, **k: None), \
+                mock.patch.object(youtube, "goto", lambda *a, **k: None), \
+                mock.patch.object(youtube, "_pick_playlist", return_value=[self.NOTE]), \
+                mock.patch.object(youtube, "_thumb_srcs", lambda p: set()), \
+                mock.patch("engine.publish.studio_kit.el", lambda p, key, **kw: save):
+            notes = youtube.fix_video("ws://x", registry.Channel(id="UC1", name="К", handle="@k"),
+                                      "https://youtu.be/abcdefghijk", playlists=[], create_playlist="Для вас")
+        self.assertEqual(notes, [self.NOTE])
 
 
 class SafeguardsTest(unittest.TestCase):

@@ -112,8 +112,10 @@ def monetization(page, cancel: CancelToken | None = None) -> list[str]:
         placer.locator("button").first.wait_for(state="visible", timeout=NEXLEV_WAIT_MS)
     except Exception:
         folder = diagnose(page, "монетизация: нет NexLev", RuntimeError("нет панели NexLev"))
-        raise _needs_user("в профиле нет расширения NexLev (или оно не загрузилось) — поставь его в профиль, "
-                          f"потом «Продолжить». Снимок: {folder}") from None
+        from engine.publish.youtube import NoNexLev
+
+        raise NoNexLev("в профиле нет расширения NexLev (или оно не загрузилось) — поставь его в профиль, "
+                       f"потом «Продолжить». Снимок: {folder}") from None
     count = _place_ads(page, cancel)
     _automatic_off(page, cancel)  # на случай, если галочка вернулась
     _act(cancel)
