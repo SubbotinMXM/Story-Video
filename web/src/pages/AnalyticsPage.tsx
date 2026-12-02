@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, BarChart3, Check, Clock, Globe2, Pencil, Plus, RefreshCw, Tags, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, BarChart3, Check, Clock, Globe2, Pencil, Plus, RefreshCw, Tags, Trash2, X, ExternalLink } from "lucide-react";
 import { Badge, Button, Card, Empty, PageHeader, Progress, Select, Toggle } from "../components/ui";
 import { api, type AnalyticsAuto, type AnalyticsGroup, type AnalyticsRow, type PublishProfile } from "../lib/api";
 import { useJobs, useLoadedSettings, useProfiles, useToasts } from "../lib/store";
@@ -332,7 +332,17 @@ export function AnalyticsPage({ active }: { active: boolean }) {
                 {list.map((r) => (
                   <tr key={r.channel_id}>
                     <td>
-                      <div className="an-name">{r.name}</div>
+                      <a
+                        className="an-name an-channel"
+                        href={`https://www.youtube.com/channel/${r.channel_id}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="Открыть канал на YouTube глазами зрителя (не Studio)"
+                      >
+                        {r.name.replace(/\S+\s*$/, "")}
+                        {/* значок не отрывается от последнего слова названия */}
+                        <span className="an-nowrap">{/\S+(?=\s*$)/.exec(r.name)?.[0]} <ExternalLink size={13} /></span>
+                      </a>
                       <div className="muted small">
                         {r.handle} · {r.profile}
                       </div>

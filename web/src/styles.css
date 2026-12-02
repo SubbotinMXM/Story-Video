@@ -1677,6 +1677,12 @@ code {
 .an-table .num .an-delta { display: inline-block; }
 .an-table tfoot td { font-weight: 600; border-bottom: none; }
 .an-name { font-weight: 600; }
+/* название канала в аналитике — ссылка на канал глазами зрителя */
+a.an-channel { display: block; width: fit-content; color: var(--text); text-decoration: none; }
+a.an-channel .an-nowrap { white-space: nowrap; }
+a.an-channel svg { vertical-align: -1px; color: var(--text-3); }
+a.an-channel:hover, a.an-channel:hover svg { color: var(--accent); }
+a.an-channel:hover { text-decoration: underline; }
 .an-delta { font-size: 12px; margin-left: 4px; color: var(--text-3); }
 .an-delta.up { color: var(--ok); }
 .an-delta.down { color: var(--bad); }
