@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 
 from engine.rewrite.pronunciation import MARK, RULES
@@ -311,3 +312,21 @@ def word_range(words: str) -> tuple[int, int]:
     if nums:
         return int(nums[0] * 0.9), int(nums[0] * 1.1)
     return 7000, 8000
+
+
+PICK_HALF = 0.03  # окно вокруг выбранной цели: ±3% от верхней границы разброса
+
+
+def pick_words(words: str, seed: str) -> str:
+    """Задан разброс «8300–12000» — каждому ролику своя случайная цель внутри него (узкое окно «9400–10120»):
+    иначе рерайт всегда целится в середину и все ролики выходят одной длины. seed — что за ролик: повтор той же
+    задачи получает ту же цель. Одно число или узкий разброс — как задано."""
+    if len(re.findall(r"\d+", (words or "").replace(" ", ""))) < 2:
+        return words
+    lo, hi = word_range(words)
+    half = int(hi * PICK_HALF)
+    if hi - lo <= 4 * half:
+        return words
+    share = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF
+    target = round(lo + half + share * (hi - lo - 2 * half))
+    return f"{target - half}–{target + half}"

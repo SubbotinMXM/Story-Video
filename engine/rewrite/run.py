@@ -10,14 +10,14 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from engine.core.cancel import CancelToken
 from engine.core.config import DATA_DIR
 from engine.core.logutil import log
 from engine.rewrite.engines import SUB_ENGINES, Result, RewriteError, rewrite_claude, rewrite_llm
-from engine.rewrite.prompts import DEFAULT_WORDS, fill, word_range
+from engine.rewrite.prompts import DEFAULT_WORDS, fill, pick_words, word_range
 from engine.rewrite.source import Source, fetch_source
 
 ProgressCb = Callable[[float, str], None]
@@ -116,7 +116,12 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         words = len(story_file.read_text(encoding="utf-8").split())
         step(1.0, f"Рерайт уже готов: {words} слов")
         return RewriteOutput(src, story_file, package_path if package_path.is_file() else None, words, language, folder)
-    step(0.2, f"Исходник: {src.words} слов → рерайт на «{language}», {req.words} слов ({SUB_ENGINES.get(req.engine, 'встроенная нейросеть')})")
+    # sig выше — по заданному разбросу; дальше пишем под цель этого ролика
+    asked = req.words
+    req = replace(req, words=pick_words(asked, f"{folder.name}\u241f{src.text}"))
+    note_words = req.words if req.words == asked else f"{req.words} (случайная цель из разброса {asked})"
+    prompt = fill(req.prompt, language=language, words=req.words)
+    step(0.2, f"Исходник: {src.words} слов → рерайт на «{language}», {note_words} слов ({SUB_ENGINES.get(req.engine, 'встроенная нейросеть')})")
     # пошаговый промпт (строка «===ШАГ===»): сначала отдельный разбор исходника, потом рерайт с этим разбором
     from engine.rewrite.analysis import FILE as ANALYSIS_FILE, analyze, split_steps, with_analysis
 

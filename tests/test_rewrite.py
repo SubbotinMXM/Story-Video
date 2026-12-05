@@ -734,6 +734,26 @@ class QueueTests(unittest.TestCase):
             self.assertEqual((folder / "описание.txt").read_text(encoding="utf-8"), "Название")
 
 
+class PickWordsTests(unittest.TestCase):
+    def test_each_video_gets_its_own_target_inside_range(self) -> None:
+        from engine.rewrite.prompts import pick_words, word_range
+
+        targets = []
+        for n in range(200):
+            lo, hi = word_range(pick_words("8300–12000", f"ролик {n}"))
+            self.assertTrue(8300 <= lo < hi <= 12000, (lo, hi))
+            targets.append((lo + hi) // 2)
+        self.assertLess(min(targets), 9100)
+        self.assertGreater(max(targets), 11200)
+
+    def test_same_video_same_target_and_narrow_ranges_untouched(self) -> None:
+        from engine.rewrite.prompts import pick_words
+
+        self.assertEqual(pick_words("8300–12000", "a"), pick_words("8300–12000", "a"))
+        for words in ("5000", "7000–7500", ""):
+            self.assertEqual(pick_words(words, "a"), words)
+
+
 if __name__ == "__main__":
     unittest.main()
 
