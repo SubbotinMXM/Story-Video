@@ -132,23 +132,75 @@ class CoverGenerateTest(unittest.TestCase):
         self.assertEqual(len(cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3)), 1)
         self.assertEqual(len(self.fake.submitted), 3)
 
-    def test_content_filter_retries_ask_for_a_modest_version(self) -> None:
-        sent = []
+    def _filtered(self, reject=lambda inp: True):
+        """Генератор с фильтром содержимого: reject(вход) — какие задачи отклонить. → (подмена, отправленное)."""
+        sent: list[dict] = []
+        image = self.fake.image
 
         def handler(request):
             if request.method == "POST":
-                sent.append(json.loads(request.content)["input"]["prompt"])
+                sent.append(json.loads(request.content)["input"])
                 return httpx.Response(201, json={"id": f"job{len(sent)}", "status": "queued"})
-            return httpx.Response(200, json={"id": "x", "status": "failed", "error": {
-                "message": "Your request was rejected by the content filter."}})
+            if request.url.host == "cdn.x":
+                return httpx.Response(200, content=image)
+            jid = request.url.path.rsplit("/", 1)[-1]
+            if reject(sent[int(jid[3:]) - 1]):
+                return httpx.Response(200, json={"id": jid, "status": "failed", "error": {
+                    "message": "Your request was rejected by the content filter."}})
+            return httpx.Response(200, json={"id": jid, "status": "succeeded",
+                                             "output": {"type": "image", "url": f"https://cdn.x/{jid}.png"}})
 
-        from engine.publish.cover_prompts import SAFE_RETRY_EN
+        return mock.patch.object(ai_gen, "_TRANSPORT", httpx.MockTransport(handler)), sent
 
-        with mock.patch.object(ai_gen, "_TRANSPORT", httpx.MockTransport(handler)):
-            with self.assertRaises(cv.NothingMade):
-                cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 2)
-        self.assertEqual(sent[:2], ["prompt", "prompt"])
-        self.assertTrue(all(p.startswith(SAFE_RETRY_EN) for p in sent[2:]) and len(sent) == 4)
+    def test_calm_version_only_after_three_filter_refusals(self) -> None:
+        for count, as_set in ((1, 3), (2, 3), (3, 3), (4, 4)):
+            tmp = Path(tempfile.mkdtemp())
+            patch, sent = self._filtered(lambda inp: inp["prompt"] == "prompt")
+            with patch:
+                got = cv.generate(self.cs, "prompt", [], tmp, "вариант1", count, calm=lambda: ("calm", []))
+            self.assertEqual([i["prompt"] for i in sent], ["prompt"] * as_set + ["calm"] * count, count)
+            self.assertTrue(all(cv.CALM_TAG in v.stem for v in got))
+
+    def test_filter_refusing_everything_stops(self) -> None:
+        patch, sent = self._filtered()
+        with patch, self.assertRaises(cv.NothingMade) as caught:
+            cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3, calm=lambda: ("calm", []))
+        self.assertEqual((len(sent), caught.exception.tries), (6, 6))
+
+    def test_other_failures_never_go_calm(self) -> None:
+        self.fake.fail_first = 99
+        with self.assertRaises(cv.NothingMade):
+            cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3,
+                        calm=lambda: self.fail("не фильтр — настроенный промпт не меняем"))
+
+    def test_cover_goes_calm_with_same_text(self) -> None:
+        """Целиком: три отказа настроенного варианта → спокойный без картинки донора, надписи (с матом) те же."""
+        patch, sent = self._filtered(lambda inp: "Match the reference's level" in inp["prompt"])
+        text = ["НУ И СУКА", "ОН ЕЁ БРОСИЛ"]
+        picked: list[bool] = []
+
+        def pick(*a, **k):
+            picked.append(k["calm"])
+            return 0, True, "ok"
+
+        with patch, mock.patch.object(cv, "analyze_full", lambda *a, **k: {
+                "prompt": "deep cleavage " * 10, "text": text, "original_text": text, "people": []}), \
+                mock.patch.object(cv, "_ask_image", lambda *a, **k: {}), \
+                mock.patch.object(cv, "_ask_text", lambda *a, **k: {"prompt": "a modest scene " * 10}), \
+                mock.patch.object(cv, "check_text", lambda *a, **k: (True, "")), \
+                mock.patch.object(cv, "pick_best", pick):
+            res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+            paid = len(sent)
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        full, calm = sent[:3], sent[3:6]
+        self.assertTrue(all("deep cleavage" in i["prompt"] and i["reference_image_urls"] for i in full))
+        for i in calm:
+            self.assertIn('"НУ И СУКА" / "ОН ЕЁ БРОСИЛ"', i["prompt"])
+            self.assertNotIn("deep cleavage", i["prompt"])
+            self.assertNotIn("reference_image_urls", i)
+        self.assertEqual((paid, picked[0], res.acceptable), (6, True, True))
+        self.assertTrue(any("спокойном" in n for n in res.notes), res.notes)
+        self.assertEqual(len(sent), 9, "повтор: снова три настроенных, готовый спокойный второй раз не заказываем")
 
     def test_no_money_is_not_retried(self) -> None:
         calls = []

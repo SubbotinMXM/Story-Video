@@ -39,6 +39,9 @@ ProgressCb = Callable[[float, str], None]
 DEFAULT_MODEL = "nano-banana-pro-2k"
 DEFAULT_VARIANTS = 3
 MAX_VARIANTS = 6
+FILTER_TRIES = 3  # спокойный вариант обложки — только после стольких отказов фильтра генератора
+CALM_TAG = "-спокойно"
+_FILTER_WORDS = ("content filter", "content policy", "moderat", "safety")
 MAX_ROUNDS = 2  # все варианты плохие — ещё один круг генерации, дальше берём лучший из того, что есть
 WAIT_SEC = 15 * 60
 POLL_SEC = 5.0
@@ -54,9 +57,10 @@ class CoverError(RuntimeError):
 class NothingMade(CoverError):
     """Генератор не отдал ни одной картинки: все варианты отклонены или не доделаны. Стоит попробовать ещё раз."""
 
-    def __init__(self, message: str, *, tries: int, reason: str) -> None:
+    def __init__(self, message: str, *, tries: int, reason: str, filtered: int = 0) -> None:
         super().__init__(message)
         self.tries, self.reason = tries, reason
+        self.filtered = filtered  # сколько попыток отклонил фильтр содержимого
 
 
 @dataclass
@@ -184,8 +188,10 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
             "people": _people(data.get("people"))}
 
 
-def people_block(people: list[dict], photos: dict[str, Path | None]) -> tuple[str, list[Path]]:
-    """Известные люди → (абзац для генератора, их фото по порядку). Картинка 1 — образец, дальше — фото людей."""
+def people_block(people: list[dict], photos: dict[str, Path | None], *, header: str = "",
+                 with_ref: bool = True) -> tuple[str, list[Path]]:
+    """Известные люди → (абзац для генератора, их фото по порядку). Картинка 1 — образец, дальше — фото людей
+    (with_ref=False — образец не прикладывается, фото людей идут с первой)."""
     from engine.publish.cover_prompts import REAL_PEOPLE_EN
 
     if not people:
@@ -196,10 +202,10 @@ def people_block(people: list[dict], photos: dict[str, Path | None]) -> tuple[st
         photo = photos.get(p["name"])
         if photo:
             files.append(photo)
-            lines.append(f"- {p['name']}{where}: use the face from attached image {len(files) + 1}")
+            lines.append(f"- {p['name']}{where}: use the face from attached image {len(files) + int(with_ref)}")
         else:
             lines.append(f"- {p['name']}{where}: keep this same person from the reference, in a new pose and angle")
-    return REAL_PEOPLE_EN + "\n" + "\n".join(lines), files
+    return (header or REAL_PEOPLE_EN) + "\n" + "\n".join(lines), files
 
 
 def concept(llm, story: str, language: str, *, prompts: dict | None = None) -> tuple[str, list[str]]:
@@ -507,14 +513,17 @@ def check_text(llm, image: Path, expected: list[str], language: str) -> tuple[bo
 
 
 def pick_best(llm, original: bytes | None, variants: list[Path], text: list[str], language: str, *,
-              prompts: dict | None = None) -> tuple[int, bool, str]:
+              prompts: dict | None = None, calm: bool = False) -> tuple[int, bool, str]:
     """→ (индекс лучшего, годится ли, почему). Нейросеть без «глаз» / недоступна — первый, «годится»."""
+    from engine.publish.cover_prompts import CALM_PICK
+
     if len(variants) == 1:
         return 0, True, "один вариант"
     sheet, layout = contact_sheet(original, variants)
     try:
         data = _ask_image(llm, "cover_pick", _P(prompts, "pick", лист=layout, язык=lang_label(language),
-                                                    надписи=" / ".join(text) or "—"),
+                                                    надписи=" / ".join(text) or "—")
+                          + (CALM_PICK if calm else ""),
                           "Выбери лучший вариант.", sheet)
     except Exception as exc:
         log(f"Обложка: выбрать лучший не вышло ({exc}) — беру вариант 1")
@@ -652,25 +661,58 @@ def _no_refs_error(exc: Exception) -> bool:
 
 def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: str, count: int, *,
              cancel: CancelToken | None = None, progress: ProgressCb | None = None,
-             edit_only: bool = False) -> list[Path]:
-    """count картинок по промпту. Не вышло НИ ОДНОЙ (все отклонены) — ещё столько же попыток: ролик без обложки
-    выходить не должен. Хоть одна есть — повторов нет. Не вышло и со второго раза — NothingMade."""
-    try:
-        return _generate(cs, prompt, refs, work, tag, count, cancel=cancel, progress=progress, edit_only=edit_only)
-    except NothingMade as first:
-        log(f"Обложка: не получился ни один из {count} вариантов ({first.reason[:160]}) — пробую ещё {count}")
-        reason = first.reason.lower()
-        if not edit_only and any(w in reason for w in ("content filter", "content policy", "moderat", "safety")):
+             edit_only: bool = False, calm: Callable[[], tuple[str, list[str]]] | None = None) -> list[Path]:
+    """count картинок по промпту. Не вышло НИ ОДНОЙ — ещё попытки: ролик без обложки выходить не должен.
+    Сначала всегда как настроено. Только когда фильтр содержимого отклонил не меньше FILTER_TRIES попыток —
+    спокойный вариант (calm() → промпт и картинки; без calm — тот же промпт с просьбой быть сдержаннее).
+    Хоть одна картинка есть — повторов нет. Не вышло совсем — NothingMade."""
+    tries = filtered = 0
+
+    def attempt(text: str, images: list[str], name: str, n: int) -> list[Path] | None:
+        nonlocal tries, filtered, last
+        try:
+            return _generate(cs, text, images, work, name, n, cancel=cancel, progress=progress, edit_only=edit_only)
+        except NothingMade as exc:
+            tries, filtered, last = tries + n, filtered + exc.filtered, exc
+            return None
+
+    last: NothingMade | None = None
+    got = attempt(prompt, refs, tag, count)
+    if got is not None:
+        return got
+    if filtered < FILTER_TRIES or edit_only:
+        # фильтр отклонил меньше трёх — добираем до трёх тем же промптом; другой сбой — ещё столько же
+        more = FILTER_TRIES - filtered if filtered and not edit_only else count
+        log(f"Обложка: не получился ни один вариант ({last.reason[:160]}) — пробую ещё {more}")
+        got = attempt(prompt, refs, f"{tag}-ещё", more)
+        if got is not None:
+            return got
+    if filtered >= FILTER_TRIES and not edit_only:
+        log(f"Обложка: фильтр генератора отклонил {filtered} попыт. — пробую спокойный вариант")
+        if calm is None:
             from engine.publish.cover_prompts import SAFE_RETRY_EN
 
-            prompt = f"{SAFE_RETRY_EN}\n\n{prompt}"
-            log("Обложка: отклонено правилами содержимого — прошу более сдержанный вариант")
+            text, images = f"{SAFE_RETRY_EN}\n\n{prompt}", refs
+        else:
+            text, images = calm()
+        got = attempt(text, images, f"{tag}{CALM_TAG}", count)
+        if got is not None:
+            return got
+    raise NothingMade(f"генератор не сделал ни одной обложки за {tries} попыток: {last.reason}",
+                      tries=tries, reason=last.reason, filtered=filtered)
+
+
+def calm_prompt(llm, prompt: str) -> str:
+    """Описание обложки без того, что отклоняет фильтр генератора (надписи в него не входят — они не меняются).
+    Нейросеть не ответила — прежнее описание (спокойные правила всё равно стоят впереди)."""
+    from engine.publish.cover_prompts import CALM_REWRITE
+
     try:
-        return _generate(cs, prompt, refs, work, f"{tag}-ещё", count, cancel=cancel, progress=progress,
-                         edit_only=edit_only)
-    except NothingMade as again:
-        raise NothingMade(f"генератор не сделал ни одной обложки за {2 * count} попыток: {again.reason}",
-                          tries=2 * count, reason=again.reason) from None
+        text = str(_ask_text(llm, "cover_calm", CALM_REWRITE, prompt).get("prompt") or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        log(f"Обложка: переписать описание спокойнее не вышло ({str(exc)[:100]})")
+        return prompt
+    return text if len(text) >= 60 else prompt
 
 
 def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: str, count: int, *,
@@ -837,7 +879,8 @@ def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: 
             message = f"генератор не сделал ни одной обложки: {reason}"
             if refused:
                 raise CoverError(message)
-            raise NothingMade(message, tries=count, reason=reason)
+            filtered = sum(any(w in e.lower() for w in _FILTER_WORDS) for e in errors)
+            raise NothingMade(message, tries=count, reason=reason, filtered=filtered)
         return sorted(out)
     finally:
         client.close()
@@ -928,13 +971,30 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
     variants: list[Path] = []
     text_ok: dict[Path, tuple[bool, str]] = {}
     best, ok, why = 0, False, ""
+    calmed = False  # фильтр не пропустил настроенный вариант — работаем спокойным
+
+    def calm_request() -> tuple[str, list[str]]:
+        from engine.publish.cover_prompts import (PROFANITY_EN, REAL_PEOPLE_CALM_EN, SAFE_RETRY_EN, SAFETY_EN,
+                                                  THUMB_RULES_EN)
+
+        if not info.get("calm_prompt"):  # один раз: повтор задачи ждёт те же картинки, а не платит заново
+            keep(calm_prompt=calm_prompt(cs.llm, prompt))
+        # картинку донора не прикладываем, если лица известных людей есть на их фото (иначе их неоткуда взять)
+        with_ref = bool(ref) and any(not photos.get(p["name"]) for p in people)
+        calm_block, calm_files = people_block(people, photos, header=REAL_PEOPLE_CALM_EN, with_ref=with_ref)
+        parts = [SAFE_RETRY_EN, str(info["calm_prompt"]), calm_block,
+                 "Text on the thumbnail, line by line, spelled exactly: " + shown,
+                 PROFANITY_EN, SAFETY_EN, THUMB_RULES_EN]
+        images = ([data_uri(ref)] if with_ref else []) + [data_uri(f.read_bytes()) for f in calm_files]
+        return "\n\n".join(x for x in parts if x), images
+
     for rnd in range(1, MAX_ROUNDS + 1):
         if cancel:
             cancel.check()
         step(0.15 + 0.35 * (rnd - 1), f"Обложка: генерирую {cs.variants} вариант(а/ов)" + (f", круг {rnd}" if rnd > 1 else "") + "…")
         try:
             got = generate(cs, full, refs, work, f"вариант{rnd}", cs.variants, cancel=cancel,
-                           progress=lambda p, m: progress and progress(0.15 + 0.3 * p, m))
+                           progress=lambda p, m: progress and progress(0.15 + 0.3 * p, m), calm=calm_request)
         except CoverError as exc:
             if not variants:
                 raise
@@ -942,6 +1002,11 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
             notes.append(f"круг {rnd} не получился ({str(exc)[:120]}) — выбираю из прошлого")
             ok = False
             break
+        if not calmed and any(CALM_TAG in v.stem for v in got):
+            calmed = True
+            full, refs = calm_request()  # следующий круг — сразу спокойный, без новых отказов
+            notes.append("фильтр генератора не пропустил обложку как у образца — сделана в спокойном виде "
+                         "(надписи те же)")
         got = drop_unsafe(cs.llm, got, notes)
         variants += got
         if not variants:
@@ -959,7 +1024,7 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
                 continue
             clean = variants
         step(0.5, "Обложка: нейросеть выбирает лучший вариант…")
-        k, ok, why = pick_best(cs.llm, ref, clean, text, language, prompts=cs.prompts)
+        k, ok, why = pick_best(cs.llm, ref, clean, text, language, prompts=cs.prompts, calm=calmed)
         best = variants.index(clean[k])
         log(f"Обложка: лучший — {variants[best].name}{'' if ok else ' (с замечаниями)'}: {why}")
         if ok and text_ok.get(variants[best], (True, ""))[0]:
@@ -975,11 +1040,11 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
     if ref and cs.model in NO_REFERENCE_MODELS:
         notes.append(f"{model_label(cs.model)} не принимает образец картинкой — обложка сделана по текстовому "
                      "описанию образца (сходство ниже)")
-    if not ok and ref and not _redo:
+    if not ok and ref and not _redo and not calmed:
         # лучший вариант слабее образца — разбираем образец заново (с замечаниями редактора) и генерируем ещё раз
         log(f"Обложка: лучший вариант слабее образца ({why[:160]}) — разбираю образец заново")
         before = dict(info)
-        keep(prompt="", text=[])
+        keep(prompt="", text=[], calm_prompt="")
         try:
             again = make_cover(cs, work, reference=reference, language=language, story=story, title=title,
                                cancel=cancel, progress=progress, _redo=why or "не похожа на образец")
@@ -991,7 +1056,7 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
             again.notes[:0] = [f"первая попытка слабее образца ({why[:120]}) — образец разобран заново", *notes]
             return again
     chosen = save_for_youtube(variants[best], work / "обложка.jpg")
-    keep(chosen=variants[best].name, reason=why, acceptable=ok, model=cs.model, model_label=model_label(cs.model),
+    keep(chosen=variants[best].name, reason=why, acceptable=ok, calm=calmed, model=cs.model, model_label=model_label(cs.model),
          generated=time.strftime("%d.%m.%Y %H:%M"))
     return CoverResult(path=chosen, variants=variants, prompt=prompt, text=text, notes=notes, model=cs.model,
                        acceptable=bool(ok))
