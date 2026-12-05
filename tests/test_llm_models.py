@@ -153,6 +153,14 @@ class ClientFallbackTests(unittest.TestCase):
         self.assertEqual(seen, ["gpt-6-luna", "gpt-5.6-luna"])
         self.assertEqual(out, "gpt-5.6-luna")
 
+    def test_cut_off_and_stream_503_are_transient(self) -> None:
+        from engine.slides import llm_client as lc
+
+        cut = RuntimeError("Ответ модели оборвался раньше времени. Повторите запрос")
+        busy = RuntimeError("Источник модели временно недоступен (статус 503). Попробуйте позже.")
+        self.assertTrue(lc._is_transient(cut))
+        self.assertTrue(lc._is_transient(busy) and lc._overloaded(busy), "перегрузка — пробуем другую модель")
+
     def test_explicit_model_from_settings_first(self) -> None:
         seen = []
 
@@ -203,6 +211,9 @@ class ReasoningTests(ClientFallbackTests):
         from engine.slides import llm_models
 
         self.assertEqual(llm_models.reasoning_for("judge_pool", vision=True), "low")
+        self.assertEqual(llm_models.reasoning_for("judge_7", vision=True), "low")
+        for label in ("judge_7_hook", "judge_ai"):  # начало ролика и проверка AI-кадров — думаем как раньше
+            self.assertEqual(llm_models.reasoning_for(label, vision=True), "", label)
         self.assertEqual(llm_models.reasoning_for("judge_pool"), "low" if llm_models.tier_of("judge_pool") == "light" else "")
 
     def test_unsupported_reasoning_param_dropped(self) -> None:

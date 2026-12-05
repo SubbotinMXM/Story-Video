@@ -51,6 +51,14 @@ class CoverError(RuntimeError):
     pass
 
 
+class NothingMade(CoverError):
+    """Генератор не отдал ни одной картинки: все варианты отклонены или не доделаны. Стоит попробовать ещё раз."""
+
+    def __init__(self, message: str, *, tries: int, reason: str) -> None:
+        super().__init__(message)
+        self.tries, self.reason = tries, reason
+
+
 @dataclass
 class CoverSettings:
     api_key: str  # RoyalTechno
@@ -519,6 +527,29 @@ def pick_best(llm, original: bytes | None, variants: list[Path], text: list[str]
     return best, bool(data.get("acceptable", True)), str(data.get("reason") or "")[:300]
 
 
+def drop_unsafe(llm, variants: list[Path], notes: list[str]) -> list[Path]:
+    """Убрать варианты, которые нельзя ставить на ролик (люди похожи на несовершеннолетних в откровенном виде,
+    нагота). Проверка недоступна — варианты остаются (правило уже в промпте генератора), в итогах пометка."""
+    if not variants:
+        return variants
+    from engine.publish.cover_prompts import SAFETY_CHECK
+
+    sheet, _layout = contact_sheet(None, variants)
+    try:
+        data = _ask_image(llm, "cover_safety", SAFETY_CHECK, "Проверь все варианты.", sheet)
+        banned = {int(x) - 1 for x in data.get("banned") or []}
+    except Exception as exc:  # noqa: BLE001
+        log(f"Обложка: проверить варианты на недопустимое не вышло ({str(exc)[:100]})")
+        notes.append("варианты не проверены на недопустимое (нейросеть не ответила) — взгляни на обложку сам")
+        return variants
+    keep = [v for k, v in enumerate(variants) if k not in banned]
+    if len(keep) < len(variants):
+        why = str(data.get("reason") or "")[:160]
+        log(f"Обложка: забракованы как недопустимые {len(variants) - len(keep)} из {len(variants)} ({why})")
+        notes.append(f"забракованы как недопустимые: {len(variants) - len(keep)} вариант(а/ов) ({why})")
+    return keep
+
+
 # ---------- генератор ----------
 
 
@@ -622,8 +653,31 @@ def _no_refs_error(exc: Exception) -> bool:
 def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: str, count: int, *,
              cancel: CancelToken | None = None, progress: ProgressCb | None = None,
              edit_only: bool = False) -> list[Path]:
-    """count картинок по промпту (refs — образцы: data URI / https). Отправленные задачи — в cover_jobs.json:
-    повтор после сбоя дожидается тех же (не платим второй раз). → скачанные файлы (сколько получилось)."""
+    """count картинок по промпту. Не вышло НИ ОДНОЙ (все отклонены) — ещё столько же попыток: ролик без обложки
+    выходить не должен. Хоть одна есть — повторов нет. Не вышло и со второго раза — NothingMade."""
+    try:
+        return _generate(cs, prompt, refs, work, tag, count, cancel=cancel, progress=progress, edit_only=edit_only)
+    except NothingMade as first:
+        log(f"Обложка: не получился ни один из {count} вариантов ({first.reason[:160]}) — пробую ещё {count}")
+        reason = first.reason.lower()
+        if not edit_only and any(w in reason for w in ("content filter", "content policy", "moderat", "safety")):
+            from engine.publish.cover_prompts import SAFE_RETRY_EN
+
+            prompt = f"{SAFE_RETRY_EN}\n\n{prompt}"
+            log("Обложка: отклонено правилами содержимого — прошу более сдержанный вариант")
+    try:
+        return _generate(cs, prompt, refs, work, f"{tag}-ещё", count, cancel=cancel, progress=progress,
+                         edit_only=edit_only)
+    except NothingMade as again:
+        raise NothingMade(f"генератор не сделал ни одной обложки за {2 * count} попыток: {again.reason}",
+                          tries=2 * count, reason=again.reason) from None
+
+
+def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: str, count: int, *,
+              cancel: CancelToken | None = None, progress: ProgressCb | None = None,
+              edit_only: bool = False) -> list[Path]:
+    """Один заход: count картинок по промпту (refs — образцы: data URI / https). Отправленные задачи — в
+    cover_jobs.json: повтор после сбоя дожидается тех же (не платим второй раз). → скачанные (сколько получилось)."""
     from engine.slides.ai_gen import AiGenError, RoyalClient, _output_url
 
     if not cs.api_key.strip():
@@ -651,6 +705,7 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
         flying: dict[str, tuple[str, Path]] = {}  # job_id → (ключ, файл)
         inp_of: dict[str, dict] = {}  # ключ → что отправляли (для повтора после временного сбоя)
         errors: list[str] = []
+        refused = False  # ключ / деньги / доступ: повторять бесполезно
         for n in range(1, count + 1):
             key = f"{tag}-{sig}-{n}"
             dest = work / f"{tag}_{n}.png"
@@ -716,6 +771,7 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
                 errors.append(str(exc))
                 log(f"Обложка: задача генератора не принята — {exc}")
                 if any(s in str(exc) for s in (" 401", " 402", " 403")):
+                    refused = True
                     break
                 continue
             state[key]["job_id"] = job["id"]
@@ -777,7 +833,11 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
             save()
             errors.append("генератор не успел за 15 минут")
         if not out:
-            raise CoverError("генератор не сделал ни одной обложки" + (f": {errors[-1]}" if errors else ""))
+            reason = errors[-1] if errors else "причина не названа"
+            message = f"генератор не сделал ни одной обложки: {reason}"
+            if refused:
+                raise CoverError(message)
+            raise NothingMade(message, tries=count, reason=reason)
         return sorted(out)
     finally:
         client.close()
@@ -872,9 +932,23 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
         if cancel:
             cancel.check()
         step(0.15 + 0.35 * (rnd - 1), f"Обложка: генерирую {cs.variants} вариант(а/ов)" + (f", круг {rnd}" if rnd > 1 else "") + "…")
-        got = generate(cs, full, refs, work, f"вариант{rnd}", cs.variants, cancel=cancel,
-                       progress=lambda p, m: progress and progress(0.15 + 0.3 * p, m))
+        try:
+            got = generate(cs, full, refs, work, f"вариант{rnd}", cs.variants, cancel=cancel,
+                           progress=lambda p, m: progress and progress(0.15 + 0.3 * p, m))
+        except CoverError as exc:
+            if not variants:
+                raise
+            # готовые варианты прошлого круга есть — выбираем из них, а не остаёмся без обложки
+            notes.append(f"круг {rnd} не получился ({str(exc)[:120]}) — выбираю из прошлого")
+            ok = False
+            break
+        got = drop_unsafe(cs.llm, got, notes)
         variants += got
+        if not variants:
+            if rnd < MAX_ROUNDS:
+                continue
+            why = "все варианты забракованы проверкой: люди похожи на несовершеннолетних или есть нагота"
+            raise NothingMade(why, tries=cs.variants * MAX_ROUNDS, reason=why)
         # надписи: строгая проверка буква в буквку — вариант с ошибкой лучшим быть не может
         for v in got:
             text_ok[v] = check_text(cs.llm, v, text, language)
@@ -904,11 +978,18 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
     if not ok and ref and not _redo:
         # лучший вариант слабее образца — разбираем образец заново (с замечаниями редактора) и генерируем ещё раз
         log(f"Обложка: лучший вариант слабее образца ({why[:160]}) — разбираю образец заново")
+        before = dict(info)
         keep(prompt="", text=[])
-        again = make_cover(cs, work, reference=reference, language=language, story=story, title=title,
-                           cancel=cancel, progress=progress, _redo=why or "не похожа на образец")
-        again.notes[:0] = [f"первая попытка слабее образца ({why[:120]}) — образец разобран заново", *notes]
-        return again
+        try:
+            again = make_cover(cs, work, reference=reference, language=language, story=story, title=title,
+                               cancel=cancel, progress=progress, _redo=why or "не похожа на образец")
+        except CoverError as exc:
+            # вторая попытка не вышла совсем — оставляем лучший вариант первой
+            keep(**before)
+            notes.append(f"повторный разбор образца не получился ({str(exc)[:120]}) — взял вариант первой попытки")
+        else:
+            again.notes[:0] = [f"первая попытка слабее образца ({why[:120]}) — образец разобран заново", *notes]
+            return again
     chosen = save_for_youtube(variants[best], work / "обложка.jpg")
     keep(chosen=variants[best].name, reason=why, acceptable=ok, model=cs.model, model_label=model_label(cs.model),
          generated=time.strftime("%d.%m.%Y %H:%M"))

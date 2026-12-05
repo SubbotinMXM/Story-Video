@@ -82,7 +82,14 @@ def cover_failed_warning(exc: BaseException, source_url: str) -> str:
     from engine.slides.ai_fill import reason_of
 
     why = reason_of(str(exc))
-    if why.startswith("ошибка RoyalTechno"):  # не узнали причину — как есть (может быть и сбой нейросети)
+    tries = getattr(exc, "tries", 0)
+    if tries:  # сколько раз пробовали — чтобы было видно, что это не один случайный отказ
+        low = str(getattr(exc, "reason", "")).lower()
+        if "filter" in low or "policy" in low or "moderat" in low or "safety" in low:
+            why = f"все {tries} попыток отклонены фильтром генератора картинок"
+        else:
+            why = f"не получилась ни одна из {tries} попыток: {why if not why.startswith('ошибка RoyalTechno') else str(exc.reason)[:160]}"
+    elif why.startswith("ошибка RoyalTechno"):  # не узнали причину — как есть (может быть и сбой нейросети)
         why = str(exc)[:200]
     where = (f" Оригинал (обложку смотри тут): {source_url}" if source_url
              else " Оригинала нет (ролик не из рерайта) — придумай обложку по теме.")

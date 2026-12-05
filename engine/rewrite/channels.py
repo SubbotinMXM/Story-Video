@@ -4,25 +4,25 @@
 нет ключей / API не ответил — запасной путь через yt-dlp (без дат публикации — тогда только по отрыву от уровня
 канала). Отсев: Shorts, трансляции и премьеры, короче минимума раздела (из короткого не выйдет нужный объём).
 
-«Залётность» = скорость (просмотры в день с публикации) × отрыв от обычного уровня канала (просмотры ÷
-медиана канала) — для всех роликов, и свежих, и старых: возраст старше WINDOW_DAYS дней считается мягче
-(старый ролик набрал основное в первые недели — средняя скорость за всю жизнь его занижала бы). Каналы-доноры
-сравниваются между собой: со всех берутся ролики с самой большой залётностью (не поровну с каждого).
-Рейтинг каждый раз считается заново: новый залетевший ролик пойдёт первым.
+«Залётность» = просмотры ÷ возраст в степени AGE_POWER: чем больше просмотров к сегодняшнему дню и чем ролик
+свежее, тем выше, без границы по дате. Ролик в 10 раз старше должен набрать в 4 раза больше, чтобы обогнать
+(200 тыс. за 3 дня сильнее 500 тыс. за месяц, а 500 тыс. за месяц — сильнее 2 млн за год). Одна мерка для всех
+доноров — как будто все ролики лежат на одном канале. Ролики моложе MIN_AGE_DAYS дней считаются как
+MIN_AGE_DAYS-дневные: первые часы ещё ничего не говорят. Рейтинг каждый раз считается заново.
 
 Экономия запросов: список роликов канала кэшируется (CACHE_FRESH_SEC — берётся как есть); позже — дочитываются
 только новые ролики, а просмотры обновляются у новых и недавних (младше REFRESH_DAYS), у старых — раз в
 CACHE_FULL_SEC (их цифры почти не меняются).
 
-Журнал переписанного (общий на всю программу, оба раздела, и ссылки руками тоже): ролик, который уже
-взят, с канала второй раз не берётся. Взят = поставлен в очередь; задачу удалили или отменили до конца
-рерайта — ролик возвращается в пул.
+Журнал переписанного: связь «ролик донора → каналы, для которых его переписали». Для тех же каналов выкладки
+ролик второй раз не берётся, для других — берётся (один донор может кормить разные каналы). Переписан без
+выкладки или каналы неизвестны (старые записи) — не берётся ни для кого. Взят = поставлен в очередь; задачу
+удалили или отменили до конца рерайта — ролик возвращается в пул. Чёрный список (нет речи) — общий.
 """
 
 from __future__ import annotations
 
 import re
-import statistics
 import time
 from dataclasses import asdict, dataclass
 
@@ -32,10 +32,12 @@ from engine.core.logutil import log
 from engine.publish.store import LOCK, read_json, write_json
 
 FILE = "rewrite_ledger.json"
-WINDOW_DAYS = 30
+WINDOW_DAYS = 30  # моложе — «свежий»
+MIN_AGE_DAYS = 3  # моложе считаем как такой возраст
+AGE_POWER = 0.6  # насколько возраст «обесценивает» просмотры (1 — просмотры в день, 0 — только просмотры)
+LOW_LEFT = 5  # подходящих роликов осталось столько или меньше — яркое предупреждение «найди ещё донора»
 MIN_SEC = {"broll": 10 * 60, "slides": 8 * 60}  # короче — не хватит исходника на нужный объём
 MAX_VIDEOS = 1500  # столько последних роликов канала смотрим (страниц API — MAX_VIDEOS / 50)
-OLD_AGE_POWER = 0.8  # возраст сверх WINDOW_DAYS — в этой степени (смягчение для старых роликов)
 CACHE_FILE = "rewrite_channel_cache.json"
 CACHE_FRESH_SEC = 6 * 3600  # список канала моложе — без запросов
 CACHE_FULL_SEC = 7 * 86400  # просмотры старых роликов обновляем не чаще
@@ -80,31 +82,84 @@ def ledger() -> dict:
     return read_json(FILE, {}).get("videos") or {}
 
 
-def _alive(rec: dict, jobs: dict | None) -> bool:
-    """Запись держит ролик: переписан, или стоит в очереди и задача жива (не удалена и не отменена)."""
-    if rec.get("status") in ("done", "blocked"):  # чёрный список не снимается удалением задачи
+def channel_ids(targets) -> list[str]:
+    """Каналы выкладки («профиль/UC…» или просто UC…) → ID каналов: один канал в двух профилях — один канал."""
+    return sorted({str(t).rsplit("/", 1)[-1] for t in targets or [] if str(t).strip()})
+
+
+def targets_of(cfg: dict, section: str) -> list[str]:
+    """Для каких каналов делается ролик по настройкам cfg (выкладка выключена — неизвестно, пусто)."""
+    return channel_ids(cfg.get(f"{section}_publish_channels")) if cfg.get(f"{section}_publish") else []
+
+
+def _uses(rec: dict) -> list[dict]:
+    """Кому брали ролик: [{"targets": [UC…] | None (для всех), "job", "done"}]. Старая запись — одно такое."""
+    if isinstance(rec.get("uses"), list):
+        return rec["uses"]
+    if not rec.get("job") and rec.get("status") not in ("done", "queued"):
+        return []
+    return [{"targets": rec.get("targets"), "job": rec.get("job"), "done": rec.get("status") == "done"}]
+
+
+def _use_alive(use: dict, jobs: dict | None) -> bool:
+    """Переписан, или стоит в очереди и задача жива (не удалена и не отменена)."""
+    if use.get("done") or jobs is None:
         return True
-    if jobs is None:
-        return True
-    st = jobs.get(str(rec.get("job") or ""))
+    st = jobs.get(str(use.get("job") or ""))
     return st is not None and st != "cancelled"
 
 
-def taken(jobs: dict | None = None) -> dict[str, dict]:
-    """Ролики, которые уже взяты (id → запись). jobs — {id задачи: статус} из очереди: записи удалённых и
-    отменённых до конца рерайта задач — не держат ролик."""
-    return {vid: rec for vid, rec in ledger().items() if _alive(rec, jobs)}
+def _holds(rec: dict, jobs: dict | None, targets: list[str]) -> bool:
+    """Ролик занят для каналов targets (пусто — каналы неизвестны: занят, если его брал хоть кто-то)."""
+    if rec.get("status") == "blocked":  # чёрный список — для всех, удалением задачи не снимается
+        return True
+    return any(_use_alive(u, jobs) and (not targets or not u.get("targets") or set(u["targets"]) & set(targets))
+               for u in _uses(rec))
 
 
-def reserve(vid: str, *, title: str, channel: str, section: str, job: str) -> None:
+def taken(jobs: dict | None = None, targets=None) -> dict[str, dict]:
+    """Ролики, занятые для каналов выкладки targets (id → запись). jobs — {id задачи: статус} из очереди: записи
+    удалённых и отменённых до конца рерайта задач — не держат ролик."""
+    wanted = channel_ids(targets)
+    return {vid: rec for vid, rec in ledger().items() if _holds(rec, jobs, wanted)}
+
+
+def reserve(vid: str, *, title: str, channel: str, section: str, job: str, targets=None) -> None:
+    wanted = channel_ids(targets) or None
     with LOCK:
         data = read_json(FILE, {})
         videos = data.setdefault("videos", {})
         old = videos.get(vid) or {}
-        videos[vid] = {**old, "title": title, "channel": channel or old.get("channel", ""), "section": section,
-                       "job": job, "status": old.get("status") if old.get("status") in ("done", "blocked") else "queued",
+        uses = [u for u in _uses(old) if u.get("job") != job]
+        uses.append({"targets": wanted, "job": job, "done": False, "at": time.time()})
+        videos[vid] = {**old, "title": title or old.get("title", ""), "channel": channel or old.get("channel", ""),
+                       "section": section, "job": job, "uses": uses,
+                       "status": old.get("status") if old.get("status") in ("done", "blocked") else "queued",
                        "at": time.time(), "times": int(old.get("times") or 0) + (1 if old.get("status") == "done" else 0)}
         write_json(FILE, data)
+
+
+def backfill_targets(infer) -> int:
+    """Один раз: старым записям (без каналов) проставить, для каких каналов они делались. infer(id, запись) →
+    [каналы] или пусто (неизвестно — ролик остаётся занятым для всех). Прежний журнал сохраняется рядом."""
+    with LOCK:
+        data = read_json(FILE, {})
+        if data.get("targets_ready"):
+            return 0
+        videos = data.get("videos") or {}
+        if videos:
+            write_json("rewrite_ledger.before-channels.json", data)
+        found = 0
+        for vid, rec in videos.items():
+            if "uses" in rec or rec.get("status") == "blocked":
+                continue
+            wanted = channel_ids(infer(vid, rec))
+            if wanted:
+                rec["targets"] = wanted
+                found += 1
+        data["targets_ready"] = True
+        write_json(FILE, data)
+    return found
 
 
 def block(vid: str, *, title: str = "", reason: str = "", channel: str = "") -> None:
@@ -141,7 +196,7 @@ def blocked() -> list[dict]:
     return sorted(rows, key=lambda r: -float(r["at"]))
 
 
-def mark_done(vid: str, *, title: str = "") -> None:
+def mark_done(vid: str, *, title: str = "", job: str = "") -> None:
     if not vid:
         return
     with LOCK:
@@ -149,13 +204,20 @@ def mark_done(vid: str, *, title: str = "") -> None:
         rec = data.setdefault("videos", {}).setdefault(vid, {})
         if rec.get("status") == "blocked":
             return
-        rec.update(status="done", done_at=time.time(), **({"title": title} if title and not rec.get("title") else {}))
+        uses = _uses(rec)
+        mine = [u for u in uses if job and u.get("job") == job]
+        for u in mine or uses:
+            u["done"] = True
+        if not uses:
+            uses = [{"targets": None, "job": job, "done": True, "at": time.time()}]
+        rec.update(status="done", done_at=time.time(), uses=uses,
+                   **({"title": title} if title and not rec.get("title") else {}))
         write_json(FILE, data)
 
 
-def duplicates(urls: list[str], jobs: dict | None = None) -> list[dict]:
-    """Ссылки на ролики, которые уже переписывались (или стоят в очереди) — для предупреждения."""
-    held = taken(jobs)
+def duplicates(urls: list[str], jobs: dict | None = None, targets=None) -> list[dict]:
+    """Ссылки на ролики, которые уже переписывались (или стоят в очереди) для этих каналов — для предупреждения."""
+    held = taken(jobs, targets)
     out = []
     for url in urls:
         vid = video_id(url)
@@ -372,41 +434,33 @@ def _remember(key: str, cid: str, title: str, videos: list[Video], *, api: bool,
 # ---------- рейтинг ----------
 
 
-def effective_age(days: float, window_days: int = WINDOW_DAYS) -> float:
-    """Возраст для скорости: до window_days — как есть, дальше — мягче (степень OLD_AGE_POWER)."""
-    days = max(1.0, days)
-    if days <= window_days:
-        return days
-    return window_days + (days - window_days) ** OLD_AGE_POWER
+def heat(views: int, published: float, now: float) -> float:
+    """Просмотры с поправкой на возраст — общая мерка «много и свежо» (доноры и поиск ниш)."""
+    return views / max(MIN_AGE_DAYS, (now - published) / 86400) ** AGE_POWER
 
 
-def rank(videos: list[Video], *, min_sec: float, now: float | None = None,
-         window_days: int = WINDOW_DAYS) -> list[Video]:
-    """Подходящие ролики по «залётности» (скорость × отрыв от уровня канала) — свежие и старые вместе.
-    Ролики без даты (запасной путь без ключей) — после датированных, по отрыву."""
+def rank(videos: list[Video], *, min_sec: float, now: float | None = None) -> list[Video]:
+    """Подходящие ролики по «залётности» (heat) — свежие и старые вместе. Мерка не зависит от канала,
+    поэтому ролики разных доноров сравниваются напрямую. Без даты (запасной путь без ключей) — после датированных,
+    по просмотрам."""
     now = now or time.time()
     ok = [v for v in videos if not v.live and (v.duration == 0 or v.duration >= min_sec) and v.views > 0]
-    if not ok:
-        return []
-    median = statistics.median(v.views for v in ok) or 1
     for v in ok:
-        ratio = v.views / median
         if v.published:
-            age = max(1.0, (now - v.published) / 86400)
-            v.recent = age <= window_days
-            v.score = (v.views / effective_age(age, window_days)) * ratio
+            v.recent = now - v.published <= WINDOW_DAYS * 86400
+            v.score = heat(v.views, v.published, now)
         else:
-            v.recent, v.score = False, ratio
+            v.recent, v.score = False, float(v.views)
     return sorted(ok, key=lambda v: (not v.published, -v.score))
 
 
 def pick(url: str, count: int, *, section: str, keys: list[str], jobs: dict | None = None,
-         exclude: set[str] | None = None) -> dict:
+         exclude: set[str] | None = None, targets=None) -> dict:
     """count следующих залетевших роликов канала, которых ещё не брали. → {"channel", "id", "videos": [Video],
     "left": сколько подходящих ещё останется, "skipped_short": …}."""
     cid, title, videos = list_channel(url, keys)
     ranked = rank(videos, min_sec=MIN_SEC.get(section, 8 * 60))
-    held = set(taken(jobs)) | set(exclude or ())  # exclude — уже выбранные в этом же запуске (другой ссылкой)
+    held = set(taken(jobs, targets)) | set(exclude or ())  # exclude — уже выбранные в этом же запуске (другой ссылкой)
     fresh = [v for v in ranked if v.id not in held]
     chosen = fresh[:max(0, int(count))]
     left = len(fresh) - len(chosen)
@@ -418,11 +472,12 @@ def pick(url: str, count: int, *, section: str, keys: list[str], jobs: dict | No
             "all": len(videos), "taken_before": len(ranked) - len(fresh)}
 
 
-def replacement(channel_url: str, *, section: str, keys: list[str], jobs: dict | None = None) -> Video | None:
+def replacement(channel_url: str, *, section: str, keys: list[str], jobs: dict | None = None,
+                targets=None) -> Video | None:
     """Следующий залетевший ролик того же канала вместо отбракованного (нет речи и т. п.); None — брать нечего или
     канал не ответил (задача тогда просто закроется без замены)."""
     try:
-        got = pick(channel_url, 1, section=section, keys=keys, jobs=jobs)
+        got = pick(channel_url, 1, section=section, keys=keys, jobs=jobs, targets=targets)
     except ChannelError as exc:
         log(f"Замена донора: канал не ответил ({exc})")
         return None
@@ -455,6 +510,26 @@ def spread(entries: list[dict], count: int) -> list[tuple[dict, Video]]:
         if e.get("id") and e.get("url"):  # pick записал в учёт «взято» по кандидатам — исправляем на реально взятые
             _save_channel(e["id"], title=e.get("channel") or "", url=e["url"], total=int(e.get("total") or 0),
                           left=e["left"], taken=int(e.get("taken_before") or 0) + e["taken"], checked_at=time.time())
+    return out
+
+
+def stock(donors: list[str], *, section: str, targets=None, jobs: dict | None = None) -> list[dict]:
+    """Сколько подходящих роликов осталось у каждого донора для каналов targets — по последнему списку из кэша,
+    без запросов. → [{url, title, left (None — канал ещё не читали), at}]."""
+    cache = read_json(CACHE_FILE, {}) or {}
+    held = set(taken(jobs, targets))
+    out, seen = [], set()
+    for url in donors:
+        rec = cache.get(_cache_key(url))
+        if not rec:
+            out.append({"url": url, "title": "", "left": None, "at": 0})
+            continue
+        if rec.get("cid") in seen:  # один канал двумя ссылками — считаем раз
+            continue
+        seen.add(rec.get("cid"))
+        ranked = rank([Video(**v) for v in rec.get("videos") or []], min_sec=MIN_SEC.get(section, 8 * 60))
+        out.append({"url": url, "title": rec.get("title") or url, "left": sum(v.id not in held for v in ranked),
+                    "at": float(rec.get("at") or 0)})
     return out
 
 

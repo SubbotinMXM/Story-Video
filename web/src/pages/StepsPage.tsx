@@ -328,7 +328,7 @@ export function StepsPage() {
               value={
                 src.count === 0
                   ? "исходник пуст"
-                  : `${src.kind === "channels" ? `${src.count} (по очереди с каналов-доноров)` : src.count}` +
+                  : `${src.kind === "channels" ? `${src.count} (лучшие с каналов-доноров)` : src.count}` +
                     (extraLangs && src.kind !== "audio" ? ` + по ${extraLangs} на других языках` : "") +
                     (copies ? ` · у каждого копий скорости: ${copies} (с основным роликом — ${copies + 1} вар.)` : "")
               }

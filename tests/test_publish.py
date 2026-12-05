@@ -1575,6 +1575,27 @@ class CoverNeverBlocksPublishTest(Fixture):
         self.assertIn("https://youtu.be/UCb", cover[0])
         self.assertIn("поставь обложку сам", cover[0])
 
+    def test_rejected_cover_names_channel_and_date(self) -> None:
+        """Все попытки генерации отклонены: в предупреждении — канал, когда выйдет ролик и почему без обложки."""
+        from engine.publish.slides_materials import COVER_FAILED
+
+        warn = f"{COVER_FAILED} (все 6 попыток отклонены фильтром генератора картинок) — ролик выложен БЕЗ обложки."
+        req = self.request(["p1/UCa"])
+        req.prepare = lambda v, base, **k: {"title": "Лаос", "thumbnail": "", "description": "d", "cover_text": [],
+                                            "lines": [warn], "warnings": [warn]}
+
+        def upload(cdp, channel, job, cancel=None, progress=None, **kw):
+            return youtube.Uploaded("https://youtu.be/x", ["без обложки — поставишь сам в Studio"], None, True)
+
+        state: dict = {}
+        res = self.run_job(req, state, upload)
+        self.assertIn("без обложки", res["summary"])
+        mine = [w for w in res["warnings"] if w.startswith("⚠ Нет обложки")]
+        self.assertEqual(len(mine), 1, res["warnings"])
+        for part in ("Канал А", "запланирован на", "МСК", "все 6 попыток отклонены", "https://youtu.be/x"):
+            self.assertIn(part, mine[0])
+        self.assertFalse([w for w in res["warnings"] if w.startswith(COVER_FAILED)], "без повтора той же новости")
+
     def test_empty_cover_folder_publishes_without_cover(self) -> None:
         for f in Path(self.mat[0]).iterdir():
             f.unlink()
@@ -1893,6 +1914,9 @@ class FixAfterPublishTest(unittest.TestCase):
         self.assertEqual(fixes_for(params, results, done=["p/UC1"]), [], "уже поставлена — второй раз не ставим")
         broll = fixes_for({**params, "section": "broll"}, results, done=[])
         self.assertEqual(broll, [], "обложки «Рассказов» берутся из твоих папок — сгенерировать нечем")
+        redo = fixes_for({**params, "section": "broll", "materials": "competitor"}, results, done=[])
+        self.assertEqual(redo[0]["cover"]["source_url"], "https://youtu.be/orig",
+                         "обложка делалась по конкуренту — доделка сделает её снова")
 
     def test_playlist_fix_only_when_one_playlist_is_known(self) -> None:
         from server.runners import fixes_for

@@ -3,6 +3,7 @@ import { AudioLines, FilePlus2, FileText, Link2, Play, Plus, Trash2, Tv, Upload 
 import { api, type ChannelStat, type JobIn } from "../lib/api";
 import { useJobs, useLoadedSettings, useToasts } from "../lib/store";
 import { checkLinks, linksOnly } from "../lib/sourceInput";
+import { DONORS_EVENT, LOW_LEFT } from "./DonorBanner";
 import { Button, Card, Field, NumberInput, PathInput, Select, TextInput, Textarea, Toggle } from "./ui";
 
 export type Section = "broll" | "slides";
@@ -69,9 +70,16 @@ export function useSource(section: Section) {
   const textProblem = kind === "text" && filledTexts.some((t) => linksOnly(t.text)) ? TEXT_IS_LINKS : "";
   const problem = kind === "links" ? linkCheck.error : kind === "channels" ? channelCheck.error : textProblem;
 
+  // остаток у доноров считается для выбранных каналов выкладки — перечитываем и при их смене (после сохранения настроек)
+  const targetsKey = JSON.stringify(
+    section === "slides" ? [settings.slides_publish, settings.slides_publish_channels] : [settings.broll_publish, settings.broll_publish_channels],
+  );
   useEffect(() => {
-    if (kind === "channels") void api.rewriteChannelStats().then((r) => setStats(r.channels)).catch(() => undefined);
-  }, [kind]);
+    if (kind !== "channels") return;
+    const t = window.setTimeout(() => void api.rewriteChannelStats(section).then((r) => setStats(r.channels)).catch(() => undefined), 800);
+    return () => window.clearTimeout(t);
+  }, [kind, section, channelText, targetsKey]);
+  const totalLeft = stats.reduce((n, c) => n + c.left, 0);
 
   const prompts = (settings.rewrite_prompts?.length ? settings.rewrite_prompts : meta.rewrite_default_prompts).filter(
     (p) => p.section === section,
@@ -132,7 +140,9 @@ export function useSource(section: Section) {
           title: `В очереди: ${r.jobs.length}`,
           text: [...(r.notes ?? []), ...r.channels.map((c) => (c.error ? `✕ ${c.url}: ${c.error}` : `${c.channel}: взято ${c.taken}, осталось ~${c.left}`))].join("\n"),
         });
-        void api.rewriteChannelStats().then((s) => setStats(s.channels)).catch(() => undefined);
+        if (r.warnings?.length) push({ kind: "error", title: "Заканчиваются ролики для рерайта", text: r.warnings.join("\n") });
+        window.dispatchEvent(new Event(DONORS_EVENT));
+        void api.rewriteChannelStats(section).then((s) => setStats(s.channels)).catch(() => undefined);
         return;
       }
       let jobs: JobIn[];
@@ -243,7 +253,7 @@ export function useSource(section: Section) {
         <Field
           label="Каналы конкурентов"
           error={channelCheck.error}
-          hint="По одному в строке: youtube.com/@имя или youtube.com/channel/UC… Берутся самые залетевшие ролики со всех каналов вместе: скорость просмотров × отрыв от обычного уровня своего канала (200 тыс. за 2 дня сильнее 300 тыс. за месяц; старые ролики — тоже по скорости). Shorts, трансляции и короткие пропускаются. Уже переписанные не берутся."
+          hint="По одному в строке: youtube.com/@имя или youtube.com/channel/UC… Все каналы считаются как один: берутся ролики, у которых больше всего просмотров и которые вышли ближе к сейчас (200 тыс. за 3 дня сильнее 500 тыс. за месяц). Shorts, трансляции и короткие пропускаются. Уже переписанные для этих же каналов выкладки не берутся — для других каналов берутся."
         >
           <Textarea
             value={channelText}
@@ -261,12 +271,17 @@ export function useSource(section: Section) {
         </Field>
         {stats.length > 0 && (
           <div className="muted small">
+            {totalLeft <= LOW_LEFT && (
+              <div className="donor-low">
+                ⚠ {totalLeft ? `Подходящих роликов осталось всего ${totalLeft}` : "Подходящих роликов больше нет"} — найди ещё канал-донор.
+              </div>
+            )}
             {stats.map((c) => (
               <div key={c.url}>
                 <a href={c.url} target="_blank" rel="noreferrer" title={`Открыть канал: ${c.url}`}>
                   {c.title || c.url}
                 </a>
-                : переписано / в очереди {c.taken}, подходящих осталось ~{c.left}
+                : <span className={c.left <= LOW_LEFT ? "donor-low" : ""}>для этих каналов осталось ~{c.left}</span>
               </div>
             ))}
           </div>
@@ -356,7 +371,7 @@ export function useSource(section: Section) {
     "ролик",
     publishOn ? `выкладка на ${publishTo} канал(а/ов)` : "без выкладки",
   ];
-  const howMany = kind === "channels" ? `${count} ${count === 1 ? "ролик" : "роликов"} (по очереди с ${channelUrls.length} ${channelUrls.length === 1 ? "канала" : "каналов"})` : `роликов: ${count}`;
+  const howMany = kind === "channels" ? `${count} ${count === 1 ? "ролик" : "роликов"} (лучшие с ${channelUrls.length} ${channelUrls.length === 1 ? "канала" : "каналов"})` : `роликов: ${count}`;
   const plan = problem ? "Исправь поле выше — Пуск закрыт" : count === 0 ? empty : `${howMany} · ${steps.join(" → ")}`;
 
   const bar = (

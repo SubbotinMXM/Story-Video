@@ -31,9 +31,13 @@ ES_ROWS = "ytve-endscreen-row"
 ES_ERROR_ITEM = "ytve-endscreen-editor-preview-overlay-item.error"
 PLAYLIST_SELECT = "ytve-modal-host #playlist-select"
 PLAYLIST_CARDS = "ytcp-playlist-pick-dialog ytcp-entity-card"
+PICK_DIALOG = "ytcp-playlist-pick-dialog"
 CARD_TYPES = "ytve-modal-host .info-card-type-option-container"  # Video, Playlist, Channel, Link
 CARD_TYPES_HEADER = "ytve-modal-host #info-cards-editor-default-options-header"
 WAIT_READY_SEC = 10 * 60  # видео обрабатывается — редакторы ждут столько
+# через медленный прокси элементы редактора появляются с задержкой — ждём их, а не фиксированную паузу
+APPEAR_SEC = 20  # список типов подсказок, строки заставки, доступность «Save»
+PICK_WAIT_SEC = 40  # окно выбора плейлиста
 
 
 class ElementsError(RuntimeError):
@@ -74,6 +78,17 @@ def _wait_ready(page, cancel) -> None:
     raise youtube.StudioError("заставку и подсказку пока не добавить — видео ещё обрабатывается; повторю позже")
 
 
+def _appears(page, ready, seconds: int, cancel=None) -> bool:
+    """Раз в секунду проверяем ready() — не дольше seconds. → дождались ли."""
+    for _ in range(seconds):
+        if cancel:
+            cancel.check()
+        if ready():
+            return True
+        page.wait_for_timeout(1000)
+    return bool(ready())
+
+
 def _open(page, link: str, act) -> None:
     from engine.publish import youtube
 
@@ -103,8 +118,12 @@ def _save(page, act, what: str) -> None:
     from engine.publish import youtube
 
     save = page.locator(SAVE).first
-    if save.get_attribute("aria-disabled") == "true":
+    if not _appears(page, lambda: save.get_attribute("aria-disabled") != "true", APPEAR_SEC):
+        from engine.publish.studio_kit import diagnose
+
         msg = " ".join(page.locator("ytve-modal-host #plugin-message").first.inner_text().split())
+        # снимок — пока редактор открыт: после «Discard» по нему уже не понять, что было не так
+        diagnose(page, f"{what}: Save недоступна", RuntimeError(msg or "кнопка Save недоступна"))
         _close_unchanged(page, act)
         raise youtube.StudioError(f"{what}: Studio не даёт сохранить ({msg or 'кнопка Save недоступна'})")
     act(None)
@@ -159,7 +178,7 @@ def _end_screen(page, playlists: list[str], cancel, act) -> str:
     act(cancel)
     human.click(page, tpl)
     page.wait_for_timeout(5000)
-    if page.locator(ES_ROWS).count() != 3:
+    if not _appears(page, lambda: page.locator(ES_ROWS).count() == 3, APPEAR_SEC, cancel):
         _close_unchanged(page, act)
         raise youtube.StudioError("конечная заставка: шаблон «видео + плейлист + подписка» не применился")
     note = ""
@@ -185,7 +204,8 @@ def _card(page, playlists: list[str], cancel, act) -> str:
 
     _open(page, CARDS_LINK, act)
     header = page.locator(CARD_TYPES_HEADER).first
-    if not (header.count() and header.is_visible()):
+    # без ожидания не загрузившийся редактор выглядел бы как «подсказки уже есть», и ролик остался бы без них
+    if not _appears(page, lambda: bool(header.count() and header.is_visible()), APPEAR_SEC, cancel):
         log("Studio: подсказки уже есть — не трогаю")
         _close_unchanged(page, act)
         return ""
@@ -197,8 +217,11 @@ def _card(page, playlists: list[str], cancel, act) -> str:
     human.click(page, types.nth(1))  # Video, Playlist, Channel, Link → «Playlist»
     page.wait_for_timeout(3500)
     note = ""
-    if page.locator(PLAYLIST_CARDS).count() or page.locator("ytcp-playlist-pick-dialog").count():
+    if _appears(page, lambda: page.locator(PLAYLIST_CARDS).count() or page.locator(PICK_DIALOG).count(),
+                PICK_WAIT_SEC, cancel):
         note = _pick_playlist(page, playlists, act)
+    else:
+        log("Studio: окно выбора плейлиста для подсказки не появилось")
     _save(page, act, "подсказка-плейлист")
     log("Studio: подсказка-плейлист добавлена в начало ролика")
     return note

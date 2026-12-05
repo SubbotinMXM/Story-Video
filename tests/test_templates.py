@@ -37,7 +37,7 @@ def video(vid: str, title: str = "") -> SimpleNamespace:
 
 def picker(per_channel: dict[str, list[str]]):
     """Подмена engine.rewrite.channels.pick: у каждого канала свой список «залетевших» роликов."""
-    def pick(url, count, *, section, keys, jobs=None, exclude=None):
+    def pick(url, count, *, section, keys, jobs=None, exclude=None, targets=None):
         ids = [v for v in per_channel[url] if v not in (exclude or set())][:count]
         return {"channel": url.rsplit("@", 1)[-1], "id": url, "videos": [video(v) for v in ids],
                 "left": len(per_channel[url]) - len(ids), "total": len(per_channel[url]), "all": 10}

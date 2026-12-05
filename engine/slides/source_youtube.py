@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import os
 import random
 import re
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -82,6 +84,31 @@ def ydl_download(opts: dict, url: str, *, cleanup=None) -> str:
     raise first
 
 
+# Поиск кадров — по обычной странице YouTube: квоту не тратит. Раньше каждый поиск стоил 100 единиц, а на длинный
+# ролик их уходило за сотню, и 80–90% возвращались пустыми — суточная квота ключа сгорала на один ролик.
+# Замер 05.12 на 24 сохранённых запросах: где API что-то находил, страница даёт не меньше годных (4,2 против 3,1);
+# где у API пусто — пусто и там. Не отвечает — ищем через API, как раньше
+FREE_SLOTS = threading.BoundedSemaphore(4)  # не частим: с этого же адреса идут скачивания
+FREE_FAILS = 3  # подряд столько сбоев — на FREE_PAUSE_SEC только API
+FREE_PAUSE_SEC = 15 * 60
+# столько пустых ответов подряд — сверяем с API: вдруг YouTube поменял страницу и она теперь «пуста» всегда
+FREE_EMPTY_CHECK = 25
+FREE_BROKEN_IF = 3  # API нашёл столько там, где страница ничего, — страница сломана
+_free_lock = threading.Lock()
+_free = {"fails": 0, "empty": 0, "paused_until": 0.0}
+
+
+def reset_free_search() -> None:
+    with _free_lock:
+        _free.update(fails=0, empty=0, paused_until=0.0)
+
+
+def _pause_free(why: str) -> None:
+    with _free_lock:
+        _free.update(fails=0, empty=0, paused_until=time.monotonic() + FREE_PAUSE_SEC)
+    log(f"youtube: поиск без квоты не работает ({why}) — {FREE_PAUSE_SEC // 60} мин ищу через API")
+
+
 class YouTubeClient:
     name = "youtube"
     SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
@@ -125,9 +152,9 @@ class YouTubeClient:
                 kind, why = yerr.classify(resp)
                 if kind == "quota":
                     yerr.note_quota_spent(key)
-                left = sum(1 for k in pool._keys if k not in pool._dead) - 1
-                log(f"youtube: ключ …{key[-4:]} — HTTP {resp.status_code}: {why}, осталось ключей: {left}")
                 pool.mark_bad(key)
+                left = sum(1 for k in pool._keys if k not in pool._dead)
+                log(f"youtube: ключ …{key[-4:]} — HTTP {resp.status_code}: {why}, осталось ключей: {left}")
                 continue
             if resp.status_code >= 400:
                 log(f"youtube HTTP {resp.status_code}")
@@ -150,13 +177,69 @@ class YouTubeClient:
         q = (query or "").strip()
         if not prefer_video or not q or not self.api_key:
             return []
+        limit = max(1, min(25, per_page))
+        ids = self._free_ids(q, limit)
+        if ids:
+            return self._verified([self._candidate(vid, q) for vid in ids], from_page=True)
+        if ids is not None and not self._time_to_check():
+            return []
+        found = self._api_search(q, limit)
+        if ids is not None and len(found) >= FREE_BROKEN_IF:
+            _pause_free(f"на «{q}» пусто, а API нашёл {len(found)}")
+        return found
+
+    def _free_ids(self, q: str, limit: int) -> list[str] | None:
+        """Поиск без квоты → id роликов. None — не вышло (или выключен): ищем через API."""
+        with _free_lock:
+            if os.environ.get("STORY_VIDEO_YT_FREE_OFF") == "1" or time.monotonic() < _free["paused_until"]:
+                return None
+        from engine.research import free_search
+
+        try:
+            with FREE_SLOTS:
+                ids = free_search.search_cc(q, limit=limit)
+        except CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log(f"youtube: поиск без квоты «{q}» не удался ({str(exc)[:120]})")
+            with _free_lock:
+                _free["fails"] += 1
+                broken = _free["fails"] >= FREE_FAILS
+            if broken:
+                _pause_free("сбои подряд")
+            return None
+        with _free_lock:
+            _free["fails"] = 0
+            _free["empty"] = 0 if ids else _free["empty"] + 1
+        return ids
+
+    def _time_to_check(self) -> bool:
+        with _free_lock:
+            if _free["empty"] < FREE_EMPTY_CHECK:
+                return False
+            _free["empty"] = 0
+            return True
+
+    @staticmethod
+    def _candidate(vid: str, q: str, *, title: str = "", channel: str = "", preview: str = "") -> StockCandidate:
+        return StockCandidate(
+            provider="youtube",
+            kind="video",
+            id=vid,
+            query=q,
+            preview_url=preview or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            download_url=f"https://www.youtube.com/watch?v={vid}",
+            meta={"title": title, "channel": channel, "license": "CC BY"},
+        )
+
+    def _api_search(self, q: str, limit: int) -> list[StockCandidate]:
         resp = self._get(
             self.SEARCH_URL,
             {
                 "part": "snippet",
                 "type": "video",
                 "q": q,
-                "maxResults": max(1, min(25, per_page)),
+                "maxResults": limit,
                 "videoEmbeddable": "true",
                 # только Creative Commons: автор разрешил переиспользование
                 # с указанием авторства (список авторов кладём в папку ролика)
@@ -193,22 +276,14 @@ class YouTubeClient:
             if _risky(title, channel):
                 log(f"youtube: пропускаю рискованное ({channel}: {title[:60]})")
                 continue
-            out.append(
-                StockCandidate(
-                    provider=self.name,
-                    kind="video",
-                    id=vid,
-                    query=q,
-                    preview_url=preview,
-                    download_url=f"https://www.youtube.com/watch?v={vid}",
-                    meta={"title": title, "channel": channel, "license": "CC BY"},
-                )
-            )
+            out.append(self._candidate(vid, q, title=title, channel=channel, preview=preview))
         return self._verified(out)
 
-    def _verified(self, cands: list[StockCandidate]) -> list[StockCandidate]:
+    def _verified(self, cands: list[StockCandidate], *, from_page: bool = False) -> list[StockCandidate]:
         """Проверка каждого видео (videos.list, 1 ед. квоты на 50 видео): лицензия, Content ID,
-        признаки перезалива. Проверить не вышло — не берём ничего (лучше без YouTube, чем со страйком)."""
+        признаки перезалива. Проверить не вышло — не берём ничего (лучше без YouTube, чем со страйком).
+        from_page — нашли без квоты: заодно отсекаем то, что API-поиск отсеивал сам (не HD, возрастные, рискованные
+        по названию)."""
         if not cands:
             return []
         resp = self._get(
@@ -227,6 +302,10 @@ class YouTubeClient:
         for cand in cands:
             info = infos.get(cand.id)
             why = _reupload_signs(info) if info is not None else "видео недоступно"
+            if from_page and info is not None:
+                snip = info.get("snippet") or {}
+                cand.meta.update(title=str(snip.get("title") or ""), channel=str(snip.get("channelTitle") or ""))
+                why = why or _search_would_skip(info)
             if why:
                 log(f"youtube: пропускаю {cand.id} ({cand.meta.get('channel')}: {str(cand.meta.get('title'))[:50]}) — {why}")
                 continue
@@ -497,6 +576,22 @@ def _reupload_signs(info: dict) -> str:
         return "категория: фильмы/мультфильмы, музыка или игры"
     if _risky(" ".join(map(str, snip.get("tags") or [])), ""):
         return "теги: фильмы, сериалы, игры, ТВ"
+    return ""
+
+
+def _search_would_skip(info: dict) -> str:
+    """То, что при поиске через API отсекалось само: фильтры videoDefinition=high, videoEmbeddable, safeSearch и
+    проверка названия. info — элемент videos.list."""
+    details = info.get("contentDetails") or {}
+    snip = info.get("snippet") or {}
+    if details.get("definition") != "hd":
+        return "не HD"
+    if (info.get("status") or {}).get("embeddable") is False:
+        return "встраивать запрещено"
+    if (details.get("contentRating") or {}).get("ytRating") == "ytAgeRestricted":
+        return "возрастное ограничение"
+    if _risky(str(snip.get("title") or ""), str(snip.get("channelTitle") or "")):
+        return "название: фильмы, сериалы, игры, ТВ"
     return ""
 
 

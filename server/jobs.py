@@ -971,6 +971,14 @@ def get_manager() -> JobManager:
                 log(f"Соавторства: в списке на проверку {n} приглашений из прошлых выкладок — подтвержу в фоне")
         except Exception:  # noqa: BLE001 — список не собрался: новые приглашения всё равно записываются
             pass
+        try:  # старые записи о роликах-донорах — привязать к каналам, для которых они делались (разово)
+            from server import donors
+
+            with manager._lock:
+                queued = [{"kind": j.kind, "params": dict(j.params)} for j in manager._jobs]
+            donors.backfill(queued)
+        except Exception as exc:  # noqa: BLE001 — не вышло: старые ролики остаются занятыми для всех каналов
+            log(f"Доноры: привязать старые записи к каналам не удалось ({exc})")
         try:  # выложенные без обложки/плейлиста раньше — доделать (разово при запуске)
             from server.runners import backfill_fixes
 

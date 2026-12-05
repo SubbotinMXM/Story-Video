@@ -5,6 +5,7 @@ from __future__ import annotations
 import _isolate  # noqa: F401  (до импорта engine)
 
 import sys
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,7 +18,8 @@ if str(ROOT) not in sys.path:
 
 from engine.core.config import _normalize
 from engine.slides.media_pipeline import stock_keys_from_config
-from engine.slides.source_youtube import YouTubeClient
+from engine.research import free_search
+from engine.slides.source_youtube import YouTubeClient, reset_free_search
 
 ITEM = {"items": [{"id": {"videoId": "abc"}, "snippet": {"title": "Mongolia steppe", "channelTitle": "Nature"}}]}
 # проверка найденного видео (videos.list): CC, без правообладателя в Content ID
@@ -124,6 +126,69 @@ class YouTubeKeysTests(unittest.TestCase):
         self.assertTrue(t)
         self.assertEqual(yerr.spent_since("RESETKEY", now=yerr.reset_at(t) + 1), 0.0)
 
+
+class FreeFootageSearchTests(unittest.TestCase):
+    """Поиск кадров идёт по странице YouTube (без квоты); API — только если она не отвечает."""
+
+    def setUp(self) -> None:
+        reset_free_search()
+        self.addCleanup(reset_free_search)
+        env = mock.patch.dict(os.environ, {"STORY_VIDEO_YT_FREE_OFF": "0"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.calls: list[str] = []
+        self.info = {"id": "abcdefghijk", "snippet": {"title": "Steppe aerial", "channelTitle": "Drone"},
+                     "status": {"license": "creativeCommon", "embeddable": True},
+                     "contentDetails": {"duration": "PT1M", "definition": "hd"}}
+
+    def client(self) -> YouTubeClient:
+        def fake_get(url, params):
+            self.calls.append(url.rsplit("/", 1)[-1])
+            if url.endswith("/videos"):
+                return httpx.Response(200, json={"items": [self.info]})
+            return httpx.Response(200, json={"items": [{**ITEM["items"][0], "id": {"videoId": "abcdefghijk"}}]})
+
+        yt = YouTubeClient(["K1"])
+        p = mock.patch.object(yt._http, "get", side_effect=fake_get)
+        p.start()
+        self.addCleanup(p.stop)
+        return yt
+
+    def test_page_search_spends_no_search_quota(self) -> None:
+        with mock.patch.object(free_search, "search_cc", return_value=["abcdefghijk"]):
+            got = self.client().search("steppe")
+        self.assertEqual([(c.id, c.meta["title"], c.meta["channel"]) for c in got], [("abcdefghijk", "Steppe aerial", "Drone")])
+        self.assertEqual(self.calls, ["videos"])
+
+    def test_empty_page_does_not_spend_quota(self) -> None:
+        with mock.patch.object(free_search, "search_cc", return_value=[]):
+            self.assertEqual(self.client().search("нет такого"), [])
+        self.assertEqual(self.calls, [])
+
+    def test_page_results_are_filtered_like_api_ones(self) -> None:
+        for change in ({"contentDetails": {"definition": "sd"}}, {"snippet": {"title": "Official trailer", "channelTitle": "x"}},
+                       {"status": {"license": "youtube"}}):
+            good, self.info = self.info, {**self.info, **change}
+            with mock.patch.object(free_search, "search_cc", return_value=["abcdefghijk"]):
+                self.assertEqual(self.client().search("steppe"), [], change)
+            self.info = good
+
+    def test_failures_fall_back_to_api_and_pause_page(self) -> None:
+        with mock.patch.object(free_search, "search_cc", side_effect=RuntimeError("not a bot")) as page:
+            yt = self.client()
+            for n in range(5):
+                self.assertTrue(yt.search(f"steppe {n}"))
+        self.assertEqual(page.call_count, 3, "после трёх сбоев подряд страницу не дёргаем")
+        self.assertEqual(self.calls.count("search"), 5)
+
+    def test_silently_broken_page_is_noticed(self) -> None:
+        with mock.patch.object(free_search, "search_cc", return_value=[]) as page:
+            yt = YouTubeClient(["K1"])
+            with mock.patch.object(yt, "_api_search", return_value=[1, 2, 3]) as api:
+                for n in range(30):
+                    yt.search(f"q{n}")
+        self.assertEqual(page.call_count, 25, "после сверки страницу на паузу")
+        self.assertEqual(api.call_count, 6)
 
 if __name__ == "__main__":
     unittest.main()

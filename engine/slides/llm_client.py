@@ -79,6 +79,8 @@ def _is_transient(exc: BaseException) -> bool:
             "rate limit",
             "429",
             "too many requests",
+            "оборвался раньше времени",  # ответ сервиса-посредника: повторить — и получится
+            "временно недоступ",
         )
     )
 
@@ -96,7 +98,8 @@ def _retry_delay(exc: BaseException, attempt: int) -> float:
 def _overloaded(exc: BaseException) -> bool:
     """У сервиса LLM сейчас нет свободных мощностей — пройдёт само, нужно просто подождать."""
     text = str(exc).lower()
-    return getattr(exc, "status_code", None) == 503 or "pool_empty" in text or "no upstream accounts" in text
+    return (getattr(exc, "status_code", None) == 503 or "pool_empty" in text or "no upstream accounts" in text
+            or "временно недоступ" in text)  # тот же 503, но пришёл внутри потока — без кода
 
 
 def _busy_error(waited: float) -> RuntimeError:
@@ -508,7 +511,9 @@ class LLMClient:
                     if claude:
                         return self._claude(label, system, user, original=exc)
                     raise
-                if not _is_transient(exc) or (busy and ms / 1000 >= busy_wait) or (not busy and attempt >= _CHAT_ATTEMPTS):
+                # кадр не стоит долгих повторов: проверке картинки — не дольше busy_wait при любом сбое
+                if not _is_transient(exc) or ((busy or vision) and ms / 1000 >= busy_wait) \
+                        or (not busy and attempt >= _CHAT_ATTEMPTS):
                     log(f"{tag} ERR [{label}] ({ms} ms): {_exc_chain(exc)}")
                     if claude and (_is_transient(exc) or busy or _quota_exceeded(exc)):
                         return self._claude(label, system, user, original=exc)

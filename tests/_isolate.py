@@ -29,6 +29,7 @@ os.environ["STORY_VIDEO_NO_NETGUARD"] = "1"  # сторож связи: без �
 
 os.environ["STORY_VIDEO_YT_QUOTA_FILE"] = os.path.join(tempfile.mkdtemp(prefix="story-video-ytquota-"), "q.json")  # память «квота ключа исчерпана»
 os.environ["STORY_VIDEO_YT_CACHE_OFF"] = "1"  # тест кэша включает его сам
+os.environ["STORY_VIDEO_YT_FREE_OFF"] = "1"  # поиск кадров без квоты ходит на youtube.com — тест включает сам
 os.environ["STORY_VIDEO_YT_CACHE_DIR"] = tempfile.mkdtemp(prefix="story-video-ytcache-")  # кэш поиска YouTube
 os.environ["STORY_VIDEO_NO_BACKGROUND"] = "1"  # фоновые проверки (соавторства) в тестах не стартуют
 # Claude Code и Codex: тесты не запускают настоящие CLI (лимиты подписок, минуты ожидания)

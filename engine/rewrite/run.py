@@ -44,6 +44,8 @@ class RewriteRequest:
     # вместо ссылки — расшифровка, скопированная руками (с таймкодами YouTube / .srt): url тогда не нужен
     source_text: str = ""
     source_name: str = ""  # имя файла — название рерайта
+    # для каких каналов (ключ): тот же донор для других каналов переписывается заново, в своей папке
+    variant: str = ""
 
 
 @dataclass
@@ -90,7 +92,11 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     src = text_source(req.source_text, req.source_name) if req.source_text.strip() else \
         fetch_source(req.url, cancel=cancel, progress=lambda p, m: step(p * 0.15, m))
     folder = REWRITES_DIR / (src.video_id or safe_name(src.title))
+    if req.variant:
+        folder = folder.with_name(f"{folder.name}~{req.variant}")
     folder.mkdir(parents=True, exist_ok=True)
+    if req.variant:
+        _reuse_analysis(folder)
     (folder / "оригинал.txt").write_text(src.text, encoding="utf-8")
     (folder / "source.json").write_text(json.dumps({"url": src.url, "title": src.title, "channel": src.channel,
                                                     "language": src.language, "origin": src.origin}, ensure_ascii=False),
@@ -178,6 +184,22 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     words = len(res.story.split())
     step(1.0, f"Рерайт готов: {words} слов ({note}). {rv.summary()}")
     return RewriteOutput(src, story_file, package_file, words, language, folder, note, review=rv.summary())
+
+
+def _reuse_analysis(folder: Path) -> None:
+    """Разбор и каркас — про сам ролик донора, а не про наш канал: другой набор каналов берёт готовые и не тратит на
+    них нейросеть снова (тот ли это исходник и задание — analyze проверяет по подписи в файле)."""
+    from engine.rewrite import skeleton
+    from engine.rewrite.analysis import FILE as ANALYSIS_FILE
+
+    base = folder.name.split("~")[0]
+    others = [folder.with_name(base), *sorted(folder.parent.glob(f"{base}~*"))]
+    for name in (ANALYSIS_FILE, skeleton.FILE):
+        if (folder / name).is_file():
+            continue
+        ready = next((o / name for o in others if o != folder and (o / name).is_file()), None)
+        if ready is not None:
+            (folder / name).write_bytes(ready.read_bytes())
 
 
 def _review_subs(req: RewriteRequest) -> list[tuple[str, str]]:

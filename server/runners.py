@@ -494,6 +494,9 @@ def _publish_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
         try:
             res = run_publish(req, job.state, job.save_state, cancel=cancel, progress=progress)
+            if isinstance(res, dict) and _redraws_cover(params):
+                res["warnings"] = [w + " Программа ещё сама попробует сделать и поставить её («Доделать ролик»)."
+                                   if str(w).startswith("⚠ Нет обложки") else w for w in res.get("warnings") or []]
             donor = str(params.get("donor_url") or params.get("source_url") or "")
             if donor and isinstance(res, dict):
                 res["lines"] = [f"Ролик-донор (рерайт): {donor}", *(res.get("lines") or [])]
@@ -503,6 +506,12 @@ def _publish_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
             _queue_fixes(job, params)
 
     return f"Выкладка: {params.get('video_name') or folder.name}", run
+
+
+def _redraws_cover(params: dict) -> bool:
+    """Обложка этой выкладки перерисовывается с обложки ролика-донора — доделка может сделать её заново."""
+    redraw = params.get("section") == "slides" or params.get("materials") == "competitor"
+    return bool(redraw and params.get("make_cover", True))
 
 
 def fixes_for(params: dict, results: dict, done: list[str], assign: dict | None = None) -> list[dict]:
@@ -523,7 +532,7 @@ def fixes_for(params: dict, results: dict, done: list[str], assign: dict | None 
         no_playlist = any("плейлист" in n and ("не стоит" in n or "не выбрался" in n) for n in notes) \
             and not any("плейлист" in n and "поставил после сохранения" in n for n in notes)
         cover = None
-        if no_cover and params.get("section") == "slides" and params.get("make_cover", True):
+        if no_cover and _redraws_cover(params):
             lang = str(((assign or {}).get(key) or {}).get("lang") or params.get("language") or "")
             folder = next((v.get("folder") for v in params.get("versions") or []
                            if str(v.get("language") or "") == lang), None) or params.get("folder")
@@ -1552,6 +1561,16 @@ def _safe_dir(name: str) -> str:
 _SECTION_KIND = {"broll": "broll", "slides": "slides_full"}
 
 
+def _donor_variant(cfg: dict, section: str) -> str:
+    """Ключ набора каналов выкладки — свой текст на каждый набор; без выкладки — пусто."""
+    import hashlib
+
+    from engine.rewrite.channels import targets_of
+
+    targets = targets_of(cfg, section)
+    return hashlib.sha1("|".join(targets).encode()).hexdigest()[:8] if targets else ""
+
+
 def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     """Ролик YouTube → уникальный текст по промпту раздела; дальше — проверка текста или сразу сборка."""
     from engine.rewrite.cta import NO_CTA, section_texts, strip_cta
@@ -1599,7 +1618,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         words=str(params.get("words") or cfg.get("rewrite_words") or "7000–8000"), engine=engine,
         llm=_rewrite_llm(cfg), claude_model=_s(cfg, "claude_model"), codex_model=_s(cfg, "codex_model"),
         fallback=bool(cfg.get("rewrite_fallback", True)), section=section,
-        source_text=source_text, source_name=source_name,
+        source_text=source_text, source_name=source_name, variant=_donor_variant(cfg, section),
     )
 
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
@@ -1610,11 +1629,12 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         nonlocal url, req
         from dataclasses import replace as _replace
 
-        from engine.rewrite.channels import block, replacement, reserve, video_id
+        from engine.rewrite.channels import block, replacement, reserve, targets_of, video_id
         from engine.rewrite.prompts import SECTIONS
         from engine.rewrite.source import NoSpeech
         from engine.slides.stocks_base import parse_keys
 
+        targets = targets_of(cfg, section)  # для каких наших каналов — повторы доноров считаются по ним
         swaps: list[str] = []  # «отбракован → взят вместо него» — в итог задачи
         while True:
             try:
@@ -1635,7 +1655,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
 
                     keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
                     states = {j["id"]: j["status"] for j in get_manager().list()}
-                    nxt = replacement(str(params["channel_url"]), section=section, keys=keys, jobs=states)
+                    nxt = replacement(str(params["channel_url"]), section=section, keys=keys, jobs=states, targets=targets)
                 if nxt is None:
                     why = ("замены на этом канале нет" if params.get("channel_url")
                            else "ролик указан ссылкой — заменить некем")
@@ -1652,14 +1672,14 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
                 params.update(url=url, video_title=nxt.title)
                 if job is not None:
                     reserve(nxt.id, title=nxt.title, channel=str(params.get("channel_title") or ""), section=section,
-                            job=job.id)
+                            job=job.id, targets=targets)
                     job.title = f"Рерайт ({SECTIONS[section]}): {url}"
                     job.save_state(donor_url=url)  # сохраняет очередь вместе с новой ссылкой: повтор возьмёт её
                 progress(0.0, f"Донор без речи — беру следующий: «{nxt.title}»")
         if out.source.origin != "text":  # ролик переписан — с канала конкурента повторно не возьмётся
             from engine.rewrite.channels import mark_done
 
-            mark_done(out.source.video_id, title=out.source.title)
+            mark_done(out.source.video_id, title=out.source.title, job=job.id if job is not None else "")
         story, package = out.story_file, out.package_file
         # призывы исходника и нейросети — прочь; тексты из полей раздела добавит сборка ролика
         text, removed = strip_cta(story.read_text(encoding="utf-8"))

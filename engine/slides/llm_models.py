@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from urllib.parse import urlsplit
@@ -51,6 +52,11 @@ LOW_REASONING_LABELS = ("rewrite_review",)
 LOW_REASONING_VISION = ("judge_pool",)
 
 
+# проверка кадров под фразу: кроме начала ролика (метка «judge_7_hook» — там глубокие размышления остаются).
+# Замер 05.12 на 60 кадрах: решения совпали 59 из 60, чужие кадры отвергнуты 20/20, размышлений −60%
+_LOW_VISION_BEAT = re.compile(r"judge_\d+")
+
+
 # кадры пула проверяет дешёвая модель; контроль качества — engine/slides/judge_audit.py (расходятся — умная)
 LIGHT_VISION = ("judge_pool",)
 
@@ -67,7 +73,8 @@ def vision_tier(label: str) -> str:
 def reasoning_for(label: str, vision: bool = False) -> str:
     """Какое усилие размышлений просить у встроенной нейросети: «low» — простым задачам и коротким ответам."""
     if vision:
-        return LIGHT_REASONING if label.startswith(LOW_REASONING_VISION) else ""
+        low = label.startswith(LOW_REASONING_VISION) or _LOW_VISION_BEAT.fullmatch(label)
+        return LIGHT_REASONING if low else ""
     return LIGHT_REASONING if tier_of(label) == "light" or label.startswith(LOW_REASONING_LABELS) else ""
 # у нас в запросе текста в десятки раз больше, чем в ответе — цена входа важнее
 OUTPUT_WEIGHT = 0.1

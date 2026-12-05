@@ -20,13 +20,23 @@ def vid(i: str, views: int, days: float, minutes: float = 20, live: bool = False
 
 
 class RankTest(unittest.TestCase):
-    def test_recent_hits_first_then_older_by_ratio(self) -> None:
+    def test_more_views_closer_to_today_goes_first(self) -> None:
+        videos = [vid("year", 2_000_000, 365), vid("month", 500_000, 30), vid("three_days", 200_000, 3),
+                  vid("hours", 40_000, 0.2)]
+        order = [v.title for v in ch.rank(videos, min_sec=600, now=NOW)]
+        self.assertEqual(order, ["ролик three_days", "ролик month", "ролик year", "ролик hours"],
+                         "200 тыс. за 3 дня сильнее 500 тыс. за месяц; ролик моложе 3 дней — как 3-дневный")
+
+    def test_tiny_fresh_does_not_beat_much_bigger(self) -> None:
+        videos = [vid("tiny", 3_000, 7), vid("bigger", 19_000, 77)]
+        self.assertEqual([v.title for v in ch.rank(videos, min_sec=600, now=NOW)], ["ролик bigger", "ролик tiny"])
+
+    def test_old_and_fresh_by_the_same_speed(self) -> None:
         videos = [vid("old_hit", 900_000, 400), vid("fresh_hit", 200_000, 4), vid("fresh_meh", 10_000, 5),
                   vid("short", 5_000_000, 2, minutes=1), vid("stream", 5_000_000, 3, live=True),
                   vid("old_meh", 8_000, 300), vid("mid", 50_000, 20)]
         order = [v.title for v in ch.rank(videos, min_sec=600, now=NOW)]
-        # старые сравниваются со свежими по той же залётности (возраст сверх 30 дней — мягче):
-        # 900 тыс. за 400 дней при медиане 50 тыс. — сильнее обычного свежего ролика
+        # одна мерка для всех — много и свежо, без границы по дате
         self.assertEqual(order, ["ролик fresh_hit", "ролик old_hit", "ролик mid", "ролик fresh_meh", "ролик old_meh"])
 
     def test_200k_in_2_days_beats_300k_in_a_month_and_old_by_speed(self) -> None:
@@ -234,14 +244,14 @@ class ShortfallEndpointTests(unittest.TestCase):
 
         import server.app as app_mod
 
-        def pick(url, n, *, section, keys, jobs=None, exclude=None):
+        def pick(url, n, *, section, keys, jobs=None, exclude=None, targets=None):
             ids = per_channel[url][:n]
             return {"channel": url[-1], "id": url, "videos": [SimpleNamespace(id=i, url=f"https://y/{i}", title=i) for i in ids],
                     "left": len(per_channel[url]) - len(ids), "total": len(per_channel[url]), "all": 9}
 
         with mock.patch("engine.rewrite.channels.pick", pick), \
                 mock.patch.object(app_mod, "_enqueue", lambda items, *a, **k: list(items)), \
-                mock.patch.object(app_mod, "_reserve_links", lambda jobs: None):
+                mock.patch.object(app_mod, "_reserve_links", lambda jobs, cfg=None: None):
             return TestClient(app_mod.app).post("/api/rewrite/channels", json={"channels": list(per_channel), "count": count, "params": {}})
 
     def test_fewer_found_than_asked_says_so(self) -> None:

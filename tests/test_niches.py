@@ -177,7 +177,7 @@ class NicheTests(unittest.TestCase):
                 niches.find("Свекровь", ["истории о свекрови"], f, ["key"], None)
         searches = [p for path, p in api.calls if path == "search"]
         self.assertEqual({(p["order"], p["videoDuration"]) for p in searches},
-                         {("relevance", "medium"), ("relevance", "long"), ("viewCount", "long")})
+                         {("relevance", "medium"), ("relevance", "long")})
         self.assertEqual({p["q"] for p in searches}, {"mother in law stories"})  # русские слова для испанцев не ищем
         self.assertEqual((searches[0]["relevanceLanguage"], searches[0]["regionCode"]), ("es", "ES"))
         self.assertIn("publishedAfter", searches[0])
@@ -259,6 +259,47 @@ class NicheTests(unittest.TestCase):
     def test_no_keys_is_error(self) -> None:
         with self.assertRaises(ValueError):
             niches.find("Ниша", [], niches.Filters(), [], None)
+
+
+class SpeedTests(unittest.TestCase):
+    """«Чем больше просмотров и чем ближе к сегодня, тем лучше» — без границы по дате."""
+
+    def channel(self, *videos: tuple[int, int], subs: int = 3000, age: int = 400) -> niches.Found:
+        """videos — (просмотры, сколько дней назад)."""
+        now = time.time()
+
+        class Api:
+            def get(self, path, params):
+                if path == "playlistItems":
+                    return {"items": [{"contentDetails": {"videoId": f"v{k}"}} for k in range(len(videos))]}
+                return {"items": [{"statistics": {"viewCount": str(v)}, "contentDetails": {"duration": "PT20M"},
+                                   "snippet": {"publishedAt": iso(now - d * DAY), "title": f"v{d}"}}
+                                  for v, d in videos]}
+
+        c = niches.Found(id="UC1", title="к", subs=subs, uploads="UU1", best_views=max(v for v, _d in videos),
+                         created=now - age * DAY)
+        niches.deepen(Api(), c)
+        return c
+
+    def test_recent_views_rank_above_old_ones(self) -> None:
+        fresh = self.channel((300_000, 6), (200_000, 40), (120_000, 70))
+        old = self.channel((900_000, 150), (600_000, 170), (500_000, 175))
+        self.assertGreater(niches.score(fresh), niches.score(old))
+        self.assertEqual((fresh.hot_views, fresh.hot_days), (300_000, 6))
+
+    def test_views_older_than_a_month_still_count(self) -> None:
+        older = self.channel((500_000, 60), (400_000, 90))
+        small = self.channel((20_000, 5), (15_000, 10))
+        self.assertGreater(niches.score(older), niches.score(small), "границы в 30 дней нет")
+
+    def test_yesterdays_hit_is_seen(self) -> None:
+        c = self.channel((250_000, 1), (5_000, 20), (4_000, 30), (3_000, 40))
+        self.assertEqual((c.hot_views, c.hot_days), (250_000, 1))
+
+    def test_hits_older_than_half_a_year_do_not_count(self) -> None:
+        c = self.channel((400_000, 700), (300_000, 600), (5_000, 20), (4_000, 30), (3_000, 40))
+        self.assertEqual(c.hit_count, 0)
+        self.assertTrue(niches.rejects(c))
 
 
 class QuotaSavingTests(unittest.TestCase):

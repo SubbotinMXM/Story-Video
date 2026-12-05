@@ -460,13 +460,20 @@ def run_publish(req: PublishRequest, state: dict[str, Any], save: Callable[..., 
         # версия-перевод берёт материалы основной — то же предупреждение второй раз не повторяем
         warnings += [f"{tag.strip()} {w}".strip() for w in vm.get("warnings") or []
                      if not any(x.endswith(str(w)) for x in warnings)]
+    main_lang = registry.normalize(versions[0].language)
+    no_cover = missing_cover_warnings(targets, results, assign,
+                                      lambda lang: mat if lang in ("", main_lang) else by_version.get(lang) or mat)
+    if no_cover:  # по каналам и с датой выхода — вместо общего «обложка не сгенерировалась»
+        from engine.publish.slides_materials import COVER_FAILED
+
+        warnings = [w for w in warnings if COVER_FAILED not in w]
     return {
-        "summary": f"Выложено на {done} канал(а/ов)",
+        "summary": f"Выложено на {done} канал(а/ов)" + (" — ⚠ без обложки" if no_cover else ""),
         "lines": [*mat_lines, *lines,
                   *([removed] if removed else []),
                   *([f"Недогруженные черновики прошлых попыток — удали в Studio: {', '.join(drafts)}"] if drafts else [])],
         "folder": str(req.folder) if req.folder.is_dir() else "",
-        "warnings": [*coauthor_warnings(targets, results), *cover_warnings(targets, results), *([removed] if removed.startswith("Файл ролика на компьютере НЕ") else []),
+        "warnings": [*no_cover, *coauthor_warnings(targets, results), *cover_warnings(targets, results), *([removed] if removed.startswith("Файл ролика на компьютере НЕ") else []),
                      *warnings],  # всплывут отдельно: соавтор, файл не удалён, без обложки…
     }
 
@@ -745,6 +752,27 @@ def coauthor_warnings(targets: list, results: dict) -> list[str]:
                    if f.get("link") else "пригласи соавтора на странице видео (Show more → Collaboration) и прими приглашение в его профиле")
             out.append(f"Соавтор {f.get('name')} {f.get('handle') or ''} НЕ присоединился к {where}: {f.get('reason')}. "
                        f"Доделай руками: {how}")
+    return out
+
+
+def missing_cover_warnings(targets: list, results: dict, assign: dict, materials_of) -> list[str]:
+    """Ролик выложен, а обложка не сгенерировалась: на каком канале, когда выйдет и почему — одной строкой."""
+    from engine.publish.slides_materials import COVER_FAILED
+
+    out = []
+    for t in targets:
+        rec = results.get(t.key) or {}
+        if rec.get("status") != DONE:
+            continue
+        mat = materials_of(str((assign.get(t.key) or {}).get("lang") or "")) or {}
+        failed = next((str(w) for w in mat.get("warnings") or [] if str(w).startswith(COVER_FAILED)), "")
+        if not failed or mat.get("thumbnail"):
+            continue
+        why = failed[len(COVER_FAILED):].strip()
+        why = why[1:why.index(") — ")] if why.startswith("(") and ") — " in why else why[:200]
+        when = f"запланирован на {_human(rec['publish_at'])} и выйдет" if rec.get("publish_at") else "выложен"
+        out.append(f"⚠ Нет обложки: «{rec.get('title') or ''}» на канале {t.channel.name} {when} БЕЗ обложки — {why}. "
+                   f"Поставь обложку в Studio: {rec.get('url') or ''}")
     return out
 
 

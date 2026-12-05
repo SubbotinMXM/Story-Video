@@ -56,6 +56,24 @@ class ElementsTest(unittest.TestCase):
             E._card(page, ["Для вас"], None, self.act)
         self.assertEqual(saved, ["подсказка-плейлист"])
 
+    def test_slow_playlist_dialog_is_waited(self) -> None:
+        """Окно выбора плейлиста открылось не сразу (медленный прокси) — дожидаемся и выбираем."""
+        counts = {E.CARD_TYPES_HEADER: 1, E.CARD_TYPES: 4}
+        page = page_with(counts)
+        waits = []
+
+        def wait(ms):
+            waits.append(ms)
+            if len(waits) >= 8:
+                counts[E.PLAYLIST_CARDS] = 1
+
+        page.wait_for_timeout.side_effect = wait
+        picked = []
+        with mock.patch.object(E, "_save", lambda page, act, what: None), \
+                mock.patch.object(E, "_pick_playlist", lambda page, names, act: picked.append(names) or ""):
+            E._card(page, ["Для вас"], None, self.act)
+        self.assertEqual(picked, [["Для вас"]])
+
     def test_template_not_applied_is_error(self) -> None:
         page = page_with({E.ES_ROWS: 0, E.TEMPLATES: 6})
         with self.assertRaises(youtube.StudioError):

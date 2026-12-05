@@ -8,7 +8,7 @@ type Niche = { name: string; why: string; keywords: string[] };
 type Channel = {
   id: string; title: string; url: string; subs: number; videos: number; age_days: number;
   best_title: string; best_url: string; best_views: number; ratio: number; recent_median: number;
-  recent_count: number; country?: string; hit_share?: number; hit_count?: number; top_views?: number; per_week: number; avg_minutes: number; anomaly: boolean;
+  recent_count: number; country?: string; hit_share?: number; hit_count?: number; top_views?: number; hot_views?: number; hot_days?: number; per_week: number; avg_minutes: number; anomaly: boolean;
 };
 type Favorite = Channel & { saved_at: number; found_in?: string; language?: string; found_at?: number };
 type Run = {
@@ -109,6 +109,11 @@ function ChannelCard({ c, actions, note }: { c: Channel; actions: ReactNode; not
           {c.title} <ExternalLink size={13} />
         </a>
         <span className="row gap-sm">
+          {!!c.hot_views && (
+            <span title="Ролик канала, где больше всего просмотров с учётом свежести">
+              <Badge tone="ok">сильнейший: {num(c.hot_views)} за {c.hot_days || 1} дн.</Badge>
+            </span>
+          )}
           {c.anomaly && <Badge tone="warn"><Flame size={12} /> аномалия</Badge>}
           {actions}
         </span>
@@ -512,8 +517,8 @@ export function NichesPage({ active }: { active: boolean }) {
               <li>Небольшой канал: подписчиков не больше потолка (по умолчанию 10 тыс.; на 15% выше — ещё берём, вдвое — уже нет).</li>
               <li>Стабильно много просмотров: медиана последних длинных роликов — от 30 тыс. и минимум в 3 раза больше подписчиков.</li>
               <li>Или канал «стреляет»: за ~полгода минимум 2 ролика набрали от 50 тыс. — в 10+ раз больше подписчиков.</li>
-              <li>Выше в списке — у кого больше просмотров на подписчика, больше залётов и меньше роликов на канале.</li>
-              <li>Только длинные ролики (от 5 минут), Shorts не считаются. Возраст канала и сложность формата не учитываются.</li>
+              <li>Выше в списке — у кого ролики набрали больше просмотров и вышли ближе к сегодня, и канал моложе; дальше — просмотры на подписчика и залёты.</li>
+              <li>Только длинные ролики (от 5 минут), Shorts не считаются. Сложность формата не учитывается.</li>
             </ul>
           </Disclosure>
         </div>

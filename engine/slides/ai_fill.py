@@ -42,7 +42,7 @@ def reason_of(error: str) -> str:
         return "сервис RoyalTechno перегружен — генерацию остановил, там живые кадры"
     if "не успело" in e:
         return "не успело сгенерироваться за отведённое время"
-    if "policy" in e or "moderat" in e or "safety" in e:
+    if "policy" in e or "moderat" in e or "safety" in e or "content filter" in e:
         return "запрос отклонён правилами модели (контент-политика)"
     if "отклонён проверкой" in e:
         return "кадр не прошёл проверку по смыслу ролика (не та страна/эпоха или брак) — даже после повторной генерации"

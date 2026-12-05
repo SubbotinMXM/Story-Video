@@ -2,7 +2,8 @@
 
 Пользователь выбирает нишу из встроенного списка (40 «вечнозелёных») или пишет свои ключевые слова.
 1. Запросы: ключевые слова (+ нейросеть добавит похожие, если их мало или язык аудитории не русский).
-2. YouTube API: средние и длинные ролики по запросам за последние полгода (Shorts отсекает сам YouTube).
+2. YouTube API: средние и длинные ролики по запросам за последние полгода плюс отдельный проход по длинным за
+   последний месяц, чтобы новинки не тонули за полугодовыми (Shorts отсекает сам YouTube).
 3. Каналы этих роликов → у самых перспективных — последние длинные ролики.
 4. Подходит небольшой канал, у которого просмотры стабильно и сильно перевешивают подписчиков:
    • подписчиков — не больше потолка из интерфейса (по умолчанию 10 тыс.; чуть выше — до +15% — ещё берём:
@@ -10,8 +11,10 @@
    • и ЛИБО стабильно: медиана просмотров последних длинных роликов — от 30 тыс. и минимум в 3 раза больше
      подписчиков, ЛИБО «стреляет»: среди длинных роликов за ~полгода минимум 2 залёта — от 50 тыс. просмотров
      и в 10+ раз больше подписчиков (канал на 2,7 тыс. с роликами по 280 и 270 тыс. при медиане 26 тыс.).
-   Возраст канала и сложность формата не учитываются — формат пользователь оценивает сам.
-5. Порядок: больше просмотров на подписчика, стабильнее и больше просмотры, меньше роликов на канале — выше.
+   Сложность формата не учитывается — формат пользователь оценивает сам.
+5. Порядок: главное — «жар» пяти сильнейших роликов (та же мерка, что у доноров: чем больше просмотров и чем
+   ближе к сегодня, тем выше, без границы по дате) и молодой канал; дальше — просмотры на подписчика,
+   стабильность, меньше роликов на канале.
 → до 15 каналов.
 
 «Похожие на канал» (find_similar): вместо ключевых слов — ссылка на канал-образец. Программа читает его (описание,
@@ -38,8 +41,10 @@ RESULTS_FILE = "niches.json"
 FAVORITES_FILE = "niche_favorites.json"  # избранные каналы: лежат, пока человек сам не удалит
 SEARCH_PAGE = 50
 # проходы поиска на каждый запрос (по 100 единиц квоты): Shorts отсекает сам YouTube (medium — 4–20 мин,
-# long — от 20 мин); order=viewCount на многих запросах отдаёт 0 роликов — поэтому основа — релевантность
-SEARCH_PASSES = (("relevance", "medium"), ("relevance", "long"), ("viewCount", "long"))
+# long — от 20 мин). Прохода order=viewCount нет: на многих запросах он отдаёт 0 роликов, а замер 05.12 — 15 каналов,
+# найденных только им, и ни один не прошёл отбор (800 единиц квоты впустую)
+# третье значение — своё окно в днях: ещё проход по новинкам (без него они тонут за полугодовыми)
+SEARCH_PASSES = (("relevance", "medium"), ("relevance", "long"), ("relevance", "long", 30))
 MAX_QUERIES = 8
 WINDOW_DAYS = 180  # ролики по запросам — за последние полгода
 MIN_MINUTES = 5.0  # короче — Shorts, не наш формат
@@ -51,6 +56,8 @@ STABLE_VIEWS = 30_000  # медиана просмотров последних 
 HIT_VIEWS = 50_000  # «залёт»: длинный ролик набрал хотя бы столько…
 HIT_RATIO = 10.0  # …и в столько раз больше подписчиков
 MIN_HITS = 2  # столько залётов за ~полгода — канал «стреляет», даже если медиана скромная
+HEAT_TOP = 5  # «жар» канала — по стольким сильнейшим роликам
+YOUNG_DAYS = 180  # канал моложе — «новый растущий», выше в списке
 MAX_SUBS = 10_000  # потолок подписчиков по умолчанию (настраивается в интерфейсе)
 SUBS_SLACK = 0.15  # сверх потолка ещё берём столько (10 тыс. → до 11,5 тыс.)
 MIN_RATIO = 3.0  # медиана просмотров / подписчики — не меньше (просмотры сильно перевешивают)
@@ -113,6 +120,10 @@ class Found:
     hit_share: float = 0.0  # доля залётов среди последних длинных роликов
     hit_count: int = 0  # залётов среди длинных роликов из последних загрузок (~полгода)
     top_views: int = 0  # самый просматриваемый из них
+    heat: int = 0  # «много и свежо»: HEAT_TOP сильнейших роликов вместе
+    hot_views: int = 0  # сильнейший из них: просмотры…
+    hot_days: int = 0  # …и сколько дней назад вышел
+    found_heat: float = 0.0  # то же у лучшего из найденных поиском (служебное — для очереди разбора)
     per_week: float = 0.0
     avg_minutes: float = 0.0
     recent_titles: list[str] = field(default_factory=list)
@@ -130,7 +141,8 @@ class Found:
         return (self.recent_median or self.best_views) / max(1, self.subs)
 
     def as_dict(self) -> dict:
-        return {**{k: v for k, v in asdict(self).items() if k not in ("uploads", "hidden")}, "age_days": self.age_days,
+        return {**{k: v for k, v in asdict(self).items() if k not in ("uploads", "hidden", "found_heat")},
+                "age_days": self.age_days,
                 "ratio": round(self.ratio, 1),
                 "url": f"https://www.youtube.com/channel/{self.id}",
                 "best_url": f"https://www.youtube.com/watch?v={self.best_id}" if self.best_id else ""}
@@ -281,15 +293,16 @@ def _int(v) -> int:
 
 def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
            cancel: CancelToken | None = None, progress=None,
-           passes: tuple[tuple[str, str], ...] = SEARCH_PASSES,
+           passes: tuple[tuple, ...] = SEARCH_PASSES,
            window_days: int = WINDOW_DAYS) -> tuple[dict[str, Found], dict[str, dict]]:
     """Ролики по запросам (последние window_days) → (каналы, ролики {id: {...}}).
-    passes — проходы поиска на каждый запрос (порядок, длительность): каждый стоит 100 единиц квоты."""
-    from engine.rewrite.channels import KeysExhausted, _iso_duration, _iso_time
+    passes — проходы поиска на каждый запрос (порядок, длительность[, окно в днях]): каждый стоит 100 единиц квоты."""
+    from engine.rewrite.channels import KeysExhausted, _iso_duration, _iso_time, heat
 
     now = now or datetime.now(timezone.utc)
     # до суток: одинаковый запрос в течение дня берётся из кэша поиска, а не тратит квоту заново
-    after = (now - timedelta(days=window_days)).strftime("%Y-%m-%dT00:00:00Z")
+    def since(days: int) -> str:
+        return (now - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
     region = f.region or LANG_REGION.get(f.language, "")
     video_q: dict[str, set[str]] = {}
     free_ids: set[str] = set()  # найденные без квоты: дату публикации проверяем сами (ниже)
@@ -301,13 +314,14 @@ def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
         if progress:
             progress(0.05 + 0.4 * (n - 1) / max(1, len(queries)), f"Поиск: «{q}» ({n}/{len(queries)})")
         params = {"part": "snippet", "type": "video", "q": q, "maxResults": SEARCH_PAGE,
-                  "publishedAfter": after, **({"relevanceLanguage": f.language} if f.language else {}),
+                  "publishedAfter": since(window_days), **({"relevanceLanguage": f.language} if f.language else {}),
                   **({"regionCode": region} if region else {})}
-        for order, duration in passes:
+        for order, duration, *own in passes:
             ids: list[str] = []
             if not free:
                 try:
-                    data = api.get("search", {**params, "order": order, "videoDuration": duration})
+                    data = api.get("search", {**params, "order": order, "videoDuration": duration,
+                                              **({"publishedAfter": since(own[0])} if own else {})})
                     ids = [vid for it in data.get("items") or [] if (vid := (it.get("id") or {}).get("videoId"))]
                 except KeysExhausted as exc:
                     api_error, free = exc, True
@@ -315,7 +329,9 @@ def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
             if free:
                 from engine.research.free_search import search_ids
 
-                ids = search_ids(q, order, duration, region=region)
+                # своего окна по новинкам бесплатный поиск не умеет (повторил бы соседний проход) — вместо него
+                # по просмотрам: квоту это не тратит
+                ids = search_ids(q, "viewCount" if own else order, duration, region=region)
                 free_ids.update(ids)
             for vid in ids:
                 video_q.setdefault(vid, set()).add(q)
@@ -341,6 +357,8 @@ def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
             continue
         c = channels.setdefault(v["channel"], Found(id=v["channel"], title=""))
         c.hits += 1
+        if v["ts"]:
+            c.found_heat = max(c.found_heat, heat(v["views"], v["ts"], now.timestamp()))
         c.queries = sorted(set(c.queries) | set(v["queries"]))
         if v["views"] > c.best_views:
             c.best_id, c.best_title, c.best_views = v["id"], v["title"], v["views"]
@@ -408,8 +426,8 @@ def passes(c: Found, f: Filters | None = None) -> bool:
 
 
 def deepen(api, c: Found, f: Filters | None = None) -> None:
-    """Последние длинные ролики канала: медиана просмотров, доля 100 тыс.+, частота, длительность."""
-    from engine.rewrite.channels import _iso_duration, _iso_time
+    """Последние длинные ролики канала: «жар», медиана просмотров, залёты, частота, длительность."""
+    from engine.rewrite.channels import _iso_duration, _iso_time, heat
 
     if not c.uploads:
         return
@@ -423,14 +441,21 @@ def deepen(api, c: Found, f: Filters | None = None) -> None:
                          _iso_time((v.get("snippet") or {}).get("publishedAt") or ""),
                          _iso_duration((v.get("contentDetails") or {}).get("duration") or "") / 60,
                          (v.get("snippet") or {}).get("title") or ""))
+    # «жар» — по всем длинным, включая вышедшие вчера: уже набрал — значит набрал
+    now = time.time()
+    hot = sorted(((heat(r[0], r[1], now), r[0], r[1]) for r in rows if r[2] >= MIN_MINUTES and r[1]), reverse=True)
+    if hot:
+        c.heat = int(sum(h for h, _v, _t in hot[:HEAT_TOP]))
+        c.hot_views, c.hot_days = hot[0][1], max(0, int((now - hot[0][2]) / 86400))
     # Shorts не считаем; свежие (меньше 3 дней) ещё не набрали — в медиану не берём
-    fresh = time.time() - 3 * 86400
+    fresh = now - 3 * 86400
     all_long = sorted((r for r in rows if r[2] >= MIN_MINUTES and (not r[1] or r[1] < fresh)), key=lambda r: -r[1])
     long_ = all_long[:RECENT]
     if not long_:
         return
-    hits = [r[0] for r in all_long if is_hit(r[0], c.subs)]
-    c.hit_count, c.top_views = len(hits), max(r[0] for r in all_long)
+    half_year = [r for r in all_long if not r[1] or now - r[1] <= WINDOW_DAYS * 86400]  # залёты — только свежие полгода
+    c.hit_count = sum(1 for r in half_year if is_hit(r[0], c.subs))
+    c.top_views = max((r[0] for r in half_year), default=0)
     views = [r[0] for r in long_]
     c.recent_count = len(views)
     c.recent_avg, c.recent_median = int(statistics.mean(views)), int(statistics.median(views))
@@ -444,9 +469,11 @@ def deepen(api, c: Found, f: Filters | None = None) -> None:
 
 
 def score(c: Found, f: Filters | None = None) -> float:
-    """Выше — у кого больше просмотров на подписчика, стабильнее и больше просмотры и меньше роликов на канале."""
+    """Выше — у кого ролики набрали больше и недавнее (heat) и канал моложе; дальше — просмотры на подписчика,
+    стабильность и меньше роликов на канале."""
     reach = max(c.recent_median, c.top_views // 3)  # «стреляющий» канал — по его залётам, не только по медиане
-    return round(math.log10(1 + reach / max(1, c.subs)) * 2 + math.log10(1 + reach) + c.hit_share
+    fresh = 8 * math.log10(1 + c.heat) + (1.0 if 0 < c.age_days <= YOUNG_DAYS else 0)
+    return round(fresh + math.log10(1 + reach / max(1, c.subs)) + c.hit_share
                  + 0.15 * min(c.hit_count, 6)
                  - 0.5 * math.log10(1 + c.videos / 50) + 0.1 * min(c.hits, 5), 3)
 
@@ -489,7 +516,8 @@ def _search_and_rank(label: str, keywords: list[str], queries: list[str], f: Fil
             else:
                 cands.append(c)
         # самые перспективные — первыми: много просмотров найденного ролика на подписчика
-        cands.sort(key=lambda c: -(math.log10(1 + c.best_views) + math.log10(1 + c.best_views / max(1, c.subs))))
+        cands.sort(key=lambda c: -(math.log10(1 + c.found_heat) + math.log10(1 + c.best_views)
+                                   + math.log10(1 + c.best_views / max(1, c.subs))))
         dropped["not_checked"] = max(0, len(cands) - DEEP_MAX)
         deep = cands[:DEEP_MAX]
         for n, c in enumerate(deep, 1):

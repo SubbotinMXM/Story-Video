@@ -14,6 +14,7 @@ import base64
 import io
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,8 +32,10 @@ CONTEXT_MIN = 5  # ниже — кадр из другого мира (стра�
 # 360×203: сюжет, страна/эпоха и брак видны так же, а картинка в запросе почти вдвое дешевле
 _TILE_W, _TILE_H = 360, 203
 _VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm"}
-# подряд столько сбоев проверки — дальше этот ролик подбирается без неё (по CLIP)
+# подряд столько сбоев проверки: временные (перебои сервиса) — пауза и снова пробуем; остальные — дальше этот
+# ролик подбирается без проверки (по CLIP)
 _MAX_FAILS = 6
+_PAUSE_SEC = 3 * 60
 # перегруженный сервис: проверка кадра не стоит долгого ожидания — берём по CLIP
 _BUSY_WAIT = 90
 
@@ -231,6 +234,7 @@ class Judge:
         self.enabled = True
         self._fails = 0
         self._down_said = False
+        self._paused_until = 0.0
         self._lock = threading.Lock()
         self.calls = 0
         self._batcher: PoolBatcher | None = None
@@ -259,7 +263,7 @@ class Judge:
     ) -> list[Verdict] | None:
         """Оценки кандидатов по порядку. None — проверка недоступна (подбирай по CLIP).
         opening — кадр для первых минут ролика: оценка съёмки строже."""
-        if not self.enabled or not paths:
+        if not self.enabled or not paths or time.monotonic() < self._paused_until:
             return None
         with tempfile.TemporaryDirectory() as tmp:
             rows = [_frames_of(p, Path(tmp), video=p.suffix.lower() in _VIDEO_EXT) for p in paths]
@@ -290,7 +294,7 @@ class Judge:
         return verdicts
 
     def _failed(self, exc: Exception) -> None:
-        from engine.slides.llm_client import LLMUnavailable
+        from engine.slides.llm_client import LLMUnavailable, _is_transient, _overloaded
 
         if isinstance(exc, LLMUnavailable):
             # сервис лёг на время: эти кадры — по CLIP, но проверку не выключаем — оживёт, продолжит
@@ -301,10 +305,18 @@ class Judge:
             return
         text = str(exc).lower()
         unsupported = any(k in text for k in ("image", "vision", "multimodal", "content type")) and "400" in text
+        # перебой пройдёт сам (503, ответ оборвался, обрезанный JSON) — из-за него проверку насовсем не выключаем
+        passing = not unsupported and (_is_transient(exc) or _overloaded(exc) or "перегружен" in text
+                                       or text.startswith("непонятный ответ"))
         with self._lock:
             self._fails += 1
             off = unsupported or self._fails >= _MAX_FAILS
-            if off and self.enabled:
+            if off and passing and self.enabled:
+                self._fails = 0
+                self._paused_until = time.monotonic() + _PAUSE_SEC
+                log(f"Проверка кадров: {_MAX_FAILS} сбоев подряд — пауза {_PAUSE_SEC // 60} мин (пока по CLIP), потом "
+                    f"проверяю снова ({str(exc)[:160]})")
+            elif off and self.enabled:
                 self.enabled = False
                 log(f"Проверка кадров LLM выключена на этот ролик ({exc}) — подбираю по CLIP, как раньше")
             elif self.enabled:

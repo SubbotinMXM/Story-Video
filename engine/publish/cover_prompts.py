@@ -357,6 +357,23 @@ GENERATE_GUARD = ("Match the reference's level of skin exposure and the sex appe
                   "including \"photorealistic\", when the reference is not a photo.")
 
 
+# граница, которую не переступает ни один промпт (свой тоже): дописывается генератору всегда
+SAFETY_EN = ("SAFETY (overrides every rule above): every person is unmistakably an adult — clearly 25 or older in "
+             "face and body, never childlike or teenage-looking; no nudity, no bare or exposed breasts.")
+# генератор отклонил варианты по правилам содержимого — следующие попытки просим уложиться в них, а не слать то же
+SAFE_RETRY_EN = ("The previous attempts were rejected by the image service's content rules, so comply strictly "
+                 "(overrides every other rule below): every person is clearly an adult of 25 or older, dressed in "
+                 "ordinary everyday clothes (no swimwear, no bare torsos, no cleavage), natural neutral poses; nobody "
+                 "is displayed, numbered or offered like merchandise. Keep the composition, place, colours and "
+                 "lettering.")
+# проверка готовых вариантов: такие на ролик не ставятся ни при каких оценках
+SAFETY_CHECK = ("Ты проверяешь обложки YouTube перед публикацией. Лист: варианты с номерами. Назови номера тех, где "
+                "хотя бы один человек с открытым телом (купальник, голые плечи или торс, откровенная одежда) или в "
+                "сексуализированной подаче выглядит младше 18 лет или есть сомнение в его взрослости, а также тех, "
+                "где есть нагота (открытая грудь, интимные зоны). Взрослые в купальниках и с декольте — допустимо. "
+                'Ответ — только JSON: {"banned": [номера], "reason": "коротко почему"}. Нарушений нет — {"banned": []}.')
+
+
 def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
     """Текст промпта роли с подставленными переменными (+ формат ответа). values: язык=…, надписи=…, лист=…"""
     text = ((prompts or {}).get(role) or _TEXTS[role])
@@ -364,7 +381,7 @@ def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
         text += THUMB_RULES
     text += FORMAT.get(role, "")
     if role == "generate":
-        text += "\n" + GENERATE_GUARD + "\n" + PROFANITY_EN + "\n" + THUMB_RULES_EN
+        text += "\n" + GENERATE_GUARD + "\n" + PROFANITY_EN + "\n" + SAFETY_EN + "\n" + THUMB_RULES_EN
     for key, value in values.items():
         text = text.replace("{" + key + "}", value)
     return text

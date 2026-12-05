@@ -113,6 +113,56 @@ class CoverGenerateTest(unittest.TestCase):
         with self.assertRaises(cv.CoverError):
             cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 2)
 
+    def test_all_rejected_gets_as_many_extra_tries(self) -> None:
+        """Все 3 варианта отклонены — ещё 3 попытки (всего 6); получились — обложка есть."""
+        self.fake.fail_first = 3
+        got = cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3)
+        self.assertEqual(len(got), 3)
+        self.assertEqual(len(self.fake.submitted), 6)
+
+    def test_all_six_rejected_names_the_count(self) -> None:
+        self.fake.fail_first = 99
+        with self.assertRaises(cv.NothingMade) as caught:
+            cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3)
+        self.assertEqual(caught.exception.tries, 6)
+        self.assertEqual(len(self.fake.submitted), 6, "больше шести не пробуем")
+
+    def test_one_good_variant_means_no_extra_tries(self) -> None:
+        self.fake.fail_first = 2
+        self.assertEqual(len(cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3)), 1)
+        self.assertEqual(len(self.fake.submitted), 3)
+
+    def test_content_filter_retries_ask_for_a_modest_version(self) -> None:
+        sent = []
+
+        def handler(request):
+            if request.method == "POST":
+                sent.append(json.loads(request.content)["input"]["prompt"])
+                return httpx.Response(201, json={"id": f"job{len(sent)}", "status": "queued"})
+            return httpx.Response(200, json={"id": "x", "status": "failed", "error": {
+                "message": "Your request was rejected by the content filter."}})
+
+        from engine.publish.cover_prompts import SAFE_RETRY_EN
+
+        with mock.patch.object(ai_gen, "_TRANSPORT", httpx.MockTransport(handler)):
+            with self.assertRaises(cv.NothingMade):
+                cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 2)
+        self.assertEqual(sent[:2], ["prompt", "prompt"])
+        self.assertTrue(all(p.startswith(SAFE_RETRY_EN) for p in sent[2:]) and len(sent) == 4)
+
+    def test_no_money_is_not_retried(self) -> None:
+        calls = []
+
+        def handler(request):
+            calls.append(request.method)
+            return httpx.Response(402, json={"error": {"code": "insufficient_balance", "message": "no funds"}})
+
+        with mock.patch.object(ai_gen, "_TRANSPORT", httpx.MockTransport(handler)):
+            with self.assertRaises(cv.CoverError) as caught:
+                cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3)
+        self.assertNotIsInstance(caught.exception, cv.NothingMade, str(caught.exception))
+        self.assertEqual(calls.count("POST"), 1, "денег нет — не долбим генератор")
+
     def test_unknown_model(self) -> None:
         self.cs.model = "veo-3.1-lite"
         with self.assertRaises(cv.CoverError):
@@ -142,6 +192,7 @@ class MakeCoverTest(unittest.TestCase):
             return out
 
         for p in (mock.patch.object(cv, "generate", gen),
+                  mock.patch.object(cv, "_ask_image", lambda *a, **k: {}),  # проверка вариантов: всё допустимо
                   mock.patch.object(cv, "analyze_full", lambda llm, ref, lang, **k: {
                       "prompt": "P" * 100, "text": ["ВЬЕТНАМ", "ДЛЯ ВЗРОСЛЫХ"], "original_text": ["X"],
                       "people": self.people}),
@@ -197,6 +248,38 @@ class MakeCoverTest(unittest.TestCase):
             self.assertTrue(self.prompt.startswith("C"), "без образца — по тексту")
             cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
         self.assertTrue(self.prompt.startswith("P"), "образец появился — разбираем его, а не берём описание по тексту")
+
+    def test_unsafe_variant_is_never_chosen(self) -> None:
+        seen = []
+        with mock.patch.object(cv, "_ask_image", lambda llm, label, *a: {"banned": [1], "reason": "выглядит юно"}
+                               if label == "cover_safety" else {}), \
+                mock.patch.object(cv, "pick_best", lambda llm, ref, variants, *a, **k: seen.extend(variants)
+                                  or (0, True, "ок")):
+            res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertEqual([p.name for p in seen], ["вариант1_2.png"])
+        self.assertTrue(any("недопустимые" in n for n in res.notes), res.notes)
+
+    def test_all_unsafe_means_no_cover(self) -> None:
+        with mock.patch.object(cv, "_ask_image", lambda llm, label, *a: {"banned": [1, 2]}):
+            with self.assertRaises(cv.NothingMade):
+                cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertEqual(self.rounds, cv.MAX_ROUNDS)
+        self.assertFalse((self.tmp / "обложка.jpg").exists())
+
+    def test_failed_second_round_keeps_first_variants(self) -> None:
+        """Первый круг забракован редактором, второй генератор отклонил целиком — берём из первого."""
+        first = cv.generate
+
+        def gen(cs, prompt, refs, work, tag, count, **kw):
+            if not tag.endswith("1"):
+                raise cv.NothingMade("все отклонены", tries=4, reason="content filter")
+            return first(cs, prompt, refs, work, tag, count, **kw)
+
+        with mock.patch.object(cv, "generate", gen), \
+                mock.patch.object(cv, "pick_best", lambda *a, **k: (0, False, "слабее образца")):
+            res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertTrue(res.path.is_file())
+        self.assertTrue(any("не получился" in n for n in res.notes), res.notes)
 
     def test_rejected_best_means_fresh_analysis(self) -> None:
         answers = iter([(0, False, "героини слабее образца")] * 2 + [(1, True, "как образец")])
@@ -391,7 +474,8 @@ class ModelLabelTest(unittest.TestCase):
             return [p]
 
         with mock.patch.object(cv, "generate", gen), mock.patch.object(ai_gen, "catalog", lambda **k: ai_gen.FALLBACK_MODELS), \
-             mock.patch.object(cv, "concept", lambda *a, **k: ("C" * 100, [])):
+             mock.patch.object(cv, "concept", lambda *a, **k: ("C" * 100, [])), \
+             mock.patch.object(cv, "_ask_image", lambda *a, **k: {}):
             res = cv.make_cover(cs, tmp, reference=None, language="ru", story="s")
             self.assertEqual(res.as_dict()["model_label"], "Seedream 4.6")
         info = json.loads((tmp / cv.INFO_FILE).read_text(encoding="utf-8"))
@@ -745,6 +829,12 @@ class CoverFailsTest(unittest.TestCase):
         self.assertIn("https://youtu.be/abc", mat["warnings"][0])
         self.assertIn("БЕЗ обложки", mat["warnings"][0])
 
+    def test_six_rejections_are_explained(self) -> None:
+        boom = cv.NothingMade("генератор не сделал ни одной обложки за 6 попыток: Your request was rejected by "
+                              "the content filter.", tries=6, reason="Your request was rejected by the content filter.")
+        text = sm.cover_failed_warning(boom, "https://youtu.be/abc")
+        self.assertIn("все 6 попыток отклонены фильтром", text)
+
     def test_cancel_is_not_swallowed(self) -> None:
         from engine.core.cancel import CancelledError
 
@@ -865,7 +955,7 @@ class CoverTextCheckTest(unittest.TestCase):
 
         check = lambda llm, v, text, lang: (v.name != "вариант1_1.png", "СЛУЧАЙНІЕ")  # noqa: E731
         with mock.patch.object(cv, "generate", gen), mock.patch.object(cv, "check_text", check), \
-                mock.patch.object(cv, "pick_best", pick), \
+                mock.patch.object(cv, "pick_best", pick), mock.patch.object(cv, "_ask_image", lambda *a, **k: {}), \
                 mock.patch.object(cv, "analyze_full", lambda llm, ref, lang, **k: {
                     "prompt": "P" * 100, "text": self.EXP, "original_text": ["X"], "people": []}):
             res = cv.make_cover(cs, tmp, reference=png_bytes(800, 450, noise=False), language="ru")

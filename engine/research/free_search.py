@@ -24,6 +24,23 @@ def sp_param(order: str, duration: str) -> str:
     return urllib.parse.quote(base64.b64encode(raw).decode())
 
 
+# «видео + HD + Creative Commons», без даты и длительности — поиск кадров в ролики
+_CC_HD = "EgYQASABMAE%3D"
+
+
+def search_cc(query: str, *, limit: int = 25) -> list[str]:
+    """id роликов Creative Commons в HD по запросу. Сбой — исключение (вызывающий пойдёт через API)."""
+    import yt_dlp
+
+    url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}&sp={_CC_HD}"
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True, "noprogress": True,
+            "playlistend": limit, "socket_timeout": 20}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    # кроме роликов в выдаче бывают каналы и плейлисты — у ролика id из 11 знаков
+    return [str(e["id"]) for e in (info or {}).get("entries") or [] if e and len(str(e.get("id") or "")) == 11][:limit]
+
+
 def search_ids(query: str, order: str, duration: str, *, region: str = "", limit: int = LIMIT) -> list[str]:
     """id роликов по запросу. Сбой (YouTube поменял страницу, нет сети) — пусто, а не падение."""
     import yt_dlp

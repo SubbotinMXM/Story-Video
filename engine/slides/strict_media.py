@@ -1339,7 +1339,8 @@ def _try_kind_judged(
             if not batch:
                 break
             verdicts = judge.rate([t.path for t in batch], moment=beat.text, query=query, thematic=thematic,
-                                  label=f"judge_{index + 1}", opening=hook, prime=prime)
+                                  label=f"judge_{index + 1}" + ("_hook" if hook or prime else ""),
+                                  opening=hook, prime=prime)
             by_clip = verdicts is None  # проверка недоступна — как раньше, по CLIP
             for k, t in enumerate(batch):
                 v = Verdict(t.clip_fit, t.clip_fit, t.clip_fit) if by_clip else verdicts[k]

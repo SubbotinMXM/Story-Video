@@ -131,7 +131,7 @@ class PromptTtsTests(unittest.TestCase):
 
         for p in DEFAULT_PROMPTS:
             self.assertIn("ИИ-диктор", p["text"], p["id"])
-            self.assertIn("«дома» → «у себя дома»", p["text"], p["id"])
+            self.assertIn("дома → «в доме», «у себя дома»", p["text"], p["id"])
 
 
 from engine.rewrite import engines as en  # noqa: E402

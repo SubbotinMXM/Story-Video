@@ -126,7 +126,7 @@ export function SettingsPage() {
         </div>
         <Field
           label={`YouTube Data API · ключей: ${keyCount(settings.youtube_api_keys)}`}
-          hint="Видео-нарезки с YouTube (Creative Commons). У ключа ~100 поисков в сутки — кончилась квота, берётся следующий. Пусто — YouTube не используется."
+          hint="Видео-нарезки с YouTube (Creative Commons). Поиск кадров квоту почти не тратит, основной расход — поиск ниш и конкурентов; кончилась квота — берётся следующий ключ. Пусто — YouTube не используется."
         >
           <Textarea
             value={settings.youtube_api_keys}

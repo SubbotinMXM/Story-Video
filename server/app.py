@@ -633,9 +633,9 @@ def list_jobs() -> list[dict[str, Any]]:
 
 @app.post("/api/rewrite/channels")
 def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
-    """«По каналам»: ровно count следующих залетевших роликов из всех каналов-доноров (по очереди с каждого, сколько
-    каналов — неважно), которых ещё не брали → рерайты в очередь."""
-    from engine.rewrite.channels import ChannelError, pick, spread
+    """«По каналам»: ровно count лучших роликов из всех каналов-доноров вместе (как с одного канала), которых ещё не
+    брали для каналов выкладки этого раздела → рерайты в очередь."""
+    from engine.rewrite.channels import ChannelError, pick, spread, targets_of
     from engine.slides.stocks_base import parse_keys
 
     from engine.rewrite.inputs import check_links
@@ -650,6 +650,7 @@ def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
     cfg = load_config()
     keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
     section = str(body.params.get("section") or "broll")
+    targets = targets_of(cfg, section)
     states = _job_states()
     items: list[JobIn] = []
     report: list[dict[str, Any]] = []
@@ -658,7 +659,7 @@ def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
     for url in urls:
         try:
             # с каждого канала — кандидаты «с запасом»; spread сравнит каналы и возьмёт лучшие (всего ровно count)
-            got = pick(url, count, section=section, keys=keys, jobs=states, exclude=chosen)
+            got = pick(url, count, section=section, keys=keys, jobs=states, exclude=chosen, targets=targets)
         except ChannelError as exc:
             report.append({"url": url, "error": str(exc)})
             continue
@@ -680,8 +681,8 @@ def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
                      "больше нет ещё не переписанных подходящих (от 10 минут для рассказов, от 8 для слайдов, не Shorts и не трансляции). "
                      "Добавь ещё канал-донор — недостающее возьмётся с него.")
     jobs = _enqueue(items)
-    _reserve_links(jobs)
-    return {"jobs": jobs, "channels": report, "notes": notes}
+    _reserve_links(jobs, cfg)
+    return {"jobs": jobs, "channels": report, "notes": notes, "warnings": _donor_warnings(urls, section, targets)}
 
 
 class TemplateIn(BaseModel):
@@ -808,7 +809,7 @@ def templates_launch(tid: str, body: TemplateLaunchIn) -> dict[str, Any]:
     """«Сделать N роликов по шаблону»: с каналов-конкурентов шаблона берутся N следующих ещё не переписанных роликов
     (каналы — по очереди), для каждого — рерайт → ролик → выкладка по настройкам шаблона."""
     from engine.publish.schedule import clamp_step
-    from engine.rewrite.channels import ChannelError, pick, spread
+    from engine.rewrite.channels import ChannelError, pick, spread, targets_of
     from engine.rewrite.prompts import DEFAULT_PROMPTS
     from engine.slides.stocks_base import parse_keys
     from server import templates as tp
@@ -849,13 +850,14 @@ def templates_launch(tid: str, body: TemplateLaunchIn) -> dict[str, Any]:
               "language": cfg.get("rewrite_language"), "words": cfg.get("rewrite_words"),
               "engine": cfg.get("rewrite_engine"), "review": cfg.get("rewrite_review"), "template": tid}
     keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
+    targets = targets_of(cfg, sec)
     states = _job_states()
     lists: list[dict[str, Any]] = []
     report: list[dict[str, Any]] = []
     seen: set[str] = set()  # один канал двумя ссылками — ролики не повторяются
     for url in urls:
         try:
-            got = pick(url, count, section=sec, keys=keys, jobs=states, exclude=seen)
+            got = pick(url, count, section=sec, keys=keys, jobs=states, exclude=seen, targets=targets)
         except ChannelError as exc:
             report.append({"url": url, "error": str(exc)})
             continue
@@ -873,8 +875,8 @@ def templates_launch(tid: str, body: TemplateLaunchIn) -> dict[str, Any]:
     if len(items) < count:
         notes.append(f"Подходящих роликов нашлось {len(items)} из {count} — столько и поставлено")
     jobs = _enqueue(items, cfg, keep_dates=True)
-    _reserve_links(jobs)
-    return {"jobs": jobs, "notes": notes, "channels": [
+    _reserve_links(jobs, cfg)
+    return {"jobs": jobs, "notes": notes, "warnings": _donor_warnings(urls, sec, targets), "channels": [
         {k: r.get(k) for k in ("url", "channel", "taken", "left", "error") if k in r} for r in report]}
 
 
@@ -902,11 +904,34 @@ def collabs_reconcile() -> dict[str, Any]:
 
 
 @app.get("/api/rewrite/channels")
-def rewrite_channels_stats() -> dict[str, Any]:
-    """Счётчики по каналам конкурентов: сколько взято и сколько подходящих осталось (на момент проверки)."""
-    from engine.rewrite.channels import channel_stats
+def rewrite_channels_stats(section: str = "broll") -> dict[str, Any]:
+    """Доноры раздела: сколько подходящих роликов осталось для выбранных сейчас каналов выкладки (по кэшу)."""
+    from engine.rewrite.channels import stock, targets_of
 
-    return {"channels": list(channel_stats().values())}
+    cfg = load_config()
+    donors = _competitor_links(str((cfg.get("rewrite_channels") or {}).get(section) or ""))
+    rows = stock(donors, section=section, targets=targets_of(cfg, section), jobs=_job_states())
+    return {"channels": [r for r in rows if r["left"] is not None]}
+
+
+@app.get("/api/rewrite/low")
+def rewrite_low() -> dict[str, Any]:
+    """Где роликов для рерайта осталось мало (по всем шаблонам и текущим настройкам) — для яркого предупреждения."""
+    from server import donors
+
+    return {"items": donors.low(_job_states())}
+
+
+def _donor_warnings(urls: list[str], section: str, targets: list[str]) -> list[str]:
+    """После запуска: роликов у доноров этого запуска почти не осталось — сказать сразу."""
+    from engine.rewrite.channels import LOW_LEFT, stock
+    from server import donors
+
+    rows = stock(urls, section=section, targets=targets, jobs=_job_states())
+    if not rows or any(r["left"] is None for r in rows) or sum(r["left"] for r in rows) > LOW_LEFT:
+        return []
+    return [donors.warning({"name": "", "channels": ["Этот запуск"], "left": sum(r["left"] for r in rows),
+                            "donors": rows})]
 
 
 def _job_states() -> dict[str, str]:
@@ -916,7 +941,7 @@ def _job_states() -> dict[str, str]:
 @app.post("/api/jobs")
 def add_jobs(items: list[JobIn]) -> list[dict[str, Any]]:
     # ролик по ссылке уже переписывался — спросить (409); «всё равно переписать» — params.force
-    from engine.rewrite.channels import duplicates, video_id
+    from engine.rewrite.channels import duplicates, targets_of, video_id
     from engine.rewrite.inputs import check_links, links_only
 
     for i in items:  # поля «Исходник» не путаются: ссылка — только ссылка на ролик, текст — только текст
@@ -931,7 +956,12 @@ def add_jobs(items: list[JobIn]) -> list[dict[str, Any]]:
             raise HTTPException(400, "Вместо текста — ссылки. Ссылки на ролики и каналы вставляют в свои варианты "
                                      "«Исходника»; в «Текст» — сам рассказ.")
     urls = [str(i.params.get("url") or "") for i in items if i.kind == "rewrite" and not i.params.get("force")]
-    dups = duplicates([u for u in urls if u], _job_states())
+    cfg, states = load_config(), _job_states()
+    dups: list[dict[str, Any]] = []
+    for i in items:  # «уже переписывался» — только для тех каналов, куда пойдёт этот ролик
+        if i.kind == "rewrite" and not i.params.get("force") and i.params.get("url"):
+            wanted = targets_of(cfg, str(i.params.get("section") or "broll"))
+            dups += [d for d in duplicates([str(i.params["url"])], states, wanted) if d not in dups]
     seen: dict[str, str] = {}
     for u in urls:  # одна и та же ссылка дважды в одном запуске
         vid = video_id(u)
@@ -947,16 +977,18 @@ def add_jobs(items: list[JobIn]) -> list[dict[str, Any]]:
     return out
 
 
-def _reserve_links(jobs: list[dict[str, Any]]) -> None:
+def _reserve_links(jobs: list[dict[str, Any]], cfg: dict[str, Any] | None = None) -> None:
     """Ролики по ссылкам — в журнал переписанного (с номером задачи): повторно не возьмутся с канала."""
-    from engine.rewrite.channels import reserve, video_id
+    from engine.rewrite.channels import reserve, targets_of, video_id
 
+    cfg = cfg if cfg is not None else load_config()
     for j in jobs:
         p = j.get("params") or {}
         vid = video_id(str(p.get("url") or "")) if j.get("kind") == "rewrite" else ""
         if vid:
+            section = str(p.get("section") or "broll")
             reserve(vid, title=str(p.get("video_title") or ""), channel=str(p.get("channel_title") or ""),
-                    section=str(p.get("section") or "broll"), job=j["id"])
+                    section=section, job=j["id"], targets=targets_of(cfg, section))
 
 
 def _enqueue(items: list[JobIn], cfg: dict[str, Any] | None = None, *, keep_dates: bool = False) -> list[dict[str, Any]]:

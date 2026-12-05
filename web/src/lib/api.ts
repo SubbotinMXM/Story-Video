@@ -117,7 +117,15 @@ export type Settings = {
 };
 
 export type ChannelPick = { url: string; channel?: string; taken?: number; left?: number; titles?: string[]; error?: string };
-export type ChannelStat = { title: string; url: string; total: number; left: number; taken: number; checked_at: number };
+export type ChannelStat = { title: string; url: string; left: number; at: number };
+/** Набор «наши каналы ← доноры», где роликов для рерайта почти не осталось. */
+export type LowDonor = {
+  name: string;
+  section: string;
+  left: number;
+  channels: string[];
+  donors: { url: string; title: string; left: number }[];
+};
 
 export type AnalyticsPoint = { t: number; subscribers: number | null; views_48h: number | null; watch_hours: number | null; views_total: number | null };
 /** Автообновление аналитики по расписанию: ближайший и прошлый запуск (unix-время, 0 — нет). */
@@ -146,6 +154,7 @@ export type TemplateLaunchIn = { count: number; start: string; step: number; cha
 export type TemplateLaunchOut = {
   jobs: Job[];
   notes: string[];
+  warnings?: string[];
   channels: { url: string; channel?: string; taken?: number; left?: number; error?: string }[];
 };
 
@@ -407,8 +416,9 @@ export const api = {
   music: () => request<MusicCatalog>("GET", "/api/music"),
   aiModels: () => request<AiModels>("GET", "/api/ai/models"),
   rewriteChannels: (channels: string[], count: number, params: Record<string, unknown>) =>
-    request<{ jobs: Job[]; channels: ChannelPick[]; notes?: string[] }>("POST", "/api/rewrite/channels", { channels, count, params }),
-  rewriteChannelStats: () => request<{ channels: ChannelStat[] }>("GET", "/api/rewrite/channels"),
+    request<{ jobs: Job[]; channels: ChannelPick[]; notes?: string[]; warnings?: string[] }>("POST", "/api/rewrite/channels", { channels, count, params }),
+  rewriteChannelStats: (section: string) => request<{ channels: ChannelStat[] }>("GET", `/api/rewrite/channels?section=${section}`),
+  rewriteLow: () => request<{ items: LowDonor[] }>("GET", "/api/rewrite/low"),
   analytics: () => request<{ channels: AnalyticsRow[]; auto?: AnalyticsAuto }>("GET", "/api/analytics"),
   templates: () => request<Template[]>("GET", "/api/templates"),
   createTemplate: (name: string, section: TemplateSection) => request<Template>("POST", "/api/templates", { name, section }),

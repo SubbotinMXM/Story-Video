@@ -3,7 +3,8 @@ import { Copy, LayoutTemplate, Pencil, Play, Sparkles, Trash2, Tv, Users } from 
 import { Badge, Button, Card, Empty, Field, NumberInput, PageHeader, Select } from "../components/ui";
 import { Modal } from "../components/Modal";
 import { stepOptions } from "../components/PublishCard";
-import { api, type PublishProfile, type Template, type TemplateSection } from "../lib/api";
+import { DONORS_EVENT } from "../components/DonorBanner";
+import { api, type LowDonor, type PublishProfile, type Template, type TemplateSection } from "../lib/api";
 import { goTo } from "../lib/nav";
 import { useLoadedSettings, useProfiles, useToasts } from "../lib/store";
 import { setEditingTemplate } from "../lib/templateEdit";
@@ -39,11 +40,13 @@ export function TemplatesPage({ active }: { active: boolean }) {
   const [items, setItems] = useState<Template[] | null>(null);
   const [launching, setLaunching] = useState<Template | null>(null);
   const [renaming, setRenaming] = useState<Template | null>(null);
+  const [low, setLow] = useState<LowDonor[]>([]);
   const { profiles } = useProfiles();
   const { push } = useToasts();
   const { flush, replace } = useLoadedSettings();
 
   const load = useCallback(() => {
+    api.rewriteLow().then((r) => setLow(r.items)).catch(() => undefined);
     api.templates().then(setItems).catch((e) => push({ kind: "error", title: "Шаблоны не загрузились", text: (e as Error).message }));
   }, [push]);
   useEffect(() => {
@@ -117,6 +120,11 @@ export function TemplatesPage({ active }: { active: boolean }) {
                   <div className="tpl-title">{t.name}</div>
                   <Badge tone="accent">{SECTION[t.section]}</Badge>
                 </div>
+                {low.filter((r) => r.name === t.name && r.section === t.section).map((r) => (
+                  <div key={r.left} className="donor-chip tpl-donor-chip">
+                    ⚠ {r.left ? `Осталось роликов: ${r.left}` : "Ролики кончились"} — добавь донора
+                  </div>
+                ))}
                 <ul className="tpl-lines">
                   <li>
                     <Tv size={14} />
@@ -241,6 +249,8 @@ function LaunchDialog({ tpl, profiles, onClose, onDone }: { tpl: Template; profi
       });
       const lines = r.channels.map((c) => (c.error ? `✕ ${handleOf(c.url)}: ${c.error}` : `${c.channel ?? handleOf(c.url)}: взято ${c.taken}, осталось ~${c.left}`));
       push({ kind: "ok", title: `В очереди: ${r.jobs.length} ${r.jobs.length === 1 ? "ролик" : "роликов"} по шаблону «${tpl.name}»`, text: [...r.notes, ...lines].join("\n") });
+      if (r.warnings?.length) push({ kind: "error", title: `Шаблон «${tpl.name}»: заканчиваются ролики для рерайта`, text: r.warnings.join("\n") });
+      window.dispatchEvent(new Event(DONORS_EVENT));
       onDone();
       onClose();
     } catch (e) {
@@ -253,7 +263,7 @@ function LaunchDialog({ tpl, profiles, onClose, onDone }: { tpl: Template; profi
   return (
     <Modal
       title={`Запустить «${tpl.name}»`}
-      subtitle={`Ролики возьмутся с каналов-конкурентов шаблона${tpl.summary.competitors.length > 1 ? " по очереди" : ""}: ${tpl.summary.competitors.map(handleOf).join(", ")}`}
+      subtitle={`Ролики возьмутся ${tpl.summary.competitors.length > 1 ? "лучшие со всех" : "с"} каналов-конкурентов шаблона: ${tpl.summary.competitors.map(handleOf).join(", ")}`}
       onClose={onClose}
       width={640}
       footer={

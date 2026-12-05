@@ -27,6 +27,7 @@ import { UpdateButton } from "./components/UpdateButton";
 import { ReportHost } from "./components/ReportDialog";
 import { NetBanner } from "./components/NetBanner";
 import { NexLevBanner } from "./components/NexLevBanner";
+import { DonorBanner } from "./components/DonorBanner";
 import { api, type WhatsNew } from "./lib/api";
 import { useJobs, useSettings, useToasts } from "./lib/store";
 import { BrollPage } from "./pages/BrollPage";
@@ -365,6 +366,7 @@ export default function App() {
       <main className="content">
         <NetBanner />
         <NexLevBanner />
+        <DonorBanner />
         {editing && (
           <div className="tpl-banner" role="status">
             <LayoutTemplate size={18} />

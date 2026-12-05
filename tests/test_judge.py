@@ -123,16 +123,33 @@ class JudgeTests(unittest.TestCase):
         self.assertFalse(Verdict(3, 9, 9).ok, "чужая страна/эпоха — брак, даже если красиво")
         self.assertTrue(Verdict(6, 4, 5).ok)
 
+    def test_service_hiccups_pause_judge_and_it_comes_back(self) -> None:
+        """03.12: «ответ оборвался» 6 раз подряд выключал проверку до конца ролика. Перебой — только пауза."""
+        from engine.slides import judge as jm
+
+        cut = "Ответ модели оборвался раньше времени. Повторите запрос"
+        with tempfile.TemporaryDirectory() as tmp:
+            a = image(Path(tmp) / "a.jpg", (200, 30, 30))
+            client = FakeClient([RuntimeError(cut)] * jm._MAX_FAILS + [verdicts((8, 7, 9, ""))])
+            judge = jm.Judge(client, japan_plan())
+            for _ in range(jm._MAX_FAILS):
+                self.assertIsNone(judge.rate([a]))
+            self.assertTrue(judge.enabled, "сбой временный — насовсем не выключаем")
+            self.assertIsNone(judge.rate([a]), "пауза: сервис не дёргаем")
+            self.assertEqual(len(client.images), jm._MAX_FAILS)
+            judge._paused_until = 0.0  # пауза прошла
+            self.assertTrue(judge.rate([a])[0].ok)
+
     def test_failures_turn_judge_off_and_unsupported_at_once(self) -> None:
         from engine.slides import judge as jm
 
         with tempfile.TemporaryDirectory() as tmp:
             a = image(Path(tmp) / "a.jpg", (200, 30, 30))
-            client = FakeClient([RuntimeError("timeout")] * jm._MAX_FAILS)
+            client = FakeClient([RuntimeError("Error code: 400 - bad request")] * jm._MAX_FAILS)
             judge = jm.Judge(client, japan_plan())
             for _ in range(jm._MAX_FAILS):
                 self.assertIsNone(judge.rate([a]))
-            self.assertFalse(judge.enabled, "сервис не отвечает — дальше по CLIP")
+            self.assertFalse(judge.enabled, "сервис отвергает запросы — дальше по CLIP")
             client = FakeClient([RuntimeError("Error code: 400 - image input is not supported")])
             judge = jm.Judge(client, japan_plan())
             self.assertIsNone(judge.rate([a]))
