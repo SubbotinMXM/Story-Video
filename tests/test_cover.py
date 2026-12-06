@@ -373,6 +373,20 @@ class MakeCoverTest(unittest.TestCase):
             cv.make_cover(self.cs, self.tmp, reference=None, language="en", story="s")
 
 
+class ReferenceLimitTest(unittest.TestCase):
+    """RoyalTechno принимает не больше 10 картинок-образцов: образец + 10 людей = 11 → ошибка 400 (06.12.2026)."""
+
+    def test_sample_plus_ten_people_fit_in_ten_images(self) -> None:
+        people = [{"name": f"Человек {k}", "where": f"{k}"} for k in range(10)]
+        photos = {p["name"]: Path(f"/tmp/p{k}.jpg") for k, p in enumerate(people)}
+        text, files = cv.people_block(people, photos, with_ref=True)
+        self.assertEqual(len(files) + 1, cv.MAX_REFS)
+        self.assertIn("Человек 9", text)  # без фото, но в списке: «тот же человек с образца»
+        self.assertNotIn("attached image 11", text)
+        text, files = cv.people_block(people, photos, with_ref=False)
+        self.assertEqual(len(files), cv.MAX_REFS)
+
+
 class CoverHelpersTest(unittest.TestCase):
     def test_youtube_size_limit(self) -> None:
         tmp = Path(tempfile.mkdtemp())

@@ -13,6 +13,7 @@ from typing import Any
 
 from engine.core.logutil import log
 from engine.publish import cover as cv
+from engine.publish import hedging
 
 _TRANSLATE = """Ты переводчик материалов YouTube-ролика. Переведи название и описание на язык {lang}.
 Название: сохрани крючок и подачу (КАПСЛОК, «!», эмодзи — так же), звучать должно естественно для носителя,
@@ -41,7 +42,10 @@ def needs_translation(text: str, language: str) -> bool:
 def translate_text(llm, title: str, description: str, language: str) -> tuple[str, str]:
     data = cv._ask_text(llm, "publish_translate", _TRANSLATE.format(lang=cv.lang_label(language)),
                         json.dumps({"title": title, "description": description}, ensure_ascii=False))
-    return (cv._clean_title(data.get("title")) or title, str(data.get("description") or description).strip())
+    new_title = cv._clean_title(data.get("title")) or title
+    if hedging.found(new_title):  # перевод не должен вернуть «слухи/rumors/zvonuri…» в название
+        new_title = cv._clean_title(hedging.strip(new_title)) or new_title
+    return (new_title, str(data.get("description") or description).strip())
 
 
 COMMENT_CACHE = "comment_translations.json"  # {«язык|текст»: перевод} — один и тот же перевод на все каналы и ролики

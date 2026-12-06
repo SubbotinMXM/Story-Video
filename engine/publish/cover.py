@@ -32,6 +32,8 @@ import httpx
 from engine.core.jsonish import json_object
 from engine.core.cancel import CancelledError, CancelToken
 from engine.core.logutil import log
+from engine.publish import hedging
+from engine.publish.cover_prompts import NO_HEDGE_RU
 from engine.publish.cover_prompts import render as _P
 
 ProgressCb = Callable[[float, str], None]
@@ -47,6 +49,7 @@ WAIT_SEC = 15 * 60
 POLL_SEC = 5.0
 JOBS_FILE = "cover_jobs.json"
 INFO_FILE = "cover.json"
+MAX_REFS = 10  # картинок-образцов в одном запросе к генератору (RoyalTechno: не больше 10, образец тоже считается)
 REF_MAX_SIDE = 1600  # образец для генератора и нейросети — не больше (data URI ≤ 5 МБ)
 
 
@@ -150,6 +153,43 @@ def lang_label(code: str) -> str:
     return f"{names[c]} ({c})" if c in names else (c or "тот же язык, что в надписях образца")
 
 
+def clean_hedging(llm, lines: list[str], language: str) -> list[str]:
+    """Надписи без слов-оговорок («слухи», «домыслы», «якобы»…): нашлись — нейросеть переписывает (до 2 раз),
+    не вышло — слова вырезаются. Правило пользователя: на обложке их не бывает никогда."""
+    bad = hedging.found(lines)
+    if not bad:
+        return lines
+    log(f"Обложка: в надписи слова-оговорки ({', '.join(bad)}) — переписываю")
+    user = ("Надписи обложки (JSON): " + json.dumps(lines, ensure_ascii=False)
+            + f"\nПерепиши их без слов-оговорок, язык: {lang_label(language)}. Утвердительно, резко и провокационно (не вопрос, не оправдание), та же крупность и "
+            "регистр (ЗАГЛАВНЫЕ — так же), то же число строк, не длиннее. Ответ — только JSON: {\"text\": [\"строка 1\", …]}")
+    for _ in range(2):
+        try:
+            data = _ask_text(llm, "cover_no_hedge", "Ты редактор надписей на YouTube-обложках." + NO_HEDGE_RU, user)
+        except Exception as exc:
+            log(f"Обложка: переписать надпись без оговорок не вышло ({str(exc)[:100]})")
+            break
+        new = _lines(data.get("text"))
+        if new and not hedging.found(new):
+            return new
+        user += "\nВ ответе всё ещё слова-оговорки: " + ", ".join(hedging.found(new) or bad) + ". Убери их полностью."
+    cut = [hedging.strip(x) for x in lines]
+    return [x for x in cut if x] or lines
+
+
+def _apply_text(prompt: str, old: list[str], new: list[str]) -> str:
+    """В промпт генератора вместо прежних надписей — новые (по строкам; число строк разное — оговорка в конце)."""
+    if old == new:
+        return prompt
+    if len(old) == len(new):
+        for a, b in zip(old, new):
+            prompt = prompt.replace(a, b)
+        if not hedging.found(prompt):
+            return prompt
+    return prompt + ("\n\nOVERRIDE: the only text on the thumbnail, line by line, spelled exactly: "
+                     + " / ".join(f'"{x}"' for x in new) + ". No other words.")
+
+
 def analyze(llm, reference: bytes, language: str, *, prompts: dict | None = None) -> tuple[str, list[str], list[str]]:
     """Образец → (промпт, надписи нашей обложки, надписи образца)."""
     a = analyze_full(llm, reference, language, prompts=prompts)
@@ -184,7 +224,10 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     if style:  # стиль образца — первой строкой: генератор держится его, что бы ни было ниже
         log(f"Обложка: стиль образца — {style}")
         prompt = f"VISUAL STYLE (match the reference exactly, overrides other style words): {style}.\n{prompt}"
-    return {"prompt": prompt, "text": _lines(data.get("text")), "original_text": _lines(data.get("original_text")),
+    text = _lines(data.get("text"))
+    clean = clean_hedging(llm, text, language)
+    prompt = _apply_text(prompt, text, clean)
+    return {"prompt": prompt, "text": clean, "original_text": _lines(data.get("original_text")),
             "people": _people(data.get("people"))}
 
 
@@ -200,6 +243,8 @@ def people_block(people: list[dict], photos: dict[str, Path | None], *, header: 
     for p in people:
         where = f" ({p['where']})" if p.get("where") else ""
         photo = photos.get(p["name"])
+        if photo and len(files) + int(with_ref) >= MAX_REFS:  # лишнее фото сервис не примет (400: «at most 10 items»)
+            photo = None
         if photo:
             files.append(photo)
             lines.append(f"- {p['name']}{where}: use the face from attached image {len(files) + int(with_ref)}")
@@ -215,7 +260,9 @@ def concept(llm, story: str, language: str, *, prompts: dict | None = None) -> t
     prompt = str(data.get("prompt") or "").strip()
     if len(prompt) < 60:
         raise CoverError("нейросеть не придумала обложку")
-    return prompt, _lines(data.get("text"))
+    text = _lines(data.get("text"))
+    clean = clean_hedging(llm, text, language)
+    return _apply_text(prompt, text, clean), clean
 
 
 DEFAULT_TITLE_VARIANTS = 3
@@ -248,6 +295,7 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
     found = _title_variants(data)
     if not found:
         return ""
+    found = _no_hedge_titles(llm, found, role, user, language, n, prompts)
     best, why = 0, ""
     if len(found) > 1:
         best, why = _pick_title(llm, found, original=original, story=story, language=language, prompts=prompts)
@@ -258,6 +306,29 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
         notes.append(f"Название — лучшее из {len(found)}" + (f" ({why})" if why else "") + ". Другие варианты: "
                      + " | ".join(t for k, (t, _) in enumerate(found) if k != best))
     return title
+
+
+def _no_hedge_titles(llm, found: list[tuple[str, list[str]]], role: str, user: str, language: str, n: int,
+                     prompts: dict | None) -> list[tuple[str, list[str]]]:
+    """Варианты названия без слов-оговорок: плохие отбрасываются; хороших нет — один повторный запрос, потом
+    вырезание слов. Правило пользователя: «слухи», «домыслы», «якобы» в названии не бывает никогда."""
+    good = [v for v in found if not hedging.found(v[0])]
+    if good:
+        if len(good) < len(found):
+            log(f"Название: {len(found) - len(good)} вариант(а/ов) со словами-оговорками отброшено")
+        return good
+    bad = sorted({w for t, _ in found for w in hedging.found(t)})
+    log(f"Название: во всех вариантах слова-оговорки ({', '.join(bad)}) — прошу переписать")
+    try:
+        data = _ask_text(llm, "cover_title", _P(prompts, role, язык=lang_label(language), вариантов=str(n)),
+                         user + "\n\nВ названии НЕЛЬЗЯ слова: " + ", ".join(bad) + " (и подобные). Без них.")
+        again = [v for v in _title_variants(data) if not hedging.found(v[0])]
+        if again:
+            return again
+    except Exception as exc:
+        log(f"Название: повторный запрос не вышел ({str(exc)[:100]})")
+    cut = [(_clean_title(hedging.strip(t)), k) for t, k in found]
+    return [v for v in cut if v[0]] or found
 
 
 def _title_variants(data: dict) -> list[tuple[str, list[str]]]:
@@ -300,7 +371,7 @@ def translate_text(llm, lines: list[str], language: str, *, prompts: dict | None
     out = _lines(data.get("text"))
     if not out:
         raise CoverError("нейросеть не перевела надписи обложки")
-    return out
+    return clean_hedging(llm, out, language)
 
 
 # ---------- картинки ----------
@@ -785,6 +856,21 @@ def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: 
                         switches.report("обложка", f"{model_label(cs.model)} по образцу-картинке",
                                         f"{model_label(cs.model)} по текстовому описанию",
                                         "модель не принимает образец картинкой")
+                        idem = str(uuid.uuid4())
+                        state[key] = {"idempotency": idem}
+                        save()
+                        job = client.submit(api_name, inp, idem)
+                        state[key]["job_id"] = job["id"]
+                        save()
+                        inp_of[key] = dict(inp)
+                        flying[job["id"]] = (key, dest)
+                        continue
+                    many = re.search(r"at most (\d+) items", str(exc))
+                    if many and len(inp.get("reference_image_urls") or []) > int(many.group(1)):
+                        # картинок-образцов больше, чем принимает сервис — оставляем первые (образец, затем люди)
+                        keep = max(1, int(many.group(1)))
+                        log(f"Обложка: сервис принимает {keep} картинок-образцов — лишние отбрасываю")
+                        inp["reference_image_urls"] = refs = list(inp["reference_image_urls"])[:keep]
                         idem = str(uuid.uuid4())
                         state[key] = {"idempotency": idem}
                         save()
