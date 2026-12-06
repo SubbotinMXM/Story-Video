@@ -39,6 +39,8 @@ LOW_LEFT = 5  # подходящих роликов осталось столь�
 MIN_SEC = {"broll": 10 * 60, "slides": 8 * 60}  # короче — не хватит исходника на нужный объём
 MAX_VIDEOS = 1500  # столько последних роликов канала смотрим (страниц API — MAX_VIDEOS / 50)
 CACHE_FILE = "rewrite_channel_cache.json"
+CACHE_VERSION = 2  # 2: записи прямых эфиров больше не считаются «идёт эфир» (см. is_live_now) — старый кэш читается заново
+ARCHIVE_MAX_SEC = 4 * 3600  # запись эфира длиннее — бесконечная трансляция, не рассказ: не берём
 CACHE_FRESH_SEC = 6 * 3600  # список канала моложе — без запросов
 CACHE_FULL_SEC = 7 * 86400  # просмотры старых роликов обновляем не чаще
 REFRESH_DAYS = 90  # у роликов младше — просмотры обновляем при каждом дочитывании
@@ -317,6 +319,21 @@ def _channel_query(url: str) -> dict:
     raise ChannelError(f"не понял ссылку на канал: {u} (нужно youtube.com/@имя или youtube.com/channel/UC…)")
 
 
+def is_live_now(item: dict, iso_duration: str = "") -> bool:
+    """Ролик нельзя переписывать, пока он не готов: идёт прямой эфир или он только анонсирован. Запись уже
+    закончившегося эфира и премьера (у них тоже есть liveStreamingDetails) — обычные ролики с речью: берём
+    (баг 06.12.2026: у «Curvy Love Stories» 29 из 30 роликов — записи эфиров, канал считался пустым)."""
+    sn = item.get("snippet") or {}
+    if sn.get("liveBroadcastContent") in ("live", "upcoming"):
+        return True
+    det = item.get("liveStreamingDetails")
+    if not det:
+        return False
+    if not det.get("actualEndTime"):
+        return True  # эфир начался, но не закончен (или даже не начат)
+    return _iso_duration(iso_duration) > ARCHIVE_MAX_SEC
+
+
 def _list_api(url: str, keys: list[str], cached: dict | None = None) -> tuple[str, str, list[Video]]:
     """cached — прошлый список канала из кэша ({"videos": [...], "full_at": …}): тогда дочитываем только новые
     ролики (лента загрузок идёт от новых к старым — до первого знакомого), а просмотры обновляем у новых и недавних;
@@ -357,7 +374,7 @@ def _list_api(url: str, keys: list[str], cached: dict | None = None) -> tuple[st
                     id=v["id"], title=sn.get("title") or "", views=int((v.get("statistics") or {}).get("viewCount") or 0),
                     published=_iso_time(sn.get("publishedAt") or ""),
                     duration=_iso_duration((v.get("contentDetails") or {}).get("duration") or ""),
-                    live=bool(v.get("liveStreamingDetails")) or sn.get("liveBroadcastContent") in ("live", "upcoming"))
+                    live=is_live_now(v, (v.get("contentDetails") or {}).get("duration") or ""))
         # ролик, который спросили, но API не вернул, — удалён или скрыт: в список не попадает
         videos = [fresh[i] if i in fresh else known[i] for i in ids if i in fresh or (i in known and i not in stale)]
         log(f"Каналы: «{title}» — запросов статистики {(len(stale) + 49) // 50}"
@@ -380,7 +397,8 @@ def _list_ytdlp(url: str) -> tuple[str, str, list[Video]]:
     title = str(info.get("channel") or info.get("title") or "").removesuffix(" - Videos")
     videos = [Video(id=e["id"], title=str(e.get("title") or ""), views=int(e.get("view_count") or 0),
                     published=float(e.get("timestamp") or 0), duration=float(e.get("duration") or 0),
-                    live=e.get("live_status") in ("is_live", "is_upcoming", "was_live"))
+                    live=e.get("live_status") in ("is_live", "is_upcoming")
+                    or (e.get("live_status") == "was_live" and float(e.get("duration") or 0) > ARCHIVE_MAX_SEC))
               for e in info.get("entries") or [] if e and e.get("id")]
     return cid, title, videos
 
@@ -395,6 +413,8 @@ def list_channel(url: str, keys: list[str]) -> tuple[str, str, list[Video]]:
     key = _cache_key(url)
     with LOCK:
         cached = (read_json(CACHE_FILE, {}) or {}).get(key)
+    if cached and cached.get("v") != CACHE_VERSION:
+        cached = None  # кэш старой версии (иначе посчитанный признак «эфир» остался бы навсегда) — читаем заново
     if cached and time.time() - float(cached.get("at") or 0) < CACHE_FRESH_SEC:
         log(f"Каналы: «{cached.get('title')}» — список роликов из кэша (без запросов)")
         return cached["cid"], cached["title"], [Video(**v) for v in cached.get("videos") or []]
@@ -424,7 +444,7 @@ def _remember(key: str, cid: str, title: str, videos: list[Video], *, api: bool,
     try:
         with LOCK:
             data = read_json(CACHE_FILE, {}) or {}
-            data[key] = {"at": time.time(), "full_at": full_at, "api": api, "cid": cid, "title": title,
+            data[key] = {"v": CACHE_VERSION, "at": time.time(), "full_at": full_at, "api": api, "cid": cid, "title": title,
                          "videos": [{k: v for k, v in asdict(x).items() if k not in ("score", "recent")} for x in videos]}
             write_json(CACHE_FILE, data)
     except OSError as exc:  # кэш — только экономия: не записался — работаем дальше
@@ -521,7 +541,7 @@ def stock(donors: list[str], *, section: str, targets=None, jobs: dict | None = 
     out, seen = [], set()
     for url in donors:
         rec = cache.get(_cache_key(url))
-        if not rec:
+        if not rec or rec.get("v") != CACHE_VERSION:  # не читали или кэш старой версии (до перечитывания не пугаем)
             out.append({"url": url, "title": "", "left": None, "at": 0})
             continue
         if rec.get("cid") in seen:  # один канал двумя ссылками — считаем раз

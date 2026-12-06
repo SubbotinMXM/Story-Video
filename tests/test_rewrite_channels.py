@@ -233,6 +233,30 @@ class ChannelCacheTests(unittest.TestCase):
         self.assertEqual([v.id for v in videos], ["new1xxxxxxx", "old1xxxxxxx", "old2xxxxxxx"])
 
 
+class LiveRecordingTests(unittest.TestCase):
+    """06.12.2026: у «Curvy Love Stories» 29 из 30 роликов — записи эфиров/премьеры; канал считался пустым."""
+
+    def test_finished_stream_and_premiere_are_ordinary_videos(self) -> None:
+        done = {"liveStreamingDetails": {"actualStartTime": "2026-01-01T10:00:00Z", "actualEndTime": "2026-01-01T11:00:00Z"},
+                "snippet": {"liveBroadcastContent": "none"}}
+        self.assertFalse(ch.is_live_now(done, "PT55M"))
+
+    def test_running_upcoming_or_endless_stream_is_not_taken(self) -> None:
+        self.assertTrue(ch.is_live_now({"snippet": {"liveBroadcastContent": "live"}}, "PT0S"))
+        self.assertTrue(ch.is_live_now({"snippet": {"liveBroadcastContent": "upcoming"}}, "PT0S"))
+        self.assertTrue(ch.is_live_now({"liveStreamingDetails": {"actualStartTime": "x"}, "snippet": {}}, "PT2H"))
+        ended = {"liveStreamingDetails": {"actualEndTime": "x"}, "snippet": {}}
+        self.assertTrue(ch.is_live_now(ended, "PT10H"), "запись бесконечной трансляции — не рассказ")
+        self.assertFalse(ch.is_live_now({"snippet": {}}, "PT30M"))
+
+    def test_old_cache_is_relisted_and_not_counted(self) -> None:
+        write_json(ch.CACHE_FILE, {"https://youtube.com/@k": {
+            "at": 9e12, "full_at": 9e12, "api": True, "cid": "UCx", "title": "К",
+            "videos": [{"id": "a" * 11, "title": "t", "views": 100, "published": 1.6e9, "duration": 3000.0, "live": True}]}})
+        rows = ch.stock(["https://youtube.com/@k"], section="slides")
+        self.assertIsNone(rows[0]["left"], "кэш без версии — число неизвестно, предупреждение не показываем")
+
+
 class ShortfallEndpointTests(unittest.TestCase):
     """Доноры кончились: ставится сколько есть и сказано, сколько не нашлось; совсем пусто — честная ошибка."""
 
