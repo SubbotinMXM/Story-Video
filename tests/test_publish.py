@@ -364,6 +364,19 @@ class RegistryTests(Fixture):
             pub.validate(["p1/UCz"], [], *self.mat)
         pub.validate(["p1/UCa", "p1/UCb"], ["p2/UCc"], *self.mat)
 
+    def test_no_more_than_ten_coauthors(self) -> None:
+        """У ролика не бывает больше 10 соавторов: 11 — отказ, 10 — можно."""
+        from unittest import mock
+
+        def fake(keys, what="канал"):
+            return [mock.Mock(key=k, channel=mock.Mock(id=k, name=k)) for k in keys]
+
+        many = [f"p9/UC{i}" for i in range(11)]
+        with mock.patch.object(registry, "resolve", side_effect=fake):
+            with self.assertRaisesRegex(ValueError, "не бывает больше 10"):
+                pub.validate(["p1/UCa"], many, *self.mat)
+            pub.validate(["p1/UCa"], many[:10], *self.mat)
+
     def test_sync_keeps_channels_and_marks_missing(self) -> None:
         profiles = registry.sync([Profile("p1", "1", "Истории (новое имя)")])
         self.assertEqual(profiles["p1"].name, "Истории (новое имя)")

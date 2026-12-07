@@ -83,6 +83,9 @@ class PublishLimit(RuntimeError):
 RETRY_MIN = (10, 30, 60)
 
 
+MAX_COAUTHORS = 10  # YouTube: у видео не больше 10 соавторов
+
+
 def validate(channels: list[str], coauthors: list[str], thumbs_dir: str, titles_file: str, descs_file: str, *,
              own_materials: bool = False) -> None:
     """При запуске ролика (до рерайта и озвучки): каналы выбраны, соавторы не среди них, материалы на месте."""
@@ -90,6 +93,8 @@ def validate(channels: list[str], coauthors: list[str], thumbs_dir: str, titles_
         raise ValueError("Выкладка на YouTube включена, но не выбрано ни одного канала")
     targets = registry.resolve(channels)
     co = registry.resolve(coauthors, what="соавтора")
+    if len(co) > MAX_COAUTHORS:
+        raise ValueError(f"Выбрано соавторов: {len(co)} — у ролика их не бывает больше {MAX_COAUTHORS}. Уберите лишних")
     clash = {t.channel.id for t in targets} & {t.channel.id for t in co}
     if clash:
         names = ", ".join(t.channel.name for t in targets if t.channel.id in clash)

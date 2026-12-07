@@ -103,6 +103,9 @@ export function useSpeedCopies(section: PublishSection = "broll"): number {
   return Math.max(0, Math.max(...counts.values()) - 1);
 }
 
+/** YouTube: у ролика не больше 10 соавторов. */
+const MAX_COAUTHORS = 10;
+
 /** Ролики раздела → YouTube через профили AdsPower: каналы, соавторы, материалы, даты.
  *  Каналы (профили) общие для разделов, галочки «куда» и «соавтор» — у каждого раздела свои. */
 export function PublishCard({
@@ -200,6 +203,8 @@ export function PublishCard({
     on: boolean,
   ) => {
     const cur = settings[field];
+    // у ролика не бывает больше 10 соавторов: одиннадцатого отметить нельзя
+    if (on && field === "broll_publish_coauthors" && !cur.includes(k) && cur.filter((x) => known.has(x)).length >= MAX_COAUTHORS) return;
     update({ [field]: on ? [...cur, k] : cur.filter((x) => x !== k) });
   };
 
@@ -223,7 +228,10 @@ export function PublishCard({
     on: boolean,
   ) => {
     const cur = new Set(settings[field]);
-    keys.forEach((k) => (on ? cur.add(k) : cur.delete(k)));
+    keys.forEach((k) => {
+      if (!on) cur.delete(k);
+      else if (field !== "broll_publish_coauthors" || [...cur].filter((x) => known.has(x)).length < MAX_COAUTHORS) cur.add(k); // соавторов — не больше 10
+    });
     update({ [field]: [...cur] });
   };
 
@@ -547,7 +555,7 @@ export function PublishCard({
                     label="Добавить соавторов"
                     description={
                       coOn
-                        ? `Выбрано: ${picked}. Программа пригласит эти каналы в соавторы каждого ролика и сама примет приглашения в их профилях.`
+                        ? `Выбрано: ${picked} из ${MAX_COAUTHORS} возможных. Программа пригласит эти каналы в соавторы каждого ролика и сама примет приглашения в их профилях.`
                         : "Выключено — ролики выкладываются без соавторов."
                     }
                   />
@@ -632,7 +640,8 @@ export function PublishCard({
                             <button
                               type="button"
                               className="link-btn small"
-                              disabled={keysShown.length === 0 || on === keysShown.length}
+                              disabled={keysShown.length === 0 || on === keysShown.length || picked >= MAX_COAUTHORS}
+                              title={`Соавторов можно выбрать не больше ${MAX_COAUTHORS}`}
                               onClick={() => setMany("broll_publish_coauthors", keysShown, true)}
                             >
                               {fCo.length ? "Отметить показанные" : "Отметить все"}
@@ -662,12 +671,14 @@ export function PublishCard({
                             title={
                               target
                                 ? "Этот канал — цель выкладки, соавтором быть не может"
-                                : undefined
+                                : !settings.broll_publish_coauthors.includes(k) && picked >= MAX_COAUTHORS
+                                  ? `Уже выбрано ${MAX_COAUTHORS} соавторов — это максимум`
+                                  : undefined
                             }
                           >
                             <input
                               type="checkbox"
-                              disabled={target}
+                              disabled={target || (!settings.broll_publish_coauthors.includes(k) && picked >= MAX_COAUTHORS)}
                               checked={
                                 !target &&
                                 settings.broll_publish_coauthors.includes(k)

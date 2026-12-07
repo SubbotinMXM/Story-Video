@@ -36,6 +36,9 @@ function VidStat({ label, value, title, strong }: { label: string; value: number
 const restrictedOf = (r: Pick<AnalyticsRow, "unlisted" | "private">) =>
   r.unlisted == null && r.private == null ? null : (r.unlisted ?? 0) + (r.private ?? 0);
 
+/** Для поиска по названию: без регистра, лишних пробелов и разницы «е/ё». */
+const norm = (v: string) => v.toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ").trim();
+
 const fmtInt = (n: number | null | undefined) => (n == null ? "—" : Math.round(n).toLocaleString("ru-RU"));
 const fmtHours = (n: number | null | undefined) =>
   n == null ? "—" : n.toLocaleString("ru-RU", { maximumFractionDigits: n < 100 ? 1 : 0 });
@@ -168,9 +171,15 @@ export function AnalyticsPage({ active }: { active: boolean }) {
     return [...seen.entries()].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name, "ru", { numeric: true }));
   }, [all]);
   const profileSel = splitSel(view.profile).filter((id) => profileList.some((p) => p.id === id));
+  const [query, setQuery] = useState(""); // поиск по названию канала в таблице (не хранится)
+  const needle = norm(query);
   const list = useMemo(() => {
+    // поиск — подстрока в названии без учёта регистра; каналы с одинаковым названием показываются все
     const picked = all.filter(
-      (r) => (profileSel.length === 0 || profileSel.includes(r.profile_id)) && inFilter(groupSel, r.channel_id, groups),
+      (r) =>
+        (profileSel.length === 0 || profileSel.includes(r.profile_id)) &&
+        inFilter(groupSel, r.channel_id, groups) &&
+        (!needle || norm(r.name).includes(needle)),
     );
     const key = view.sort as SortKey;
     const sign = view.dir === "asc" ? 1 : -1;
@@ -184,8 +193,8 @@ export function AnalyticsPage({ active }: { active: boolean }) {
       return sign * (x - y);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [all, view.group, view.profile, groups, view.sort, view.dir]);
-  const filtered = groupSel.length > 0 || profileSel.length > 0;
+  }, [all, view.group, view.profile, groups, view.sort, view.dir, needle]);
+  const filtered = groupSel.length > 0 || profileSel.length > 0 || needle !== "";
 
   // что синхронизировать: каналы выбранных групп (можно несколько; канал в нескольких группах — один раз).
   // Список профилей из AdsPower обновляется целиком, цифры читаются только у этих каналов — как у автообновления.
@@ -312,6 +321,24 @@ export function AnalyticsPage({ active }: { active: boolean }) {
         />
       ) : (
         <Card>
+          <div className="an-search row gap-sm" style={{ alignItems: "center", marginBottom: 12 }}>
+            <input
+              className="input"
+              style={{ maxWidth: 360 }}
+              type="search"
+              placeholder="Поиск канала по названию"
+              aria-label="Поиск канала по названию"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+            />
+            {needle && (
+              <>
+                <Button size="sm" variant="ghost" icon={<X size={14} />} onClick={() => setQuery("")} title="Очистить поиск" />
+                <span className="muted small">Найдено: {list.length}</span>
+              </>
+            )}
+          </div>
           <div className="an-table-wrap">
             <table className="an-table">
               <thead>
@@ -383,7 +410,7 @@ export function AnalyticsPage({ active }: { active: boolean }) {
               {rows !== null && !list.length && (
                 <tbody>
                   <tr>
-                    <td colSpan={6} className="muted small">{filtered ? "Под выбранные фильтры каналов нет — сними часть фильтров или добавь каналы в группу кнопкой в столбце «Группы»." : "Каналов пока нет."}</td>
+                    <td colSpan={6} className="muted small">{needle ? `По запросу «${query.trim()}» каналов нет — проверьте название или сбросьте фильтры групп и профилей.` : filtered ? "Под выбранные фильтры каналов нет — сними часть фильтров или добавь каналы в группу кнопкой в столбце «Группы»." : "Каналов пока нет."}</td>
                   </tr>
                 </tbody>
               )}
