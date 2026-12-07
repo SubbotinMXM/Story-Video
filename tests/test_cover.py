@@ -1047,3 +1047,36 @@ class RedrawRuleTest(unittest.TestCase):
             text = cp.render(None, role, язык="русский", лист="", надписи="")
             self.assertNotIn("без откровенности", text, role)
             self.assertNotIn("ПЕРЕКОМПОНУЙ", text, role)
+
+
+class ColorAndBodyRuleTest(unittest.TestCase):
+    """Цвет и атмосфера — как у образца, фигура героев — как у образца (07.12): пышная не становится стройной."""
+
+    def test_color_and_body_rules_reach_any_analyze_pick_prompt(self) -> None:
+        from engine.publish import cover_prompts as cp
+
+        for role in ("analyze", "pick"):
+            for prompts in (None, {role: "мой промпт"}):
+                text = cp.render(prompts, role, язык="русский", лист="", надписи="")
+                self.assertIn("СТРОГО КАК НА ОБРАЗЦЕ", text, role)
+                self.assertIn("plus-size", text, role)
+            self.assertIn("СЕКСУАЛЬНОСТЬ НЕ ЗАВИСИТ ОТ ФИГУРЫ", text, role)
+
+    def test_generate_gets_english_color_and_body_rules(self) -> None:
+        from engine.publish import cover_prompts as cp
+
+        for prompts in (None, {"generate": "Bright, saturated, photorealistic. {надписи}"}):
+            text = cp.render(prompts, "generate", надписи="X")
+            self.assertIn("COLOR GRADING", text)
+            self.assertIn("never slim anyone down", text)
+            self.assertIn("Sex appeal does not depend on body type", text)
+
+    def test_defaults_do_not_demand_slim_or_bright(self) -> None:
+        from engine.publish import cover_prompts as cp
+
+        for role in ("analyze", "generate"):
+            text = cp._TEXTS[role]
+            self.assertNotIn("стройные, с женственной", text)
+            self.assertNotIn("ЯРКАЯ сочная", text)
+            self.assertNotIn("Bright, saturated", text)
+            self.assertNotIn("attractive feminine figures", text)

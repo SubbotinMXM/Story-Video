@@ -64,9 +64,9 @@ _ANALYZE = """Ты — профессиональный специалист п�
   оставить только если они часть замысла (например, флаг страны в углу — можно).
 
 ПРИВЛЕКАТЕЛЬНОСТЬ — НЕ СМЯГЧАТЬ (это главный крючок таких обложек):
-- если на образце девушки — в промпте они молодые взрослые (20–30 лет), очень красивые, модельной внешности,
-  стройные, с женственной фигурой и пышной грудью, ухоженные, с выразительным макияжем — как на образце или
-  ещё эффектнее; мужчины — так же: привлекательные, если это есть на образце;
+- если на образце девушки — в промпте они взрослые (25+), красивые, ухоженные, с выразительным макияжем — как на
+  образце или ещё эффектнее; ТЕЛОСЛОЖЕНИЕ при этом как на образце (пышная остаётся пышной, стройная — стройной,
+  см. правило о телосложении ниже); мужчины — так же: привлекательные, если это есть на образце;
 - одежда не закрытее, чем на образце: открытые плечи → открытые плечи; намёк на наготу → купальник/бикини,
   мокрая облегающая ткань, глубокое декольте; облегающее → облегающее;
 - НЕ пиши в промпте слова, которые гасят привлекательность: «modest», «covering», «conservative», «non-sexual»,
@@ -75,7 +75,7 @@ _ANALYZE = """Ты — профессиональный специалист п�
 ВСЕГДА:
 - все люди — взрослые (на вид 21+), живые и разные: разные лица, позы, взгляды, без эффекта клонирования;
 - стиль — как у образца; если образец фото: натуральная кожа, реалистичные руки и пропорции, без пластика и CGI;
-- ЯРКАЯ сочная контрастная цветокоррекция, хорошо освещённые лица, читаемость в маленьком размере;
+- цветокоррекция и атмосфера — строго как у образца (см. правило ниже), хорошо освещённые лица, читаемость в маленьком размере;
 - откровенность — в рамках правил YouTube для обложек: без наготы, без видимых сосков и интимных зон;
   если образец намекает на наготу — замени на купальник/мокрую облегающую одежду, сохранив задумку;
 - формат 16:9.
@@ -96,12 +96,12 @@ _GENERATE = """MANDATORY RULES:
   Do NOT copy anonymous people from it: every such person must be a NEW, different individual with a different
   face, hairstyle and features. Slightly different arrangement and poses. Real public figures named in the prompt
   are the exception — they stay the same recognizable people (see REAL PEOPLE).
-- All people are adults (21+), each one unique (no clones, no identical faces). Women are young (20-30),
-  strikingly beautiful and glamorous, with attractive feminine figures, at least as sexy as in the reference.
+- All people are adults (21+), each one unique (no clones, no identical faces). Women are beautiful and glamorous,
+  at least as attractive and sexy as in the reference, with the SAME body build as the person in the reference.
 - YouTube-safe: no nudity, no visible nipples or genitals; swimsuits, cleavage and fitted clothing are fine.
 - Render ONLY this text, spelled exactly, big, bold and perfectly legible: {надписи}
 - No YouTube UI, no play button, no duration badge, no watermarks, no channel logos.
-- Bright, saturated, high-contrast YouTube thumbnail in the same visual style as the reference, 16:9."""
+- YouTube thumbnail in the same visual style, color grading and saturation as the reference, 16:9."""
 
 _PICK = """Ты — редактор YouTube-канала, выбираешь обложку. На листе: {лист}.
 Порядок проверки:
@@ -111,7 +111,7 @@ _PICK = """Ты — редактор YouTube-канала, выбираешь о
 2) из оставшихся — самый кликабельный: привлекательность и сексуальность героев не меньше, чем на образце
    (героини молодые и красивые, одежда не закрытее образца: купальник на образце, а в варианте закрытый топ или
    вязаная кофточка — это заметно хуже; глубина декольте, открытость тела и манящий взгляд — как на образце);
-   затем яркость, эмоции, интрига, крупный читаемый текст; задумка образца сохранена, но люди другие
+   затем цвет и атмосфера как у образца, эмоции, интрига, крупный читаемый текст; задумка образца сохранена, но люди другие
    (известные реальные люди образца — те же и узнаваемые, на другом фото; знаменитость подменили кем-то
    другим — это брак).
 «Годится» — нет, если прошедших отсев нет или лучший заметно слабее образца по привлекательности."""
@@ -268,7 +268,10 @@ FORMAT: dict[str, str] = {
     "concept": '\n\nОтвет — только JSON: {"prompt": "<промпт для генератора>", "text": ["строка 1 надписи", …]}',
     "pick": ('\n\nПри выборе из прошедших отсев сравнивай и по правилам кликабельной обложки выше: где взгляд сразу '
              'находит главный объект и текст, текст читается в маленьком размере, нет мешанины.'
-             '\n\nОТСЕВ всегда: любая ошибка или странный символ в буквах надписи; вариант, почти неотличимый '
+             '\n\nОТСЕВ всегда: фигура героя не как на образце (пышную героиню сделали стройной, стёрт контраст фигур, '
+             'на котором держится обложка); цветокоррекция заметно бледнее или тусклее образца (или, наоборот, '
+             'грубее и ярче образца) — вариант, у которого цвет и атмосфера ближе всего к образцу, лучше; '
+             'любая ошибка или странный символ в буквах надписи; вариант, почти неотличимый '
              'от образца (та же композиция и ракурс — копия); вариант в другом визуальном стиле, чем образец '
              '(образец — картина, а вариант — фото, или наоборот). Такой вариант не лучший.'
              '\n\nОтвет — только JSON: {"best": <номер варианта>, "acceptable": true/false (годится ли лучший), '
@@ -284,14 +287,52 @@ FORMAT: dict[str, str] = {
 
 # правила кликабельной обложки (от пользователя, 15.11, со скриншотами-примерами «плохо/хорошо»): дописываются
 # программой к разбору образца, обложке без образца и выбору варианта — действуют и для своих версий промптов
+# цветокоррекция и телосложение — как на образце: дописываются к разбору и выбору (и к своим промптам тоже),
+# потому что старые правила и свои копии промптов требовали «яркую сочную» картинку и «стройных» героинь
+COLOR_RU = (
+    '\n\nЦВЕТОКОРРЕКЦИЯ И АТМОСФЕРА — СТРОГО КАК НА ОБРАЗЦЕ (сильнее любых правил выше про «яркую сочную» '
+    'картинку): по образцу определи насыщенность, контраст, яркость, палитру, тон (тёплый/холодный), свечение и '
+    'блики, дымку, виньетку, глубину цвета — и повтори их точно. Приглушённые цвета на образце — приглушённые у нас; '
+    'яркие, насыщенные, даже слегка гипертрофированные («кислотные», с сильным свечением) — такие же яркие и '
+    'насыщенные: не «успокаивай» и не «облагораживай» цвета. Наша обложка не должна быть ни бледнее, ни ярче '
+    'образца: в её миниатюре цвет должен цеплять глаз так же сильно. В разделе «Style and color grading» опиши '
+    'это конкретно (уровень насыщенности, контраст, палитра, свечение, тон) и добавь «same color grading, '
+    'saturation and atmosphere as the reference».')
+BODY_RU = (
+    '\n\nТЕЛОСЛОЖЕНИЕ — КАК НА ОБРАЗЦЕ (сильнее любых правил выше про «стройных» и «модельных»): у каждого героя '
+    'фигура как у человека на образце. Пышная, полная, plus-size героиня остаётся пышной (full-figured plus-size, '
+    'soft curves, large full bust, deep cleavage в рамках правил YouTube — без наготы); стройная — стройной; '
+    'мускулистый мужчина — мускулистым. Если контраст фигур — суть конфликта обложки (пышная героиня рядом со '
+    'стройной соперницей, полный и худой), сохрани этот контраст явно: не уравнивай героев и не «улучшай» героиню '
+    'до стройной. В Main characters опиши фигуру каждого героя прямыми словами. СЕКСУАЛЬНОСТЬ НЕ ЗАВИСИТ ОТ '
+    'ФИГУРЫ: если героиня на образце явно сексуальная — пышная или стройная, любая — она такой и остаётся: наряд '
+    'настолько же открытый (глубокое декольте, открытые плечи и спина, облегающее, короткое, купальник), ничего '
+    'лишнего не прикрыто, тот же манящий взгляд и поза; пышную не «одевают» скромнее стройной и наоборот. '
+    'Граница одна — без наготы (не видно сосков и интимных зон). Все люди — взрослые.')
+COLOR_EN = ("COLOR GRADING (overrides any 'bright / saturated / high-contrast' wording above): copy the reference's "
+            "color grading exactly — the same saturation, contrast, brightness, palette, warm/cool tone, glow and "
+            "atmosphere. A muted reference stays muted; a vivid, oversaturated, slightly hyper-intense reference "
+            "stays just as vivid and oversaturated, never toned down. The result must not look duller or "
+            "brighter than the reference.")
+BODY_EN = ("BODY TYPES (overrides any wording about slim, model-like or 'feminine' figures): every person keeps the "
+           "body build of the matching person in the reference. A plus-size, curvy, full-figured woman stays "
+           "plus-size and curvy with a large full bust and the same neckline; a slim woman stays slim; a muscular "
+           "man stays muscular. If the contrast between body types is the point of the picture, keep that "
+           "contrast clearly; never slim anyone down or make the figures alike. Sex appeal does not depend on body "
+           "type: a woman who is clearly sexy in the reference — plus-size or slim — stays just as sexy and "
+           "revealing (same neckline, bare shoulders, tight or short outfit, same seductive pose and gaze); "
+           "never cover her up more than in the reference. Limit: no nudity. All are adults.")
+
+
 THUMB_RULES = """
 
 ПРАВИЛА КЛИКАБЕЛЬНОЙ ОБЛОЖКИ (знания канала — применяй их всегда, в том числе переделывая чужую обложку):
 1. УПРАВЛЕНИЕ ВНИМАНИЕМ. Глаз первым идёт на самый сильный контраст, самый яркий свет, самое крупное лицо,
    объект или текст. Это место должно быть главным объектом и главным текстом. Главный объект не тонет
    в темноте: выдели его светом, контурным/контровым светом, контрастом с фоном. Текст читается в размере ленты
-   (маленькая картинка на телефоне): крупный, контрастный, яркий на тёмном или тёмный на светлом. Если образец
-   тёмный и «плоский» — переделывая, усиль свет и контраст, сохранив задумку.
+   (маленькая картинка на телефоне): крупный, контрастный, яркий на тёмном или тёмный на светлом. Цветокоррекцию
+   и общую яркость образца НЕ меняй (приглушённый образец — приглушённый, яркий и перенасыщенный — такой же):
+   усиливать можно только свет на главном объекте и контраст текста.
 2. ОДИН КРУПНЫЙ ОБЪЕКТ + ФРАЗА СИЛЬНЕЕ ДЕСЯТИ МЕЛКИХ. Один главный объект крупным планом (необычная крупность
    работает сильнее всего) на неярком фоне + крупная короткая фраза. Без мешанины: не добавляй второстепенных
    объектов, стрелок, значков, лишних строк текста. Если образец перегружен — упрости до главного.
@@ -308,8 +349,8 @@ THUMB_RULES = """
 Обложка без образца или «скучный» образец (портрет + список, «жизнь и творчество») — делай по этим правилам:
 одно крупное лицо/объект с эмоцией, один акцент-тайна, короткая фраза-утверждение."""
 
-THUMB_RULES_EN = ("Thumbnail rules: one dominant subject, large, clearly lit and separated from a darker, calmer "
-                  "background (rim light, contrast) — never sunk in darkness; the strongest contrast and brightest "
+THUMB_RULES_EN = ("Thumbnail rules: one dominant subject, large, clearly lit and separated from the background "
+                  "(rim light, contrast) — never sunk in darkness, while the overall color grading stays as in the reference; the strongest contrast and brightest "
                   "light sit on the main subject and the main text; the text is short, huge and readable at small "
                   "feed size; at most one extra attention accent (a red circle, an arrow, a zoomed detail) — no "
                   "clutter, no extra icons or arrows; strong, expressive emotion on faces.")
@@ -382,7 +423,7 @@ SAFE_RETRY_EN = ("The previous attempts were rejected by the image service's con
 CALM_REWRITE = ("Генератор картинок трижды отклонил этот промпт обложки по своим правилам содержимого. Перепиши его "
                 "так, чтобы он этим правилам отвечал: те же композиция, место, сюжет, эмоции, цвета и расположение "
                 "надписей; те же люди и их имена; все — взрослые; одежда обычная и закрытая (без декольте, "
-                "купальников, голых плеч и торса), позы естественные; без слов о фигуре, груди и соблазнительности; "
+                "купальников, голых плеч и торса), позы естественные; без слов о груди и соблазнительности; телосложение героев (plus-size, curvy, slim) оставь как на образце, нейтральными словами; "
                 "без крови и сцен насилия. Тексты самих надписей в описание не вписывай. Ответ — только JSON: "
                 '{"prompt": "<новый промпт по-английски>"}')
 REAL_PEOPLE_CALM_EN = ("REAL PEOPLE: these real public figures must be the SAME, clearly recognizable people, never "
@@ -407,11 +448,13 @@ def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
     text = ((prompts or {}).get(role) or _TEXTS[role])
     if role in ("analyze", "concept", "pick"):
         text += THUMB_RULES
+    if role in ("analyze", "pick"):
+        text += COLOR_RU + BODY_RU
     if role in NO_HEDGE_ROLES:
         text += NO_HEDGE_RU
     text += FORMAT.get(role, "")
     if role == "generate":
-        text += "\n" + GENERATE_GUARD + "\n" + PROFANITY_EN + "\n" + SAFETY_EN + "\n" + THUMB_RULES_EN
+        text += "\n" + GENERATE_GUARD + "\n" + COLOR_EN + "\n" + BODY_EN + "\n" + PROFANITY_EN + "\n" + SAFETY_EN + "\n" + THUMB_RULES_EN
     for key, value in values.items():
         text = text.replace("{" + key + "}", value)
     return text
