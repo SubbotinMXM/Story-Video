@@ -46,3 +46,57 @@ def detect_language(text: str) -> str | None:
     if n < max(2, len(words) * 0.04) or n < second * 1.3:
         return None
     return best
+
+
+# ---------- язык названий роликов канала (поиск ниш) ----------
+# Названия короткие и часто без служебных слов, поэтому кроме стоп-слов считаем и буквы, характерные для языка.
+# Ошибиться в «неизвестно» не страшно (дальше язык проверит нейросеть), а вот «уверенно не тот язык» — это отсев.
+
+_TITLE_STOP: dict[str, frozenset[str]] = {
+    **{k: v for k, v in _STOP.items() if k != "ru"},
+    "en": _STOP["en"] | frozenset("how why what who when you your my life story true truth secret secrets final last "
+                                  "days years never about their wife husband mother father after before".split()),
+    "es": _STOP["es"] | frozenset("la un al qué así sin sus entre cuando también".split()),
+    "pt": frozenset("o os as do da dos das que e é um uma com para se seu sua como mas mais foi era muito não "
+                    "nos nas pelo pela".split()),
+    "tr": frozenset("bir ve bu da de için ne ile çok daha gibi ama ben sen o mi mı değil var yok".split()),
+    "nl": frozenset("de het een en van is dat niet te zijn op voor met als ze hij zij ook maar aan dit".split()),
+}
+_MARKS: dict[str, str] = {"pl": "ąęłńśźżć", "ro": "ășț", "tr": "ığş", "pt": "ãõ", "es": "ñ¿¡", "de": "ßä", "fr": "œèêùû",
+                          "it": "ìò"}
+_UK_ONLY, _RU_ONLY = "іїєґ", "ыэъё"
+_UK_STOP = frozenset("та що це як із від для або які його їх він вона вони був була було але".split())
+_RU_STOP = _STOP["ru"]
+# письменности, на которых нет ни одного из наших языков поиска
+_OTHER_SCRIPT = re.compile("[Ͱ-Ͽ֐-ۿऀ-ॿ฀-๿぀-ヿ一-鿿가-힯]")
+
+
+def title_language(text: str) -> str | None:
+    """Язык по названиям роликов: код (ru, uk, en, es, pt, de, fr, it, pl, ro, tr, nl), «other» — язык не из наших
+    (арабский, китайский…), None — уверенности нет."""
+    low = (text or "").lower()
+    letters = [ch for ch in low if ch.isalpha()]
+    if len(letters) < 12:
+        return None
+    if len(_OTHER_SCRIPT.findall(low)) > len(letters) / 2:
+        return "other"
+    words = [w for w in _WORD.findall(low)][:600]
+    if sum(1 for ch in letters if "а" <= ch <= "я" or ch in "ёіїєґ") > len(letters) / 2:
+        uk, ru = sum(low.count(c) for c in _UK_ONLY), sum(low.count(c) for c in _RU_ONLY)
+        if uk or ru:
+            return "uk" if uk > ru else "ru" if ru > uk else None
+        u, r = sum(1 for w in words if w in _UK_STOP), sum(1 for w in words if w in _RU_STOP)
+        return "uk" if u > r else "ru" if r >= 2 and r > u else None
+    score: Counter[str] = Counter()
+    for w in words:
+        for lang, stop in _TITLE_STOP.items():
+            if w in stop:
+                score[lang] += 1
+    for lang, marks in _MARKS.items():
+        score[lang] += sum(low.count(c) for c in marks)
+    if not score:
+        return None
+    (best, n), *rest = score.most_common(2) + [("", 0)]
+    if n < 3 or n < rest[0][1] * 1.5:
+        return None
+    return best

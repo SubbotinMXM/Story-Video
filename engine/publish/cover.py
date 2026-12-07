@@ -214,8 +214,9 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     нейросеть узнаёт, кто из известных людей на обложке."""
     user = "Вот обложка-образец. Составь промпт по правилам: перерисуй именно этот образец."
     if context.strip():
-        user += ("\n\nО чём ролик — ТОЛЬКО чтобы понять, кто из известных людей на обложке; обложку строй по образцу, "
-                 "а не по тексту ролика:\n" + context.strip()[:1500])
+        user += ("\n\nО чём ролик — ТОЛЬКО чтобы понять, кто на обложке известный человек (ролик про конкретную "
+                 "звезду, преступника, политика и т.п. — значит, его лицо на обложке, называй его по имени), а кто "
+                 "случайный; обложку строй по образцу, а не по тексту ролика:\n" + context.strip()[:1500])
     data = _ask_image(llm, "cover_analyze", _P(prompts, "analyze", язык=lang_label(language)), user, reference)
     prompt = str(data.get("prompt") or "").strip()
     if len(prompt) < 80:
@@ -1060,8 +1061,8 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
     calmed = False  # фильтр не пропустил настроенный вариант — работаем спокойным
 
     def calm_request() -> tuple[str, list[str]]:
-        from engine.publish.cover_prompts import (PROFANITY_EN, REAL_PEOPLE_CALM_EN, SAFE_RETRY_EN, SAFETY_EN,
-                                                  THUMB_RULES_EN)
+        from engine.publish.cover_prompts import (DIFFER_EN, PROFANITY_EN, REAL_PEOPLE_CALM_EN, SAFE_RETRY_EN,
+                                                  SAFETY_EN, THUMB_RULES_EN)
 
         if not info.get("calm_prompt"):  # один раз: повтор задачи ждёт те же картинки, а не платит заново
             keep(calm_prompt=calm_prompt(cs.llm, prompt))
@@ -1070,7 +1071,7 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
         calm_block, calm_files = people_block(people, photos, header=REAL_PEOPLE_CALM_EN, with_ref=with_ref)
         parts = [SAFE_RETRY_EN, str(info["calm_prompt"]), calm_block,
                  "Text on the thumbnail, line by line, spelled exactly: " + shown,
-                 PROFANITY_EN, SAFETY_EN, THUMB_RULES_EN]
+                 DIFFER_EN, PROFANITY_EN, SAFETY_EN, THUMB_RULES_EN]
         images = ([data_uri(ref)] if with_ref else []) + [data_uri(f.read_bytes()) for f in calm_files]
         return "\n\n".join(x for x in parts if x), images
 

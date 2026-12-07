@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 TTL = 12 * 3600
-MAX_FILES = 300
+MAX_FILES = 600  # поиск на «любом языке» — десятки запросов за раз
 
 
 def _dir() -> Path:

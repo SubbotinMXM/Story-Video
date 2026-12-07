@@ -9,14 +9,15 @@ type Channel = {
   id: string; title: string; url: string; subs: number; videos: number; age_days: number;
   best_title: string; best_url: string; best_views: number; ratio: number; recent_median: number;
   recent_count: number; country?: string; hit_share?: number; hit_count?: number; top_views?: number; hot_views?: number; hot_days?: number; per_week: number; avg_minutes: number; anomaly: boolean;
+  newest_median?: number; last_days?: number; trend?: number; wave?: boolean; newcomer?: boolean; active_days?: number; complete?: boolean; lang?: string;
 };
 type Favorite = Channel & { saved_at: number; found_in?: string; language?: string; found_at?: number };
 type Run = {
   id: string; niche: string; keywords?: string[]; subniches?: string[]; queries: string[]; at: number;
-  filters?: { max_subs?: number; language?: string };
+  filters?: { max_subs?: number; language?: string; languages?: string[] };
   notes?: string[];
-  similar?: { id: string; title: string; url: string; subs: number; topic: string; language: string };
-  stats: { videos: number; channels: number; checked?: number; passed: number; dropped?: Record<string, number> };
+  similar?: { id: string; title: string; url: string; subs: number; topic: string; language: string; languages?: string[]; all_languages?: boolean };
+  stats: { videos: number; channels: number; checked?: number; passed: number; dropped?: Record<string, number>; quota?: number; cached_searches?: number };
   channels: Channel[];
 };
 
@@ -27,7 +28,11 @@ const DROP_LABELS: Record<string, string> = {
   small_views: "мало просмотров у найденного ролика",
   big: "больше подписчиков, чем потолок",
   skew: "просмотры ниже числа подписчиков",
-  unstable: "ни стабильных 30 тыс.+, ни залётов",
+  wrong_lang: "язык названий не тот, что выбран",
+  off_topic: "другая ниша (по оценке нейросети)",
+  stale: "когда-то залетало, а свежие ролики не идут",
+  inactive: "давно не выкладывает (последний ролик старше 45 дней)",
+  unstable: "ни стабильных 30 тыс.+ на последних 10 роликах, ни залётов",
   low_ratio: "просмотры меньше чем ×3 к подписчикам, залётов нет",
   few_long: "мало длинных роликов",
   not_checked: "не дошла очередь разбора",
@@ -36,30 +41,46 @@ const DROP_LABELS: Record<string, string> = {
 // языки поиска — те же, на которых программа делает ролики и переводы
 const LANGS = APP_LANGS.map((l) => ({ value: l.code, label: l.name }));
 const AUTO_LANG = { value: "auto", label: "Как у канала" };
+const ANY_LANG = { value: "any", label: "Любой язык" };
+const MODES = ["auto", "any"]; // «Как у канала» и «Любой язык» — режимы, а не языки: выбираются по одному
 const LANG_KEY = "niches-lang";
 const SIM_LANG_KEY = "niches-similar-lang";
 
-function saved(key: string, fallback: string, allowed: string[]): string {
+/** Выбранные языки из памяти: раньше хранился один язык строкой, теперь список (JSON). Лишнего не пропускаем. */
+function savedLangs(key: string, fallback: string[], allowed: string[]): string[] {
   try {
-    const v = localStorage.getItem(key) || "";
-    return allowed.includes(v) ? v : fallback;
+    const raw = localStorage.getItem(key) || "";
+    const list: unknown = raw.startsWith("[") ? JSON.parse(raw) : raw ? [raw] : [];
+    const ok = Array.isArray(list) ? list.filter((v): v is string => typeof v === "string" && allowed.includes(v)) : [];
+    return ok.length ? ok : fallback;
   } catch {
     return fallback;
   }
 }
 
-/** Язык поиска одним щелчком: все языки сразу на виду. */
-function LangChips({ value, onChange, options }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[] }) {
+/** Языки поиска: можно отметить несколько — в выдаче только каналы на них. «Как у канала» (exclusive) — один, без остальных. */
+function LangChips({ value, onChange, options, exclusive }: { value: string[]; onChange: (v: string[]) => void; options: { value: string; label: string }[]; exclusive?: string[] }) {
+  const toggle = (code: string) => {
+    if (exclusive?.includes(code)) return onChange([code]);
+    const base = value.filter((v) => !exclusive?.includes(v));
+    const next = base.includes(code) ? base.filter((v) => v !== code) : [...base, code];
+    if (next.length) onChange(next); // хотя бы один язык всегда выбран
+  };
   return (
-    <div className="chips" role="radiogroup" aria-label="Язык поиска">
-      {options.map((o) => (
-        <button key={o.value} type="button" role="radio" aria-checked={value === o.value} className={`chip ${value === o.value ? "active" : ""}`} onClick={() => onChange(o.value)}>
-          {o.label}
-        </button>
-      ))}
+    <div className="chips" role="group" aria-label="Язык поиска">
+      {options.map((o) => {
+        const on = value.includes(o.value);
+        return (
+          <button key={o.value} type="button" role="checkbox" aria-checked={on} className={`chip ${on ? "active" : ""}`} onClick={() => toggle(o.value)}>
+            {o.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
+
+const joinLangs = (codes: string[]) => codes.map((c) => LANGS.find((l) => l.value === c)?.label ?? c).join(", ");
 const URL_KEY = "niches-similar-url";
 const MODE_KEY = "niches-mode";
 const VIEW_KEY = "niches-view";
@@ -88,8 +109,9 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
 
 /** « · Испанский» для поисков не на русском — в истории видно, на каком языке искали. */
 function langTag(r: Run): string {
-  const code = r.similar?.language || r.filters?.language || "ru";
-  return code === "ru" ? "" : ` · ${LANGS.find((l) => l.value === code)?.label ?? code}`;
+  const codes = r.similar?.languages?.length ? r.similar.languages : r.filters?.languages?.length ? r.filters.languages : [r.similar?.language || r.filters?.language || "ru"];
+  if (r.similar?.all_languages) return " · любой язык";
+  return codes.length === 1 && codes[0] === "ru" ? "" : ` · ${joinLangs(codes)}`;
 }
 
 function dropped(r: Run): string[] {
@@ -114,6 +136,26 @@ function ChannelCard({ c, actions, note }: { c: Channel; actions: ReactNode; not
               <Badge tone="ok">сильнейший: {num(c.hot_views)} за {c.hot_days || 1} дн.</Badge>
             </span>
           )}
+          {c.lang && (
+            <span title="Язык названий роликов канала">
+              <Badge tone="accent">{LANGS.find((l) => l.value === c.lang)?.label ?? c.lang}</Badge>
+            </span>
+          )}
+          {c.wave && (
+            <span title="Канал активно ведётся последние месяцы, и его свежие ролики идут прямо сейчас — такие в списке первыми, сколько бы роликов ни было на канале">
+              <Badge tone="ok">в волне</Badge>
+            </span>
+          )}
+          {!!c.trend && c.trend >= 1.3 && (
+            <span title="Медиана 5 свежих роликов выше, чем у 5 предыдущих: канал набирает обороты">
+              <Badge tone="ok">растёт ×{c.trend}</Badge>
+            </span>
+          )}
+          {c.newcomer && (
+            <span title="Начал выкладывать недавно (дата создания канала не важна) — небольшой плюс в рейтинге">
+              <Badge tone="ok">новичок</Badge>
+            </span>
+          )}
           {c.anomaly && <Badge tone="warn"><Flame size={12} /> аномалия</Badge>}
           {actions}
         </span>
@@ -124,13 +166,27 @@ function ChannelCard({ c, actions, note }: { c: Channel; actions: ReactNode; not
         <span>медиана <b>{num(c.recent_median)}</b></span>
         <span><b>×{c.ratio}</b> просм./подп.</span>
         {c.hit_count != null ? (
-          <span title="Длинные ролики за ~полгода: от 50 тыс. просмотров и в 10+ раз больше подписчиков">
+          <span title="Среди последних 10 длинных роликов (не старше полугода): от 50 тыс. просмотров и в 10+ раз больше подписчиков">
             залётов <b>{c.hit_count}</b>{c.top_views ? <>, лучший <b>{num(c.top_views)}</b></> : null}
           </span>
         ) : (
           c.hit_share != null && <span><b>{Math.round(c.hit_share * 100)}%</b> роликов 100 тыс.+</span>
         )}
-        <span>канал <b>{c.age_days}</b> дн.</span>
+        {c.newest_median != null && c.newest_median > 0 && (
+          <span title="Медиана просмотров 5 самых свежих длинных роликов — растёт ли канал прямо сейчас">
+            свежие 5: <b>{num(c.newest_median)}</b>
+          </span>
+        )}
+        {c.last_days != null && c.newest_median != null && c.newest_median > 0 && (
+          <span title="Сколько дней назад вышел последний длинный ролик">
+            последний ролик <b>{c.last_days}</b> дн. назад
+          </span>
+        )}
+        {c.complete && !!c.active_days && (
+          <span title="Сколько дней канал выкладывает ролики без больших пауз (по его загрузкам, а не по дате создания канала)">
+            выкладывает <b>{c.active_days}</b> дн.
+          </span>
+        )}
         {c.country && <span>страна <b>{c.country}</b></span>}
         <span><b>{c.videos}</b> роликов</span>
         <span><b>{c.per_week}</b> в неделю</span>
@@ -149,11 +205,11 @@ function ChannelCard({ c, actions, note }: { c: Channel; actions: ReactNode; not
 export function NichesPage({ active }: { active: boolean }) {
   const { enqueue, jobs } = useJobs();
   const { push } = useToasts();
-  const [language, setLangState] = useState(() => saved(LANG_KEY, "ru", LANGS.map((l) => l.value)));
-  const setLanguage = (v: string) => {
+  const [languages, setLangState] = useState<string[]>(() => savedLangs(LANG_KEY, ["ru"], LANGS.map((l) => l.value)));
+  const setLanguage = (v: string[]) => {
     setLangState(v);
     try {
-      localStorage.setItem(LANG_KEY, v);
+      localStorage.setItem(LANG_KEY, JSON.stringify(v));
     } catch {
       /* без запоминания */
     }
@@ -189,11 +245,13 @@ export function NichesPage({ active }: { active: boolean }) {
       /* без запоминания */
     }
   };
-  const [simLang, setSimLangState] = useState(() => saved(SIM_LANG_KEY, "auto", ["auto", ...LANGS.map((l) => l.value)]));
-  const setSimLang = (v: string) => {
+  const [simLangs, setSimLangState] = useState<string[]>(() => savedLangs(SIM_LANG_KEY, ["auto"], [...MODES, ...LANGS.map((l) => l.value)]));
+  const simAuto = simLangs.includes("auto");
+  const simAny = simLangs.includes("any");
+  const setSimLang = (v: string[]) => {
     setSimLangState(v);
     try {
-      localStorage.setItem(SIM_LANG_KEY, v);
+      localStorage.setItem(SIM_LANG_KEY, JSON.stringify(v));
     } catch {
       /* без запоминания */
     }
@@ -290,8 +348,14 @@ export function NichesPage({ active }: { active: boolean }) {
     setBusy(true);
     await enqueue([
       mode === "similar"
-        ? { kind: "niches", params: { similar_url: simUrl.trim(), filters: { language: simLang, max_subs: maxSubs } } }
-        : { kind: "niches", params: { niche: picked, keywords: all, filters: { language, max_subs: maxSubs } } },
+        ? {
+            kind: "niches",
+            params: {
+              similar_url: simUrl.trim(),
+              filters: simAuto || simAny ? { language: simAuto ? "auto" : "any", max_subs: maxSubs } : { language: simLangs[0], languages: simLangs, max_subs: maxSubs },
+            },
+          }
+        : { kind: "niches", params: { niche: picked, keywords: all, filters: { language: languages[0], languages, max_subs: maxSubs } } },
     ]);
     setDraft("");
     setBusy(false);
@@ -405,18 +469,20 @@ export function NichesPage({ active }: { active: boolean }) {
                 label="Язык поиска"
                 hint={
                   mode === "similar"
-                    ? simLang === "auto"
-                      ? "Определю по названиям роликов образца. Или выбери язык сам — искать будем каналы на нём."
-                      : "Ищем каналы на этом языке, даже если образец на другом."
-                    : language === "ru"
-                      ? "Каналы и ролики на этом языке и в его регионе."
-                      : "Слова можно писать по-русски — нейросеть переведёт их в запросы на этом языке."
+                    ? simAuto
+                      ? "Определю по названиям роликов образца. Или выбери язык сам (можно несколько) — в выдаче будут только каналы на них."
+                      : simAny
+                        ? "Ищу похожие каналы на всех языках сразу; у каждого в списке подписан язык. Тратит много квоты YouTube — до ~8 тыс. единиц за поиск (суточный лимит одного ключа — 10 тыс.), повтор в тот же день берётся из кэша бесплатно."
+                        : "В выдаче только каналы на выбранных языках, даже если образец на другом. Можно отметить несколько."
+                    : languages.length === 1 && languages[0] === "ru"
+                      ? "В выдаче только каналы на этом языке. Можно отметить несколько."
+                      : "В выдаче только каналы на выбранных языках. Слова можно писать по-русски — нейросеть переведёт их в запросы."
                 }
               >
                 {mode === "similar" ? (
-                  <LangChips value={simLang} onChange={setSimLang} options={[AUTO_LANG, ...LANGS]} />
+                  <LangChips value={simLangs} onChange={setSimLang} options={[AUTO_LANG, ANY_LANG, ...LANGS]} exclusive={MODES} />
                 ) : (
-                  <LangChips value={language} onChange={setLanguage} options={LANGS} />
+                  <LangChips value={languages} onChange={setLanguage} options={LANGS} />
                 )}
               </Field>
               {mode === "similar" && (
@@ -515,9 +581,11 @@ export function NichesPage({ active }: { active: boolean }) {
           <Disclosure id="niche-rules" summary="Какие каналы подходят">
             <ul className="muted small niche-rules">
               <li>Небольшой канал: подписчиков не больше потолка (по умолчанию 10 тыс.; на 15% выше — ещё берём, вдвое — уже нет).</li>
-              <li>Стабильно много просмотров: медиана последних длинных роликов — от 30 тыс. и минимум в 3 раза больше подписчиков.</li>
-              <li>Или канал «стреляет»: за ~полгода минимум 2 ролика набрали от 50 тыс. — в 10+ раз больше подписчиков.</li>
-              <li>Выше в списке — у кого ролики набрали больше просмотров и вышли ближе к сегодня, и канал моложе; дальше — просмотры на подписчика и залёты.</li>
+              <li>Язык: в выдаче только каналы на выбранных языках (можно отметить несколько) — язык проверяется по названиям роликов, последнее слово за нейросетью.</li>
+              <li>Растёт прямо сейчас — по последним роликам, а не по давнему залёту: медиана последних 10 длинных роликов от 30 тыс. и минимум в 3 раза больше подписчиков, или минимум 2 залёта (от 50 тыс. и в 10+ раз больше подписчиков) среди последних 10 и не старше полугода.</li>
+              <li>И канал «жив»: среди 5 самых свежих роликов есть залёт или их медиана от 10 тыс. и вдвое больше подписчиков, а последний ролик вышел не позже 45 дней назад. Если миллион был 20 роликов назад, а сейчас по тысяче, или канал бросили — не подходит. Кто набирает обороты (свежие ролики лучше прежних) — выше.</li>
+              <li>Порядок: сначала каналы «в волне» — ведутся активно последние месяцы (3+ длинных ролика за 90 дней) и свежие ролики идут прямо сейчас. Число роликов и дата создания канала не важны: 50 роликов, из которых последние 20 залетают, — тоже в волне. Потом остальные подходящие. Внутри — у кого ролики набрали больше и ближе к сегодня, ускорение, просмотры на подписчика.</li>
+              <li>Тема: нейросеть смотрит названия роликов и убирает каналы из другой ниши — остаются те же темы (другой формат и соседние подниши допустимы).</li>
               <li>Только длинные ролики (от 5 минут), Shorts не считаются. Сложность формата не учитывается.</li>
             </ul>
           </Disclosure>
@@ -546,7 +614,7 @@ export function NichesPage({ active }: { active: boolean }) {
           }
           description={
             res
-              ? `«${res.niche || res.subniches?.[0]}»${langTag(res)}: роликов ${res.stats.videos}, каналов ${res.stats.channels}${res.stats.checked != null ? `, разобрано ${res.stats.checked}` : ""}, подошли ${res.stats.passed}`
+              ? `«${res.niche || res.subniches?.[0]}»${langTag(res)}: роликов ${res.stats.videos}, каналов ${res.stats.channels}${res.stats.checked != null ? `, разобрано ${res.stats.checked}` : ""}, подошли ${res.stats.passed}${res.stats.quota != null ? ` · квота YouTube: ${res.stats.quota.toLocaleString("ru-RU")} ед.${res.stats.cached_searches ? ` (ещё ${res.stats.cached_searches} поисков из кэша)` : ""}` : ""}`
               : "Здесь появятся найденные каналы."
           }
         >
@@ -567,7 +635,11 @@ export function NichesPage({ active }: { active: boolean }) {
               </a>
               {res.similar.subs ? ` · ${num(res.similar.subs)} подп.` : ""}
               {res.similar.topic ? ` · тема: ${res.similar.topic}` : ""}
-              {res.similar.language ? ` · язык аудитории: ${LANGS.find((l) => l.value === res.similar!.language)?.label ?? res.similar.language}` : ""}
+              {res.similar.all_languages
+                ? " · язык поиска: любой (у каждого канала подписан его язык)"
+                : res.similar.language
+                  ? ` · язык поиска: ${joinLangs(res.similar.languages?.length ? res.similar.languages : [res.similar.language])}`
+                  : ""}
             </div>
           )}
           {res?.notes?.map((n, i) => (

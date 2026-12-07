@@ -61,7 +61,8 @@ class FakeApi:
             views, minutes, ago = *ch["found"], 5
         else:
             ago, views, minutes = ch["uploads"][int(k)]
-        return {"id": vid, "snippet": {"title": f"Ролик {vid}", "channelId": cid, "publishedAt": iso(time.time() - ago * DAY)},
+        title = ch.get("title_fmt", "Ролик {vid}").format(vid=vid)
+        return {"id": vid, "snippet": {"title": title, "channelId": cid, "publishedAt": iso(time.time() - ago * DAY)},
                 "statistics": {"viewCount": str(views)}, "contentDetails": {"duration": f"PT{int(minutes * 60)}S"}}
 
     def get(self, path: str, params: dict) -> dict:
@@ -249,12 +250,12 @@ class NicheTests(unittest.TestCase):
         with mock.patch("engine.publish.polls.ask", side_effect=RuntimeError("нет нейросети")), \
                 mock.patch("engine.rewrite.channels._Api", lambda keys: api):
             res = niches.find("Н", ["слово"], niches.Filters.of({"language": "ro"}), ["key"], None)
-        self.assertTrue(res["notes"] and "ro" in res["notes"][0], "видно, что слова не переведены")
+        self.assertTrue(any("ro" in n for n in res["notes"]), "видно, что слова не переведены")
         self.assertEqual(res["queries"], ["слово"])
         with mock.patch("engine.publish.polls.ask", side_effect=RuntimeError("нет")), \
                 mock.patch("engine.rewrite.channels._Api", lambda keys: FakeApi()):
             ru = niches.find("Н", ["слово"], niches.Filters.of({"language": "ru"}), ["key"], None)
-        self.assertNotIn("notes", ru, "русский — перевод не нужен, предупреждения нет")
+        self.assertFalse(any("перевела" in n for n in ru.get("notes", [])), "русский — перевод не нужен, предупреждения нет")
 
     def test_no_keys_is_error(self) -> None:
         with self.assertRaises(ValueError):
@@ -300,6 +301,331 @@ class SpeedTests(unittest.TestCase):
         c = self.channel((400_000, 700), (300_000, 600), (5_000, 20), (4_000, 30), (3_000, 40))
         self.assertEqual(c.hit_count, 0)
         self.assertTrue(niches.rejects(c))
+
+
+PL = "Tragiczny los polskiej aktorki. Co się z nią stało i jak żyją dziś gwiazdy {vid}"
+EN = "The Tragic Final Days of the Famous Actress and How She Really Died {vid}"
+RU = "Трагическая судьба актрисы: как она жила и почему ушла так рано {vid}"
+
+
+def chan(title_fmt: str, subs: int = 1000, uploads=None, **kw) -> dict:
+    return {"subs": subs, "created": 400, "found": (200_000, 20), "uploads": uploads or every(10, 3, 200_000),
+            "title_fmt": title_fmt, **kw}
+
+
+class LanguageTests(unittest.TestCase):
+    """Выбрал язык — в выдаче только каналы на нём (или на нескольких выбранных)."""
+
+    def setUp(self) -> None:
+        shutil.rmtree(publish_dir(), ignore_errors=True)
+        self.addCleanup(shutil.rmtree, publish_dir(), True)
+
+    def _find(self, api, ask=None, **flt):
+        f = niches.Filters.of(flt)
+        ask = ask or mock.MagicMock(return_value="{}")
+        with mock.patch("engine.rewrite.channels._Api", lambda keys: api), mock.patch("engine.publish.polls.ask", ask):
+            return niches.find("Звёзды", ["судьба актрисы"], f, ["key"], None)
+
+    def api(self) -> FakeApi:
+        api = FakeApi()
+        api.channels = {"UCpl": chan(PL), "UCen": chan(EN), "UCru": chan(RU)}
+        return api
+
+    def test_only_chosen_language_in_results(self) -> None:
+        res = self._find(self.api(), language="pl")
+        self.assertEqual([c["id"] for c in res["channels"]], ["UCpl"])
+        self.assertEqual(res["stats"]["dropped"]["wrong_lang"], 2)
+
+    def test_several_languages_keep_each_of_them(self) -> None:
+        res = self._find(self.api(), language="pl", languages=["pl", "en"])
+        self.assertEqual({c["id"] for c in res["channels"]}, {"UCpl", "UCen"})
+        self.assertEqual(res["filters"]["languages"], ["pl", "en"])
+
+    def test_each_language_is_searched_with_its_own_queries(self) -> None:
+        api = self.api()
+        ask = mock.MagicMock(side_effect=lambda system, user, *a, **k: json.dumps(
+            {"queries": ["pl zapytanie"] if "pl" in user else ["en query"]}) if "Ключевые слова" in user else "{}")
+        self._find(api, ask, languages=["pl", "en"])
+        by_lang = {}
+        for path, p in api.calls:
+            if path == "search":
+                by_lang.setdefault(p["relevanceLanguage"], set()).add(p["q"])
+        self.assertEqual(by_lang, {"pl": {"pl zapytanie"}, "en": {"en query"}})
+
+    def test_queries_budget_is_shared_between_languages(self) -> None:
+        self.assertEqual(niches.per_language_limit(1), niches.MAX_QUERIES)
+        self.assertEqual(niches.per_language_limit(2), niches.MAX_QUERIES // 2)
+        self.assertGreaterEqual(niches.per_language_limit(6), 3)
+
+    def test_unclear_language_is_not_dropped_locally(self) -> None:
+        c = niches.Found("x", "X", titles=["12345", "!!!"])
+        self.assertFalse(niches.language_mismatch(c, ["pl"]))
+        c.audio = ["en-US"]
+        self.assertTrue(niches.language_mismatch(c, ["pl"]), "автор указал английский звук")
+        self.assertFalse(niches.language_mismatch(c, ["en"]))
+        self.assertFalse(niches.language_mismatch(c, []), "язык не выбран — не проверяем")
+        self.assertFalse(niches.language_mismatch(niches.Found("y", "Y", titles=["日本語のタイトル"]), ["xx"]))
+
+    def test_llm_verdict_on_language_and_topic(self) -> None:
+        api = FakeApi()
+        # заголовки без языковых примет: локально не отсеять — решает нейросеть
+        api.channels = {f"UC{k}": chan("Ролик {vid}") for k in "abc"}
+
+        def ask(system, user, *a, **k):
+            if "ОБРАЗЕЦ" not in system:
+                return "{}"
+            rows = {1: {"lang": "ru", "on_topic": True}, 2: {"lang": "ru", "on_topic": False}, 3: {"lang": "en", "on_topic": True}}
+            return json.dumps({"channels": [{"n": n, **r} for n, r in rows.items()]})
+
+        res = self._find(api, mock.MagicMock(side_effect=ask), language="ru")
+        self.assertEqual(len(res["channels"]), 1)
+        d = res["stats"]["dropped"]
+        self.assertEqual((d["off_topic"], d["wrong_lang"]), (1, 1))
+
+    def test_no_llm_answer_keeps_locally_checked_channels_with_a_note(self) -> None:
+        res = self._find(self.api(), mock.MagicMock(side_effect=RuntimeError("нет")), language="pl")
+        self.assertEqual([c["id"] for c in res["channels"]], ["UCpl"])
+        self.assertTrue(any("не проверила" in n for n in res["notes"]))
+
+    def test_filters_languages_parsing(self) -> None:
+        self.assertEqual(niches.Filters.of({"languages": "pl, EN ,xx"}).languages, ["pl", "en"])
+        f = niches.Filters.of({"languages": ["ro", "pl"]})
+        self.assertEqual((f.language, f.langs), ("ro", ["ro", "pl"]))
+        self.assertEqual(niches.Filters.of({"language": "es"}).langs, ["es"])
+
+    def test_any_language_finds_channels_on_all_languages_with_labels(self) -> None:
+        api = SourceApi()
+        api.channels.update({"UCpl": chan(PL), "UCen": chan(EN), "UCit": chan(
+            "Il tragico destino dell'attrice italiana che morì sola e come vivono oggi le star {vid}")})
+        for k in ("UCyoung", "UCrevived", "UCsteady", "UCbig", "UCshort", "UCluck"):
+            api.channels.pop(k)
+        api.channels["UCsource"]["title_fmt"] = RU
+        orig = api._video
+        api._video = lambda vid: orig(vid.replace(api.SRC_ID, "UCsource"))
+        api.channels[api.SRC_ID] = api.channels["UCsource"]
+
+        def ask(system, user, *a, **k):
+            if "РАЗНЫХ языках" in system:
+                return json.dumps({"queries": {c: [f"zapytanie {c} 1", f"zapytanie {c} 2", f"zapytanie {c} 3"]
+                                               for c in niches.LANG_REGION}})
+            if "ОБРАЗЕЦ" in system:
+                return "{}"
+            return json.dumps({"topic": "судьбы актрис", "language": "ru", "queries": ["судьба актрисы"]})
+
+        with mock.patch("engine.rewrite.channels._Api", lambda keys: api), \
+                mock.patch("engine.publish.polls.ask", mock.MagicMock(side_effect=ask)):
+            res = niches.find_similar("https://www.youtube.com/@obrazets", niches.Filters(), ["key"], None,
+                                      auto_language=False, all_languages=True)
+        got = {c["id"]: c["lang"] for c in res["channels"]}
+        got.pop("UCsource", None)  # служебная копия образца в FakeApi
+        self.assertEqual(got, {"UCpl": "pl", "UCen": "en", "UCit": "it"})
+        self.assertTrue(res["similar"]["all_languages"])
+        self.assertEqual(set(res["similar"]["languages"]), set(niches.LANG_REGION))
+        per_lang = {}
+        for path, p in api.calls:
+            if path == "search":
+                per_lang.setdefault(p["relevanceLanguage"], set()).add(p["q"])
+        self.assertEqual(set(per_lang), set(niches.LANG_REGION), "поиск на каждом языке")
+        self.assertTrue(all(len(qs) <= niches.ANY_QUERIES for lang, qs in per_lang.items() if lang != "ru"),
+                        "на чужом языке — по ANY_QUERIES запросов, квота не вся")
+
+    def test_any_language_without_llm_searches_only_source_language_with_note(self) -> None:
+        api = SourceApi()
+        orig = api._video
+        api._video = lambda vid: orig(vid.replace(api.SRC_ID, "UCsource"))
+        api.channels[api.SRC_ID] = api.channels["UCsource"]
+
+        def ask(system, user, *a, **k):
+            if "РАЗНЫХ языках" in system:
+                raise RuntimeError("нет нейросети")
+            return json.dumps({"topic": "t", "language": "ru", "queries": ["судьба актрисы"]})
+
+        with mock.patch("engine.rewrite.channels._Api", lambda keys: api), \
+                mock.patch("engine.publish.polls.ask", mock.MagicMock(side_effect=ask)):
+            res = niches.find_similar("https://www.youtube.com/@obrazets", niches.Filters(), ["key"], None,
+                                      auto_language=False, all_languages=True)
+        self.assertEqual(res["similar"]["languages"], ["ru"])
+        self.assertTrue(any("на других языках" in n for n in res["notes"]))
+
+    def test_spread_keeps_languages_mixed(self) -> None:
+        chs = [niches.Found(f"i{k}", f"I{k}", lang="it") for k in range(6)] + \
+              [niches.Found("e1", "E1", lang="en"), niches.Found("p1", "P1", lang="pt")]
+        top = niches.spread_languages(chs, 6)
+        langs = [c.lang for c in top]
+        self.assertEqual(len(top), 6)
+        self.assertIn("en", langs)
+        self.assertIn("pt", langs)
+        self.assertLessEqual(langs.count("it"), 4, "один язык не занимает весь список, пока есть другие")
+        only_it = niches.spread_languages(chs[:6], 5)
+        self.assertEqual(len(only_it), 5, "других языков нет — список добирается тем, что есть")
+
+    def test_runner_any_language_mode(self) -> None:
+        from engine.core.cancel import CancelToken
+        from server import runners
+
+        seen = {}
+
+        def fake(url, f, keys, llm, **kw):
+            seen.update(auto=kw["auto_language"], every=kw["all_languages"])
+            return {"channels": [], "stats": {"videos": 1, "channels": 1, "checked": 0, "passed": 0},
+                    "similar": {"title": "Образец"}}
+
+        with mock.patch.object(niches, "find_similar", fake):
+            _t, run = runners._niches_job({"youtube_api_keys": "k"}, {"similar_url": "u", "filters": {"language": "any"}}, {})
+            run(None, lambda *a: None, CancelToken())
+        self.assertEqual(seen, {"auto": False, "every": True})
+
+
+class SavingTests(unittest.TestCase):
+    """Экономия токенов и квоты: ответы нейросети и вердикты по каналам кэшируются; квота считается."""
+
+    def setUp(self) -> None:
+        shutil.rmtree(publish_dir(), ignore_errors=True)
+        self.addCleanup(shutil.rmtree, publish_dir(), True)
+        patcher = mock.patch.dict("os.environ", {"STORY_VIDEO_YT_CACHE_OFF": "0"})  # в тестах кэши выключены — включаем
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_same_question_is_asked_once(self) -> None:
+        ask = mock.MagicMock(return_value='{"queries": ["a", "b"]}')
+        with mock.patch("engine.publish.polls.ask", ask):
+            first = niches.cached_ask("sys", "user", None, None, "niche_queries")
+            second = niches.cached_ask("sys", "user", None, None, "niche_queries")
+            niches.cached_ask("sys", "другое", None, None, "niche_queries")
+        self.assertEqual(first, second)
+        self.assertEqual(ask.call_count, 2, "повтор того же вопроса — из кэша, другой вопрос — к нейросети")
+
+    def test_bad_answers_are_not_cached(self) -> None:
+        ask = mock.MagicMock(return_value="не json")
+        with mock.patch("engine.publish.polls.ask", ask):
+            niches.cached_ask("sys", "user", None, None, "x")
+            niches.cached_ask("sys", "user", None, None, "x")
+        self.assertEqual(ask.call_count, 2)
+
+    def test_repeated_search_does_not_ask_about_known_channels_again(self) -> None:
+        api = FakeApi()
+        api.channels = {"UCpl": chan(PL), "UCen": chan(EN)}
+        calls = []
+
+        def ask(system, user, *a, **k):
+            calls.append(system[:20])
+            if "ОБРАЗЕЦ" in system:
+                return json.dumps({"channels": [{"n": 1, "lang": "pl", "on_topic": True},
+                                                {"n": 2, "lang": "pl", "on_topic": True}]})
+            return json.dumps({"queries": ["zapytanie"]})
+
+        def run():
+            with mock.patch("engine.rewrite.channels._Api", lambda keys: api), mock.patch("engine.publish.polls.ask", ask):
+                return niches.find("Звёзды", ["судьба актрисы"], niches.Filters.of({"language": "pl"}), ["key"], None)
+
+        run()
+        verify_calls = sum("ОБРАЗЕЦ" in c or "Ты отбираешь" in c for c in calls)
+        first_total = len(calls)
+        run()
+        self.assertGreaterEqual(first_total, 2)
+        self.assertEqual(len(calls), first_total, "повтор: запросы и вердикты по каналам — из кэша, токены не тратятся")
+        self.assertGreaterEqual(verify_calls, 1)
+
+    def test_api_counts_quota_and_cache_hits(self) -> None:
+        from engine.rewrite.channels import _Api
+
+        api = _Api(["k"])
+        self.addCleanup(api.close)
+        resp = mock.MagicMock(status_code=200)
+        resp.json.return_value = {"items": []}
+        api.http = mock.MagicMock()
+        api.http.get.return_value = resp
+        with mock.patch("engine.slides.youtube_cache.get", side_effect=[None, {"items": []}, None]), \
+                mock.patch("engine.slides.youtube_cache.put"):
+            api.get("search", {"q": "a"})   # сеть: 100
+            api.get("search", {"q": "a"})   # кэш: 0
+            api.get("videos", {"id": "x"})  # сеть: 1 (videos не кэшируется)
+        self.assertEqual((api.units, api.cached), (101, 1))
+
+
+class GrowthTests(unittest.TestCase):
+    """Каналы, растущие прямо сейчас: по последним 5–10 роликам, начавшие выкладывать недавно — выше."""
+
+    def setUp(self) -> None:
+        shutil.rmtree(publish_dir(), ignore_errors=True)
+        self.addCleanup(shutil.rmtree, publish_dir(), True)
+
+    def _find(self, channels: dict, **flt):
+        api = FakeApi()
+        api.channels = channels
+        f = niches.Filters.of(flt)
+        with mock.patch("engine.rewrite.channels._Api", lambda keys: api), \
+                mock.patch("engine.publish.polls.ask", lambda *a, **k: "{}"):
+            return niches.find("Н", ["слово"], f, ["key"], None)
+
+    def test_old_hit_and_dead_now_is_rejected(self) -> None:
+        # 30 роликов: давно залетел миллион, дальше — по тысяче
+        ups = every(25, 4, 1000) + [(120 + k, 1_000_000, 20) for k in range(5)]
+        res = self._find({"UCdead": chan("Ролик {vid}", 2000, ups)})
+        self.assertEqual(res["channels"], [])
+
+    def test_hits_only_far_back_among_last_ten_are_stale(self) -> None:
+        # последние 5 роликов — по тысяче, а 5 перед ними — залёты: когда-то росли, сейчас нет
+        ups = every(5, 3, 1000) + every(5, 3, 300_000, start_days=20)
+        res = self._find({"UCstale": chan("Ролик {vid}", 2000, ups)})
+        self.assertEqual(res["channels"], [])
+        self.assertEqual(res["stats"]["dropped"]["stale"], 1)
+
+    def test_hit_among_newest_five_keeps_channel(self) -> None:
+        ups = every(3, 3, 2000) + every(2, 3, 300_000, start_days=13) + every(5, 3, 2000, start_days=25)
+        res = self._find({"UCok": chan("Ролик {vid}", 2000, ups)})
+        self.assertEqual([c["id"] for c in res["channels"]], ["UCok"])
+
+    def test_old_hits_beyond_ten_videos_do_not_count(self) -> None:
+        # два залёта на 11-м и 12-м месте от свежего — в «последние 10» не входят
+        ups = every(10, 3, 2000) + [(60, 400_000, 20), (64, 380_000, 20)] + every(5, 4, 2000, start_days=70)
+        res = self._find({"UCx": chan("Ролик {vid}", 2000, ups)})
+        self.assertEqual(res["channels"], [])
+
+    def test_channel_that_stopped_posting_is_rejected(self) -> None:
+        # ролики сильные, но последний вышел 3 месяца назад — «прямо сейчас» не растёт
+        ups = every(10, 3, 200_000, start_days=90)
+        res = self._find({"UCquit": chan("Ролик {vid}", 1000, ups)})
+        self.assertEqual(res["channels"], [])
+        self.assertEqual(res["stats"]["dropped"]["inactive"], 1)
+
+    def test_accelerating_channel_ranks_above_fading_one(self) -> None:
+        up = every(5, 3, 300_000) + every(5, 3, 60_000, start_days=20)    # свежие ролики вдвое-впятеро лучше прежних
+        down = every(5, 3, 60_000) + every(5, 3, 300_000, start_days=20)  # свежие слабее прежних
+        res = self._find({"UCup": chan("Ролик {vid}", 1000, up), "UCdown": chan("Ролик {vid}", 1000, down)})
+        got = {c["id"]: c for c in res["channels"]}
+        self.assertEqual([c["id"] for c in res["channels"]][0], "UCup")
+        self.assertGreater(got["UCup"]["trend"], 1.3)
+        self.assertLess(got["UCdown"]["trend"], 1)
+        self.assertLessEqual(got["UCup"]["last_days"], 5)
+
+    def test_wave_channels_first_regardless_of_size(self) -> None:
+        """Приоритет — «в волне»: активны последние месяцы и свежие ролики идут сейчас; число роликов не важно."""
+        res = self._find({
+            # 60 роликов за годы, последние 20 залетают — подходит и в волне
+            "UCbig60": chan("Ролик {vid}", 1000, every(20, 3, 150_000) + every(40, 6, 4_000, start_days=70)),
+            # 12 роликов, растёт — тоже в волне
+            "UCsmall12": chan("Ролик {vid}", 1000, every(12, 4, 120_000)),
+            # подходит (свежий залёт, высокая медиана десяти), но из 5 свежих «идёт» один — в волну не попадает
+            "UCslow": chan("Ролик {vid}", 1000, [(10, 200_000, 20), (45, 4_000, 20), (80, 3_000, 20),
+                                                 (120, 5_000, 20), (150, 5_000, 20)] + every(5, 30, 200_000, start_days=180)),
+        })
+        got = {c["id"]: c for c in res["channels"]}
+        self.assertTrue(got["UCbig60"]["wave"], "много роликов — не помеха")
+        self.assertTrue(got["UCsmall12"]["wave"])
+        self.assertIn("UCslow", got, "не в волне, но подходит — в выдаче, только ниже")
+        self.assertFalse(got["UCslow"]["wave"])
+        self.assertEqual([c["id"] for c in res["channels"]][-1], "UCslow")
+
+    def test_many_videos_barely_cost_in_score(self) -> None:
+        a = niches.Found("a", "A", subs=1000, videos=14, recent_median=200_000, hit_share=1.0)
+        b = niches.Found("b", "B", subs=1000, videos=500, recent_median=200_000, hit_share=1.0)
+        self.assertLess(niches.score(a) - niches.score(b), 0.3)
+
+    def test_channel_age_is_not_a_bonus(self) -> None:
+        a = niches.Found("a", "A", subs=1000, recent_median=200_000, hit_share=1.0, created=time.time() - 30 * DAY)
+        b = niches.Found("b", "B", subs=1000, recent_median=200_000, hit_share=1.0, created=time.time() - 3000 * DAY)
+        self.assertEqual(niches.score(a), niches.score(b))
 
 
 class QuotaSavingTests(unittest.TestCase):
@@ -486,7 +812,7 @@ class SimilarTests(unittest.TestCase):
         self.assertEqual(len(res["queries"]), 2 + niches.TITLE_QUERIES)
         self.assertTrue(all(q.startswith("Ролик ") for q in res["queries"][2:]), "названия лучших роликов образца")
         self.assertLessEqual(len(res["queries"]), niches.MAX_QUERIES)
-        self.assertIn("судьбы звёзд", ask.call_args.args[1], "ключевые слова канала уходят нейросети")
+        self.assertIn("судьбы звёзд", ask.call_args_list[0].args[1], "ключевые слова канала уходят нейросети")
 
     def test_language_from_source_unless_chosen(self) -> None:
         answer = json.dumps({"topic": "t", "language": "es", "queries": ["historias"]})
@@ -507,7 +833,7 @@ class SimilarTests(unittest.TestCase):
         res, ask = self._similar(api, answer=answer, auto_language=False, flt={"language": "es"})
         self.assertEqual(res["queries"], ["vidas de actrices", "actrices clasicas", "Titulo uno", "Titulo dos", "Titulo tres"])
         self.assertFalse(any(q.startswith("Ролик ") for q in res["queries"]), "оригиналы названий — другой язык")
-        self.assertIn("Язык поиска (ЗАДАН): es", ask.call_args.args[1])
+        self.assertIn("Язык поиска (ЗАДАН): es", ask.call_args_list[0].args[1])
         searches = [p for path, p in api.calls if path == "search"]
         self.assertEqual(searches[0]["relevanceLanguage"], "es")
 
@@ -571,6 +897,9 @@ class SimilarTests(unittest.TestCase):
             _t, run2 = runners._niches_job(cfg, {"similar_url": "u", "filters": {"language": "de"}}, {})
             run2(None, lambda *a: None, CancelToken())
             self.assertEqual((seen["auto"], seen["lang"]), (False, "de"), "язык выбран вручную — авто выключено")
+            _t, run4 = runners._niches_job(cfg, {"similar_url": "u", "filters": {"language": "auto", "languages": ["pl", "en"]}}, {})
+            run4(None, lambda *a: None, CancelToken())
+            self.assertEqual((seen["auto"], seen["lang"]), (False, "pl"), "несколько языков — авто выключено, первый главный")
         with mock.patch.object(niches, "find_similar", side_effect=niches.SimilarError("Канал не найден: u")):
             _t, run3 = runners._niches_job(cfg, {"similar_url": "u"}, {})
             with self.assertRaisesRegex(ValueError, "Канал не найден"):

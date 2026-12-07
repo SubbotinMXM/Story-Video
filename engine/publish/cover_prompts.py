@@ -190,13 +190,34 @@ DEFAULTS: list[dict[str, str]] = [
 # известные люди и мат — дописывает программа к любому промпту разбора (и своему тоже): правило сильнее
 # «других людей» из промпта — знаменитость остаётся собой, меняется только снимок
 REAL_PEOPLE_RU = (
-    '\n\nИЗВЕСТНЫЕ РЕАЛЬНЫЕ ЛЮДИ — ИСКЛЮЧЕНИЕ, ЭТО ПРАВИЛО СИЛЬНЕЕ «ДРУГИХ ЛЮДЕЙ» ВЫШЕ: если на образце знаменитости, '
-    'политики, исторические личности (ныне живущие или жившие раньше) — НЕ заменяй их случайными людьми. На нашей '
-    'обложке те же самые люди, узнаваемые, на тех же местах, но на ДРУГИХ фотографиях (другой снимок: поза, ракурс, '
-    'выражение лица, одежда). В промпте называй их по имени и пиши, что лица берутся с приложенных фото этих людей. '
-    'Кто это — определяй по подписям и надписям на обложке, по названию и тексту ролика (ниже, если есть) или если '
-    'уверенно узнаёшь очень известного человека. Не уверен — не называй (такой человек считается обычным и '
-    'заменяется другим). Каждого найденного перечисли в поле "people".')
+    '\n\nИЗВЕСТНЫЕ РЕАЛЬНЫЕ ЛЮДИ — ИСКЛЮЧЕНИЕ, ЭТО ПРАВИЛО СИЛЬНЕЕ «ДРУГИХ ЛЮДЕЙ» ВЫШЕ.\n'
+    'Сначала пойми по названию и тексту ролика (ниже, если есть), подписям и надписям на обложке, о чём ролик.\n'
+    '1) Ролик про КОНКРЕТНОГО узнаваемого человека — звезду, актёра, певца, политика, историческую личность, '
+    'спортсмена, блогера, а также преступника, наркобарона, мафиози, маньяка, скандального бизнесмена (кого угодно '
+    'известного, любой страны), и его лицо на обложке — это и есть крючок, на который кликают: тогда это тот же '
+    'человек и НЕ заменяй его другим. На нашей обложке он узнаваем, на том же месте, но на ДРУГОЙ фотографии: '
+    'другой снимок, ракурс, выражение лица, одежда, обстановка — внешность не переделывай и не выдумывай новую. '
+    'Имя бери из названия, текста ролика или подписи; если по лицу узнал не сразу — имени из названия достаточно '
+    '(лицо возьмётся с его настоящих фото). То же для других известных людей на образце (знаменитости, политики, '
+    'исторические личности — ныне живущие или жившие раньше), даже если ролик не только про них.\n'
+    '2) СЛУЧАЙНЫЕ люди — ролик не про них (природа, насекомые, животные, места, предметы, вымышленные истории, '
+    'быт; модели, «люди из стока», толпа, безымянные герои и жертвы): им внешность ПЕРЕДЕЛЫВАЕТСЯ — другие лица и '
+    'причёски, чтобы обложка была уникальной. Они в "people" не попадают.\n'
+    '3) Не уверен, что это конкретный известный человек, а не случайный, — не называй (такой считается случайным '
+    'и заменяется другим).\n'
+    'В промпте называй известных людей по имени и пиши, что лица берутся с приложенных фото этих людей. '
+    'Каждого перечисли в поле "people".')
+# больше отличий от образца у людей на обложке (просьба пользователя 07.12.2026): знаменитость узнаваема, но
+# выражение, поза и главное — одежда другого цвета; дописывается к разбору и выбору, в т.ч. к своим промптам
+DIFFER_RU = (
+    '\n\nОТЛИЧИЯ ОТ ОБРАЗЦА У ЛЮДЕЙ — ЧЕМ БОЛЬШЕ, ТЕМ ЛУЧШЕ, ПОКА ГЕРОЙ УЗНАВАЕМ: у КАЖДОГО человека на обложке '
+    '(и у знаменитостей, и у безымянных) одежда ДРУГОГО ЦВЕТА, чем на образце (красный пиджак → тёмно-синий, белая '
+    'рубашка → чёрная, зелёное платье → бордовое; фасон и открытость наряда те же, меняется цвет и, если можно, '
+    'мелкие детали: галстук, принт, аксессуары). Знаменитость — другой снимок: другое выражение лица, другая поза '
+    'и поворот головы, другой ракурс, при возможности другой фон. Нельзя менять только выражение лица, оставив '
+    'одежду того же цвета: так обложка выглядит копией. Цветокоррекция всей картинки (насыщенность, контраст, '
+    'тон) остаётся как на образце — меняется цвет самой одежды, а не общая палитра. В промпте назови новый цвет '
+    'одежды каждого героя прямо («navy blue suit jacket instead of red»).')
 PROFANITY_RU = (
     '\n\nМАТ НА ОБЛОЖКЕ: слова надписи можно менять, лишь бы суть осталась та же. Но если в надписи образца мат — '
     'на нашей обложке тоже мат: то же слово или другое, такое же крепкое матерное (например «ОХУЕВШИЕ» → '
@@ -217,7 +238,8 @@ NO_HEDGE_RU = (
 REAL_PEOPLE_EN = (
     "REAL PEOPLE (overrides any rule about new or different people): the following real public figures appear in "
     "the reference and must stay the SAME, clearly recognizable people in the same places — but in a different "
-    "photo of them (different pose, angle, expression, outfit), never replaced by look-alikes or random people. "
+    "photo of them (different pose, angle, expression and an outfit in a different color than in the reference), "
+    "never replaced by look-alikes or random people. "
     "Take each face and likeness from the attached photo of that person:")
 PROFANITY_EN = ("Render every text line exactly as given, including profanity and obscene words: never censor them, "
                 "never replace letters with asterisks or dots, never soften or change the wording.")
@@ -271,7 +293,10 @@ FORMAT: dict[str, str] = {
              '\n\nОТСЕВ всегда: фигура героя не как на образце (пышную героиню сделали стройной, стёрт контраст фигур, '
              'на котором держится обложка); цветокоррекция заметно бледнее или тусклее образца (или, наоборот, '
              'грубее и ярче образца) — вариант, у которого цвет и атмосфера ближе всего к образцу, лучше; '
-             'любая ошибка или странный символ в буквах надписи; вариант, почти неотличимый '
+             'любая ошибка или странный символ в буквах надписи; вариант, у которого одежда людей того же цвета, что на '
+             'образце (изменились только выражения лиц) — слабее варианта, где цвет одежды другой: из прошедших отсев '
+             'выбирай тот, где больше отличий от образца (цвет одежды, выражение, поза, ракурс, фон), при условии что '
+             'герои узнаваемы и сцена та же; вариант, почти неотличимый '
              'от образца (та же композиция и ракурс — копия); вариант в другом визуальном стиле, чем образец '
              '(образец — картина, а вариант — фото, или наоборот). Такой вариант не лучший.'
              '\n\nОтвет — только JSON: {"best": <номер варианта>, "acceptable": true/false (годится ли лучший), '
@@ -314,6 +339,13 @@ COLOR_EN = ("COLOR GRADING (overrides any 'bright / saturated / high-contrast' w
             "atmosphere. A muted reference stays muted; a vivid, oversaturated, slightly hyper-intense reference "
             "stays just as vivid and oversaturated, never toned down. The result must not look duller or "
             "brighter than the reference.")
+DIFFER_EN = ("DIFFERENCES FROM THE REFERENCE (overrides any wish to match the reference's outfits): every person "
+             "wears clothing in a DIFFERENT COLOR than in the reference (red jacket -> navy, white shirt -> black, "
+             "green dress -> burgundy; same cut and same level of exposure, only the color and small details such as "
+             "tie, print or accessories change). Recognizable real people also get a different expression, a different "
+             "head turn and pose, a different angle and, if possible, a different background. Do not change only the "
+             "facial expression while keeping the same colored clothes. The overall color grading of the picture "
+             "stays as in the reference; only the garments' own colors change.")
 BODY_EN = ("BODY TYPES (overrides any wording about slim, model-like or 'feminine' figures): every person keeps the "
            "body build of the matching person in the reference. A plus-size, curvy, full-figured woman stays "
            "plus-size and curvy with a large full bust and the same neckline; a slim woman stays slim; a muscular "
@@ -449,12 +481,12 @@ def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
     if role in ("analyze", "concept", "pick"):
         text += THUMB_RULES
     if role in ("analyze", "pick"):
-        text += COLOR_RU + BODY_RU
+        text += COLOR_RU + BODY_RU + DIFFER_RU
     if role in NO_HEDGE_ROLES:
         text += NO_HEDGE_RU
     text += FORMAT.get(role, "")
     if role == "generate":
-        text += "\n" + GENERATE_GUARD + "\n" + COLOR_EN + "\n" + BODY_EN + "\n" + PROFANITY_EN + "\n" + SAFETY_EN + "\n" + THUMB_RULES_EN
+        text += "\n" + GENERATE_GUARD + "\n" + COLOR_EN + "\n" + BODY_EN + "\n" + DIFFER_EN + "\n" + PROFANITY_EN + "\n" + SAFETY_EN + "\n" + THUMB_RULES_EN
     for key, value in values.items():
         text = text.replace("{" + key + "}", value)
     return text

@@ -577,6 +577,18 @@ class CoverPromptsTest(unittest.TestCase):
         self.assertIn(cp.GENERATE_GUARD, own, "и к своему промпту тоже")
         self.assertIn("bikini top", cp.render({"analyze": "мой разбор"}, "analyze", язык="ru"))
 
+    def test_clothes_of_other_color_everywhere(self) -> None:
+        """Знаменитость на обложке — другой снимок И одежда другого цвета; правило и в своих промптах, и у генератора."""
+        from engine.publish import cover_prompts as cp
+
+        for role in ("analyze", "pick"):
+            text = cp.render({role: "мой промпт"}, role, язык="ru", надписи="", лист="")
+            self.assertIn("ДРУГОГО ЦВЕТА", text, f"правило отличий дописано к своему промпту {role}")
+        self.assertIn("DIFFERENT COLOR", cp.render({"generate": "свои правила"}, "generate"))
+        self.assertIn("different color", cp.REAL_PEOPLE_EN)
+        self.assertIn("слабее варианта, где цвет одежды другой", cp.render(None, "pick", лист=""))
+        self.assertIn("не общая палитра", cp.DIFFER_RU, "цветокоррекция остаётся как на образце")
+
     def test_own_prompt_and_selection(self) -> None:
         from engine.publish import cover_prompts as cp
 
@@ -622,6 +634,29 @@ class CoverPromptsTest(unittest.TestCase):
 
         self.assertIn("ИЗВЕСТНЫЕ РЕАЛЬНЫЕ ЛЮДИ", cp.render({"analyze": "мой разбор"}, "analyze", язык="ru"))
         self.assertIn("never censor", cp.render({"generate": "my rules {надписи}"}, "generate", надписи="x"))
+
+    def test_celebrity_by_video_context_stays_random_people_are_replaced(self) -> None:
+        """Ролик про конкретного узнаваемого человека (звезда, наркобарон…) — его лицо остаётся (другое фото);
+        случайные люди в ролике не про людей — внешность переделывается (07.12)."""
+        from engine.publish import cover_prompts as cp
+
+        seen = {}
+
+        def ask(llm, label, system, user, image):
+            seen["system"], seen["user"] = system, user
+            return {"prompt": "P" * 100, "text": [], "people": [{"name": "Пабло Эскобар", "where": "center"}]}
+
+        with mock.patch.object(cv, "_ask_image", ask):
+            a = cv.analyze_full(("k", "u", "m"), b"img", "ru", context="Название: Как жил Пабло Эскобар")
+        self.assertEqual(a["people"][0]["name"], "Пабло Эскобар")
+        self.assertIn("наркобарон", seen["system"])
+        self.assertIn("ДРУГОЙ фотографии", seen["system"])
+        self.assertIn("имени из названия достаточно", seen["system"], "имя берётся из названия ролика")
+        self.assertIn("СЛУЧАЙНЫЕ люди", seen["system"])
+        self.assertIn("насекомые", seen["system"])
+        self.assertIn("называй его по имени", seen["user"])
+        for prompts in (None, {"analyze": "мой разбор: все люди другие"}):
+            self.assertIn("ИЗВЕСТНЫЕ РЕАЛЬНЫЕ ЛЮДИ", cp.render(prompts, "analyze", язык="ru"))
 
     def test_runner_snapshot_uses_active_prompts(self) -> None:
         from server.runners import _cover_settings

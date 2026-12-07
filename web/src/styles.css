@@ -1977,9 +1977,10 @@ a.an-channel:hover { text-decoration: underline; }
 }
 .niche-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
 }
 .niche-head a {
   color: var(--text);
@@ -1988,6 +1989,11 @@ a.an-channel:hover { text-decoration: underline; }
   align-items: center;
   gap: 4px;
   min-width: 0;
+  max-width: 100%;
+}
+.niche-head > .row {
+  flex-wrap: wrap;
+  margin-left: auto;
 }
 .niche-head a:hover {
   color: var(--accent-text);

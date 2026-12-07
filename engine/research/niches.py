@@ -5,34 +5,46 @@
 2. YouTube API: средние и длинные ролики по запросам за последние полгода плюс отдельный проход по длинным за
    последний месяц, чтобы новинки не тонули за полугодовыми (Shorts отсекает сам YouTube).
 3. Каналы этих роликов → у самых перспективных — последние длинные ролики.
-4. Подходит небольшой канал, у которого просмотры стабильно и сильно перевешивают подписчиков:
+4. Подходит небольшой канал, который РАСТЁТ ПРЯМО СЕЙЧАС — по последним роликам, а не по давнему залёту:
    • подписчиков — не больше потолка из интерфейса (по умолчанию 10 тыс.; чуть выше — до +15% — ещё берём:
      10,5 или 11 тыс. при хороших просмотрах подходят, 20 тыс. — нет);
-   • и ЛИБО стабильно: медиана просмотров последних длинных роликов — от 30 тыс. и минимум в 3 раза больше
-     подписчиков, ЛИБО «стреляет»: среди длинных роликов за ~полгода минимум 2 залёта — от 50 тыс. просмотров
-     и в 10+ раз больше подписчиков (канал на 2,7 тыс. с роликами по 280 и 270 тыс. при медиане 26 тыс.).
+   • язык: названия роликов — на выбранном языке (или языках): сначала по названиям найденных роликов,
+     потом по последним; последнее слово за нейросетью (шаг 6);
+   • и ЛИБО стабильно: медиана последних 10 длинных роликов — от 30 тыс. и минимум в 3 раза больше подписчиков,
+     ЛИБО «стреляет»: среди последних 10 длинных (и не старше полугода) минимум 2 залёта — от 50 тыс. просмотров
+     и в 10+ раз больше подписчиков;
+   • и канал «жив»: среди 5 самых свежих длинных роликов — залёт, либо их медиана от 10 тыс. и вдвое больше
+     подписчиков, а последний длинный ролик вышел не позже 45 дней назад. Канал, у которого 20 роликов назад был
+     миллион, а сейчас по тысяче, или который бросил выкладывать, не подходит. Свежие ролики идут лучше
+     прежних (trend > 1) — выше в списке.
    Сложность формата не учитывается — формат пользователь оценивает сам.
-5. Порядок: главное — «жар» пяти сильнейших роликов (та же мерка, что у доноров: чем больше просмотров и чем
-   ближе к сегодня, тем выше, без границы по дате) и молодой канал; дальше — просмотры на подписчика,
-   стабильность, меньше роликов на канале.
+5. Порядок: сначала каналы «в волне» — ведутся активно последние месяцы (3+ длинных ролика за 90 дней) и их
+   свежие ролики идут прямо сейчас (2+ из 5 самых свежих); потом остальные подходящие. Дата создания канала и число
+   роликов не важны: 50 роликов, из которых последние 20 залетают, — тоже «в волне», как и канал на 14 роликах.
+   Внутри — «жар» пяти сильнейших роликов (та же мерка, что у доноров: чем больше просмотров и чем ближе
+   к сегодня, тем выше), просмотры на подписчика, ускорение (trend); небольшой плюс — недавний старт.
+6. Тематика и язык: нейросеть смотрит названия роликов лучших каналов и выкидывает каналы другой ниши и другого
+   языка — по образцу («похожие на канал») или по теме поиска.
 → до 15 каналов.
 
 «Похожие на канал» (find_similar): вместо ключевых слов — ссылка на канал-образец. Программа читает его (описание,
 ключевые слова, самые просматриваемые и свежие ролики), нейросеть выводит тему и язык аудитории и пишет запросы,
-плюс по названиям лучших роликов образца ищутся похожие ролики. Дальше — тот же конвейер и те же критерии (пункты 2–5);
+плюс по названиям лучших роликов образца ищутся похожие ролики. Дальше — тот же конвейер и те же критерии (пункты 2–6);
 сам образец из выдачи исключается. Пороги — в коде (константы ниже), в интерфейсе — язык и потолок подписчиков.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import statistics
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from engine.core.jsonish import json_dict
+from engine.core.langdetect import title_language
 from engine.core.cancel import CancelToken
 from engine.core.logutil import log
 from engine.publish.store import LOCK, read_json, write_json
@@ -51,31 +63,58 @@ MIN_MINUTES = 5.0  # короче — Shorts, не наш формат
 PRE_MIN_VIEWS = 15_000  # найденный ролик канала набрал хотя бы столько — иначе канал не разбираем
 DEEP_MAX = 100  # у скольких каналов смотреть последние ролики (2–3 единицы квоты на канал)
 UPLOADS_PAGE = 50  # последние загрузки канала — из них берутся длинные ролики
-RECENT = 15  # медиана — по стольким последним длинным роликам
+RECENT = 10  # медиана и залёты — по стольким последним длинным роликам (а не по всей истории канала)
+NEWEST = 5  # «жив прямо сейчас» — по стольким самым свежим длинным роликам
+ALIVE_VIEWS = 10_000  # медиана самых свежих — не меньше…
+ALIVE_RATIO = 2.0  # …и во столько раз больше подписчиков (иначе нужен залёт среди свежих)
+ACTIVE_DAYS = 45  # последний длинный ролик не старше стольких дней — канал выкладывает прямо сейчас
+GAP_DAYS = 180  # пауза в загрузках дольше — канал «начал выкладывать заново»
+NEWCOMER_DAYS = 365  # выкладывает не дольше года — «новичок» (небольшой плюс в рейтинге)
+WAVE_DAYS = 90  # «ведётся активно последние месяцы» — длинные ролики за последние столько дней…
+WAVE_VIDEOS = 3  # …хотя бы столько
+WAVE_STRONG = 2  # и среди 5 самых свежих — хотя бы столько роликов «идёт» (от 30 тыс. и в 3+ раза больше подписчиков, или залёт)
 STABLE_VIEWS = 30_000  # медиана просмотров последних длинных роликов — не меньше (десятки тысяч)
 HIT_VIEWS = 50_000  # «залёт»: длинный ролик набрал хотя бы столько…
 HIT_RATIO = 10.0  # …и в столько раз больше подписчиков
-MIN_HITS = 2  # столько залётов за ~полгода — канал «стреляет», даже если медиана скромная
+MIN_HITS = 2  # столько залётов среди последних RECENT роликов (и не старше полугода) — канал «стреляет»
+VERIFY_BATCH = 15  # столько каналов нейросеть проверяет за один вопрос
+VERIFY_MAX = 45  # сколько лучших каналов проверять на язык и тематику (дальше не нужно — набрали выдачу)
+ANY_OWN_QUERIES = 5  # «любой язык»: запросов на языке образца (3 названия лучших роликов + 2 от нейросети)
+ANY_QUERIES = 2  # «любой язык»: запросов на каждый язык (на всех 12 языках — иначе не хватит квоты)
+ANY_VERIFY_MAX = 75  # «любой язык»: проверяем больше каналов, чтобы набрать разные языки
 HEAT_TOP = 5  # «жар» канала — по стольким сильнейшим роликам
-YOUNG_DAYS = 180  # канал моложе — «новый растущий», выше в списке
 MAX_SUBS = 10_000  # потолок подписчиков по умолчанию (настраивается в интерфейсе)
 SUBS_SLACK = 0.15  # сверх потолка ещё берём столько (10 тыс. → до 11,5 тыс.)
 MIN_RATIO = 3.0  # медиана просмотров / подписчики — не меньше (просмотры сильно перевешивают)
 MIN_LONG = 3  # хотя бы столько длинных роликов — иначе «стабильно» не про него
 RESULTS = 15
 
+CACHE_FILE = "niche_cache.json"  # ответы нейросети и вердикты по каналам: повтор не тратит токены
+ASK_TTL = 12 * 3600  # запросы от нейросети живут как кэш поиска YouTube: тот же запрос — и поиск из кэша, без квоты
+VERDICT_TTL = 14 * 86400  # язык и тема канала для той же темы поиска меняются медленно
+CACHE_MAX = 800
+
+LANG_NAMES = {"ru": "русский", "en": "английский", "es": "испанский", "pt": "португальский", "de": "немецкий",
+              "fr": "французский", "it": "итальянский", "pl": "польский", "uk": "украинский", "tr": "турецкий",
+              "ro": "румынский", "nl": "нидерландский"}
 LANG_REGION = {"ru": "RU", "en": "US", "es": "ES", "pt": "BR", "de": "DE", "fr": "FR", "it": "IT", "pl": "PL",
                "tr": "TR", "uk": "UA", "ro": "RO", "nl": "NL"}
 
 
 @dataclass
 class Filters:
-    """Что настраивается из интерфейса: язык аудитории (регион — по языку) и потолок подписчиков
-    (0 — без потолка). Остальное — константы выше."""
+    """Что настраивается из интерфейса: язык (или несколько языков) аудитории (регион — по языку) и потолок
+    подписчиков (0 — без потолка). Остальное — константы выше."""
     language: str = "ru"
+    languages: list = field(default_factory=list)  # несколько языков сразу; пусто — один, language
     region: str = ""
     results: int = RESULTS
     max_subs: int = MAX_SUBS
+
+    @property
+    def langs(self) -> list[str]:
+        """Языки поиска: в выдачу идут только каналы на них (пусто — язык не проверяем)."""
+        return list(dict.fromkeys(self.languages or ([self.language] if self.language else [])))
 
     @property
     def subs_limit(self) -> int:
@@ -86,6 +125,10 @@ class Filters:
     def of(cls, raw: dict | None) -> Filters:
         f = cls()
         for k, v in (raw or {}).items():
+            if k == "languages":
+                items = v.split(",") if isinstance(v, str) else v if isinstance(v, (list, tuple)) else []
+                f.languages = list(dict.fromkeys(str(x).strip().lower() for x in items if str(x).strip().lower() in LANG_REGION))
+                continue
             if hasattr(f, k) and v not in (None, ""):
                 cur = getattr(f, k)
                 try:
@@ -96,6 +139,8 @@ class Filters:
                     pass
         f.results = max(1, min(30, f.results))
         f.max_subs = max(0, f.max_subs)
+        if f.languages:
+            f.language = f.languages[0]
         return f
 
 
@@ -127,6 +172,17 @@ class Found:
     per_week: float = 0.0
     avg_minutes: float = 0.0
     recent_titles: list[str] = field(default_factory=list)
+    titles: list[str] = field(default_factory=list)  # названия найденных поиском роликов (служебное — для языка)
+    audio: list[str] = field(default_factory=list)  # язык звука найденных роликов, как указал автор (служебное)
+    lang: str = ""  # язык названий — как его определила нейросеть при проверке
+    newest_median: int = 0  # медиана NEWEST самых свежих длинных роликов
+    newest_hit: bool = False  # среди них (и совсем свежих) есть залёт
+    last_days: int = 0  # сколько дней назад вышел последний длинный ролик
+    recent_videos: int = 0  # длинных роликов за последние WAVE_DAYS дней
+    newest_strong: int = 0  # из 5 самых свежих — сколько «идут» (медианные пороги или залёт)
+    trend: float = 0.0  # медиана 5 свежих / медиана 5 предыдущих: больше 1 — ролики набирают всё лучше (0 — не посчитать)
+    active_days: int = 0  # сколько дней выкладывает без больших пауз (по загрузкам канала)
+    complete: bool = False  # загрузки канала прочитаны целиком — active_days точный
     score: float = 0.0
     anomaly: bool = False
     uploads: str = ""  # плейлист «все ролики» канала (служебное)
@@ -137,12 +193,23 @@ class Found:
         return int((time.time() - self.created) / 86400) if self.created else 0
 
     @property
+    def newcomer(self) -> bool:
+        """Начал выкладывать недавно (дата создания канала не важна: старый канал мог молчать годами)."""
+        return self.complete and 0 < self.active_days <= NEWCOMER_DAYS
+
+    @property
+    def wave(self) -> bool:
+        """«В волне»: канал активно ведётся последние месяцы и его свежие ролики прямо сейчас идут. Число роликов
+        на канале значения не имеет: 50 роликов, из которых последние 20 залетают, — тоже здесь."""
+        return self.recent_videos >= WAVE_VIDEOS and self.newest_strong >= WAVE_STRONG
+
+    @property
     def ratio(self) -> float:
         return (self.recent_median or self.best_views) / max(1, self.subs)
 
     def as_dict(self) -> dict:
-        return {**{k: v for k, v in asdict(self).items() if k not in ("uploads", "hidden", "found_heat")},
-                "age_days": self.age_days,
+        return {**{k: v for k, v in asdict(self).items() if k not in ("uploads", "hidden", "found_heat", "titles", "audio")},
+                "age_days": self.age_days, "newcomer": self.newcomer, "wave": self.wave,
                 "ratio": round(self.ratio, 1),
                 "url": f"https://www.youtube.com/channel/{self.id}",
                 "best_url": f"https://www.youtube.com/watch?v={self.best_id}" if self.best_id else ""}
@@ -244,12 +311,57 @@ _QUERIES = """Ты аналитик YouTube. По ключевым словам 
 ролики на YouTube: короткие (2–5 слов), разные по смыслу, строго на языке аудитории (если ключевые слова на другом
 языке — переведи по смыслу). Ответ — только JSON: {"queries": ["…", "…"]}"""
 
+def _cache_on() -> bool:
+    from engine.slides import youtube_cache
+
+    return not youtube_cache._off()  # тесты отключают кэши одним флагом
+
+
+def _cache_get(key: str, ttl: float):
+    if not _cache_on():
+        return None
+    rec = (read_json(CACHE_FILE, {}) or {}).get(key)
+    if isinstance(rec, dict) and time.time() - float(rec.get("at") or 0) <= ttl:
+        return rec.get("v")
+    return None
+
+
+def _cache_put(entries: dict[str, Any]) -> None:
+    if not _cache_on() or not entries:
+        return
+    with LOCK:
+        data = read_json(CACHE_FILE, {})
+        data = data if isinstance(data, dict) else {}
+        now = time.time()
+        data.update({k: {"at": now, "v": v} for k, v in entries.items()})
+        live = {k: v for k, v in data.items() if isinstance(v, dict) and now - float(v.get("at") or 0) <= VERDICT_TTL}
+        keep = sorted(live.items(), key=lambda kv: -float(kv[1].get("at") or 0))[:CACHE_MAX]
+        write_json(CACHE_FILE, dict(keep))
+
+
+def cached_ask(system: str, user: str, llm, cancel, label: str) -> str:
+    """Вопрос нейросети с кэшем на ASK_TTL: тот же вопрос (то же описание канала/ключевые слова/языки) — тот же
+    ответ без токенов. Заодно запросы поиска не «плывут» от запуска к запуску, и повторный поиск берётся из кэша
+    YouTube без квоты. В кэш попадают только ответы с настоящим JSON."""
+    from engine.publish.polls import ask
+
+    key = "ask:" + hashlib.sha1(f"{label}\x00{system}\x00{user}".encode()).hexdigest()
+    hit = _cache_get(key, ASK_TTL)
+    if isinstance(hit, str):
+        return hit
+    raw = ask(system, user, llm, cancel, label)
+    if json_dict(raw):
+        _cache_put({key: raw})
+    return raw
+
+
 def _json(raw: str | None, key: str) -> list:
     val = json_dict(raw).get(key)
     return val if isinstance(val, list) else []
 
 
-def queries_for(keywords: list[str], language: str, llm, cancel, notes: list[str] | None = None) -> list[str]:
+def queries_for(keywords: list[str], language: str, llm, cancel, notes: list[str] | None = None,
+                limit: int = MAX_QUERIES) -> list[str]:
     """Поисковые запросы: ключевые слова пользователя + похожие от нейросети, если слов мало.
     Язык аудитории не русский — запросы целиком от нейросети на этом языке (русские слова там ничего не найдут).
     notes — сюда пишется предупреждение, если перевести слова не удалось (искали по словам как есть)."""
@@ -257,11 +369,9 @@ def queries_for(keywords: list[str], language: str, llm, cancel, notes: list[str
     foreign = (language or "ru") not in ("ru", "uk")
     out = [] if foreign else list(words)
     if words and (foreign or len(out) < 5):
-        from engine.publish.polls import ask
-
         try:
-            raw = ask(_QUERIES, f"Ключевые слова: {'; '.join(words)}\nЯзык аудитории: {language or 'ru'}\n"
-                                f"Нужно запросов: {max(6, len(words))}", llm, cancel, "niche_queries")
+            raw = cached_ask(_QUERIES, f"Ключевые слова: {'; '.join(words)}\nЯзык аудитории: {language or 'ru'}\n"
+                                       f"Нужно запросов: {max(6, len(words))}", llm, cancel, "niche_queries")
             out += [str(q).strip() for q in _json(raw, "queries") if str(q).strip()]
         except Exception as exc:
             if cancel is not None:
@@ -273,7 +383,12 @@ def queries_for(keywords: list[str], language: str, llm, cancel, notes: list[str
                          "Впиши слова на этом языке или подключи нейросеть (Настройки → LLM).")
     if not out:
         out = words
-    return list(dict.fromkeys(out))[:MAX_QUERIES]
+    return list(dict.fromkeys(out))[:limit]
+
+
+def per_language_limit(n_langs: int) -> int:
+    """Сколько запросов на язык: общий бюджет квоты (MAX_QUERIES запросов) делится между языками, но не меньше 3."""
+    return MAX_QUERIES if n_langs <= 1 else max(3, MAX_QUERIES // n_langs)
 
 
 # ---------- 2–5. YouTube API ----------
@@ -360,6 +475,10 @@ def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
         if v["ts"]:
             c.found_heat = max(c.found_heat, heat(v["views"], v["ts"], now.timestamp()))
         c.queries = sorted(set(c.queries) | set(v["queries"]))
+        if v["title"] and len(c.titles) < 6:
+            c.titles.append(v["title"])
+        if v.get("audio"):
+            c.audio.append(v["audio"])
         if v["views"] > c.best_views:
             c.best_id, c.best_title, c.best_views = v["id"], v["title"], v["views"]
     from engine.rewrite.channels import _iso_time
@@ -380,6 +499,29 @@ def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
     return channels, videos
 
 
+# близкие языки, которые счёт по словам путает: тут «не тот язык» без нейросети не объявляем
+_CONFUSABLE = {frozenset(p) for p in (("es", "pt"), ("es", "it"), ("pt", "it"), ("ro", "it"), ("es", "fr"), ("pt", "fr"),
+                                      ("it", "fr"), ("de", "nl"))}
+
+
+def language_mismatch(c: Found, langs: list[str]) -> bool:
+    """Канал уверенно НЕ на выбранных языках. Язык по названиям роликов (последним, если разобраны, и найденным),
+    потом по языку звука, который указал автор; ничего не ясно — не отсеиваем (дальше решит нейросеть).
+    Язык поиска не из наших (нечем проверять) — не отсеиваем."""
+    if not langs or any(code not in LANG_REGION for code in langs):
+        return False
+    allowed = set(langs)
+    if c.lang:
+        return c.lang not in allowed
+    guess = title_language(" . ".join(dict.fromkeys([*c.recent_titles, *c.titles])))
+    if guess:
+        if guess in allowed or any(frozenset((guess, a)) in _CONFUSABLE for a in allowed):
+            return False
+        return True
+    tags = {a.split("-")[0] for a in c.audio if a}
+    return bool(tags) and not (tags & allowed)
+
+
 def prefilter(c: Found, f: Filters | None = None) -> list[str]:
     """Дешёвый отсев по найденным роликам — до разбора последних роликов канала."""
     if c.title == "":
@@ -389,6 +531,8 @@ def prefilter(c: Found, f: Filters | None = None) -> list[str]:
     limit = (f or Filters()).subs_limit
     if limit and c.subs > limit:
         return ["big"]  # уже крупный канал — конкурентов на нём не найти
+    if f is not None and language_mismatch(c, f.langs):
+        return ["wrong_lang"]  # язык не тот, который искали
     if c.best_views < PRE_MIN_VIEWS:
         return ["small_views"]
     if c.best_views < c.subs:
@@ -404,6 +548,10 @@ def rejects(c: Found, f: Filters | None = None) -> list[str]:
     if c.recent_count < MIN_LONG:
         out.append("few_long")
     if steady(c) or c.hit_count >= MIN_HITS:
+        if c.recent_count >= MIN_LONG and not alive(c):
+            out.append("stale")  # когда-то залетало, а сейчас свежие ролики не идут
+        if c.recent_count >= MIN_LONG and c.last_days > ACTIVE_DAYS:
+            out.append("inactive")  # растёт «прямо сейчас» — значит, выкладывает сейчас, а не бросил
         return out
     if c.recent_median < STABLE_VIEWS:
         out.append("unstable")
@@ -413,8 +561,14 @@ def rejects(c: Found, f: Filters | None = None) -> list[str]:
 
 
 def steady(c: Found) -> bool:
-    """Стабильно сильные просмотры: медиана от 30 тыс. и в 3+ раза больше подписчиков."""
+    """Стабильно сильные просмотры: медиана последних RECENT роликов от 30 тыс. и в 3+ раза больше подписчиков."""
     return c.recent_median >= STABLE_VIEWS and c.recent_median >= MIN_RATIO * max(1, c.subs)
+
+
+def alive(c: Found) -> bool:
+    """Растёт прямо сейчас: среди самых свежих роликов есть залёт или они в целом идут (медиана от 10 тыс.
+    и вдвое больше подписчиков)."""
+    return c.newest_hit or (c.newest_median >= ALIVE_VIEWS and c.newest_median >= ALIVE_RATIO * max(1, c.subs))
 
 
 def is_hit(views: int, subs: int) -> bool:
@@ -426,13 +580,15 @@ def passes(c: Found, f: Filters | None = None) -> bool:
 
 
 def deepen(api, c: Found, f: Filters | None = None) -> None:
-    """Последние длинные ролики канала: «жар», медиана просмотров, залёты, частота, длительность."""
+    """Последние длинные ролики канала: «жар», медиана просмотров, залёты, частота, длительность — и растёт ли канал
+    прямо сейчас (по свежим роликам), и давно ли он выкладывает (по загрузкам, а не по дате создания канала)."""
     from engine.rewrite.channels import _iso_duration, _iso_time, heat
 
     if not c.uploads:
         return
     data = api.get("playlistItems", {"part": "contentDetails", "playlistId": c.uploads, "maxResults": UPLOADS_PAGE})
     ids = [i["contentDetails"]["videoId"] for i in data.get("items") or [] if (i.get("contentDetails") or {}).get("videoId")]
+    c.complete = not data.get("nextPageToken")  # все загрузки уместились в одну страницу — старт выкладывания виден точно
     rows = []
     for batch in _chunks(ids):
         data = api.get("videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(batch)})
@@ -447,15 +603,35 @@ def deepen(api, c: Found, f: Filters | None = None) -> None:
     if hot:
         c.heat = int(sum(h for h, _v, _t in hot[:HEAT_TOP]))
         c.hot_views, c.hot_days = hot[0][1], max(0, int((now - hot[0][2]) / 86400))
+    # когда канал начал выкладывать: идём от свежего ролика назад до паузы дольше GAP_DAYS (любые загрузки, и Shorts)
+    stamps = sorted((r[1] for r in rows if r[1]), reverse=True)
+    if stamps:
+        start = stamps[0]
+        for t in stamps[1:]:
+            if start - t > GAP_DAYS * 86400:
+                break
+            start = t
+        c.active_days = max(1, int((now - start) / 86400))
     # Shorts не считаем; свежие (меньше 3 дней) ещё не набрали — в медиану не берём
     fresh = now - 3 * 86400
-    all_long = sorted((r for r in rows if r[2] >= MIN_MINUTES and (not r[1] or r[1] < fresh)), key=lambda r: -r[1])
+    newest_first = sorted((r for r in rows if r[2] >= MIN_MINUTES), key=lambda r: -r[1])  # со свежими: залёт за день виден
+    all_long = [r for r in newest_first if not r[1] or r[1] < fresh]
     long_ = all_long[:RECENT]
     if not long_:
         return
-    half_year = [r for r in all_long if not r[1] or now - r[1] <= WINDOW_DAYS * 86400]  # залёты — только свежие полгода
-    c.hit_count = sum(1 for r in half_year if is_hit(r[0], c.subs))
-    c.top_views = max((r[0] for r in half_year), default=0)
+    # залёты — только среди последних RECENT роликов и не старше полугода: давний залёт «20 роликов назад» не в счёт
+    window = [r for r in newest_first[:RECENT] if not r[1] or now - r[1] <= WINDOW_DAYS * 86400]
+    c.hit_count = sum(1 for r in window if is_hit(r[0], c.subs))
+    c.top_views = max((r[0] for r in window), default=0)
+    c.newest_hit = any(is_hit(r[0], c.subs) for r in newest_first[:NEWEST])
+    c.newest_median = int(statistics.median(r[0] for r in all_long[:NEWEST]))
+    c.recent_videos = sum(1 for r in newest_first if r[1] and now - r[1] <= WAVE_DAYS * 86400)
+    bar = max(STABLE_VIEWS, MIN_RATIO * max(1, c.subs))
+    c.newest_strong = sum(1 for r in newest_first[:NEWEST] if r[0] >= bar or is_hit(r[0], c.subs))
+    c.last_days = max(0, int((now - next((r[1] for r in newest_first if r[1]), now)) / 86400))
+    before = [r[0] for r in all_long[NEWEST:RECENT]]
+    if len(before) >= 3 and statistics.median(before) > 0:
+        c.trend = round(c.newest_median / statistics.median(before), 2)
     views = [r[0] for r in long_]
     c.recent_count = len(views)
     c.recent_avg, c.recent_median = int(statistics.mean(views)), int(statistics.median(views))
@@ -469,13 +645,23 @@ def deepen(api, c: Found, f: Filters | None = None) -> None:
 
 
 def score(c: Found, f: Filters | None = None) -> float:
-    """Выше — у кого ролики набрали больше и недавнее (heat) и канал моложе; дальше — просмотры на подписчика,
-    стабильность и меньше роликов на канале."""
+    """Выше — у кого ролики набрали больше и недавнее (heat); дальше — просмотры на подписчика, свежие ролики,
+    стабильность. Число роликов на канале почти не влияет (небольшой плюс малым каналам); «новичок» — небольшой
+    плюс. Главный приоритет в выдаче — «в волне» (Found.wave) — стоит в rank_key."""
     reach = max(c.recent_median, c.top_views // 3)  # «стреляющий» канал — по его залётам, не только по медиане
-    fresh = 8 * math.log10(1 + c.heat) + (1.0 if 0 < c.age_days <= YOUNG_DAYS else 0)
-    return round(fresh + math.log10(1 + reach / max(1, c.subs)) + c.hit_share
+    fresh = 8 * math.log10(1 + c.heat)
+    pace = math.log10(min(3.0, max(0.33, c.trend))) if c.trend else 0.0  # свежие ролики идут лучше прежних — выше
+    return round(fresh + math.log10(1 + reach / max(1, c.subs)) + 0.5 * math.log10(1 + c.newest_median / max(1, c.subs))
+                 + pace
+                 + c.hit_share
                  + 0.15 * min(c.hit_count, 6)
-                 - 0.5 * math.log10(1 + c.videos / 50) + 0.1 * min(c.hits, 5), 3)
+                 - 0.15 * math.log10(1 + c.videos / 50) + (0.5 if c.newcomer else 0) + 0.1 * min(c.hits, 5), 3)
+
+
+def rank_key(c: Found) -> tuple:
+    """Порядок выдачи: сначала каналы «в волне» (активны последние месяцы, свежие ролики идут сейчас) — любого
+    размера и возраста; потом остальные подходящие. Внутри — по score."""
+    return (not c.wave, -c.score)
 
 
 def find(niche: str, keywords: list[str], f: Filters, keys: list[str], llm: tuple[str, str, str] | None, *,
@@ -485,26 +671,166 @@ def find(niche: str, keywords: list[str], f: Filters, keys: list[str], llm: tupl
     if not keys:
         raise ValueError("нужен ключ YouTube Data API (Настройки → YouTube)")
     notes: list[str] = []
-    queries = queries_for(keywords or [niche], f.language, llm, cancel, notes)
-    if not queries:
+    langs = f.langs or [f.language]
+    by_lang = {code: queries_for(keywords or [niche], code, llm, cancel, notes, per_language_limit(len(langs)))
+               for code in langs}
+    if not any(by_lang.values()):
         raise ValueError("впиши ключевые слова или выбери нишу")
-    label = niche.strip() or queries[0]
-    return _search_and_rank(label, list(keywords), queries, f, keys, extra={"notes": notes} if notes else None,
-                            cancel=cancel, progress=progress)
+    label = niche.strip() or next(q for qs in by_lang.values() for q in qs)
+    topic = f"{label}; ключевые слова: {', '.join(keywords or [niche])}"
+    return _search_and_rank(label, list(keywords), by_lang, f, keys, extra={"notes": notes} if notes else None,
+                            topic=topic, llm=llm, cancel=cancel, progress=progress)
 
 
-def _search_and_rank(label: str, keywords: list[str], queries: list[str], f: Filters, keys: list[str], *,
-                     exclude: frozenset[str] = frozenset(), extra: dict | None = None,
-                     cancel: CancelToken | None = None, progress=None) -> dict[str, Any]:
-    """Общий конвейер: запросы → ролики → каналы → отсев по критериям → рейтинг → история.
-    exclude — каналы, которых в выдаче быть не должно (образец в «похожих»)."""
+def search_languages(api, by_lang: dict[str, list[str]], f: Filters, *, cancel: CancelToken | None = None,
+                     progress=None) -> tuple[dict[str, Found], dict[str, dict]]:
+    """Поиск по каждому языку своими запросами (relevanceLanguage и регион — языка) → общий набор каналов и роликов."""
+    channels: dict[str, Found] = {}
+    videos: dict[str, dict] = {}
+    langs = [code for code, qs in by_lang.items() if qs]
+    for n, code in enumerate(langs):
+        fl = replace(f, language=code, languages=[code] if code else [], region=f.region if len(langs) == 1 else "")
+        part = (lambda p, m, n=n: progress((n + p) / len(langs), m)) if progress else None
+        found, vids = search(api, by_lang[code], fl, cancel=cancel, progress=part)
+        for cid, c in found.items():
+            old = channels.get(cid)
+            if old is None:
+                channels[cid] = c
+                continue
+            old.hits += c.hits
+            old.queries = sorted(set(old.queries) | set(c.queries))
+            old.titles = [*old.titles, *c.titles][:10]
+            old.audio += c.audio
+            old.found_heat = max(old.found_heat, c.found_heat)
+        videos.update(vids)
+    return channels, videos
+
+
+def guess_language(c: Found) -> str:
+    """Язык канала для подписи: от нейросети, иначе по названиям роликов, иначе по языку звука."""
+    if c.lang:
+        return c.lang
+    guess = title_language(" . ".join(dict.fromkeys([*c.recent_titles, *c.titles])))
+    if guess:
+        return guess
+    tags = [a.split("-")[0] for a in c.audio if a]
+    return max(set(tags), key=tags.count) if tags else ""
+
+
+def spread_languages(chs: list[Found], n: int) -> list[Found]:
+    """n каналов в порядке выдачи, но не больше трети от каждого языка — чтобы один язык не занял весь список.
+    Языков мало и мест остались — добираем лучшими из оставшихся."""
+    cap = max(2, math.ceil(n / 3))
+    count: dict[str, int] = {}
+    chosen: list[Found] = []
+    for c in chs:
+        if len(chosen) >= n:
+            break
+        if count.get(c.lang, 0) < cap:
+            count[c.lang] = count.get(c.lang, 0) + 1
+            chosen.append(c)
+    for c in chs:
+        if len(chosen) >= n:
+            break
+        if c not in chosen:
+            chosen.append(c)
+    return [c for c in chs if c in chosen]
+
+
+_VERIFY = """Ты отбираешь каналы YouTube для конкурентного анализа: нужны каналы той же ниши, что образец.
+ОБРАЗЕЦ: {topic}
+Нужный язык названий роликов: {langs}.
+Дан список каналов: номер, название и названия их последних роликов.
+Для КАЖДОГО канала определи:
+- lang — язык названий роликов канала, двухбуквенный код (ru, uk, en, es, pt, de, fr, it, pl, tr, ro, nl; другой язык — его код);
+- on_topic — true, если канал в целом снимает ту же тему и для той же аудитории, что образец. Другой формат и
+  соседние подниши допустимы (образец — судьбы звёзд, канал — личная жизнь и тайны звёзд: подходит). Канал про
+  другую область (игры, новости, политика, обучение, спорт, музыка, обзоры товаров и т.п.) — false, даже если
+  один-два ролика случайно пересекаются с темой образца.
+Ответ — только JSON: {"channels": [{"n": 1, "lang": "pl", "on_topic": true}]}"""
+
+
+def verify(ranked: list[Found], topic: str, langs: list[str], llm, cancel, want: int,
+           dropped: dict[str, int], notes: list[str], limit: int = VERIFY_MAX) -> list[Found]:
+    """Лучшие по порядку выдачи каналы → проверка нейросетью: язык названий и тема (та же ниша, что у образца).
+    Идём пачками, пока не наберём want подходящих; не ответила — остаются каналы, прошедшие локальные проверки."""
+    from engine.publish.polls import ask
+
+    kept: list[Found] = []
+    wrong: list[str] = []
+    failed = False
+    names = ", ".join(LANG_NAMES.get(code, code) for code in langs) if langs else "любой"
+    prompt = _VERIFY.replace("{topic}", topic or "—").replace("{langs}", names if len(langs) < 6 else
+                                                               "любой из: " + names)
+    tkey = hashlib.sha1(f"{topic}|{names}".encode()).hexdigest()[:12]  # вердикт — для этой темы и этих языков
+    for k in range(0, min(len(ranked), limit), VERIFY_BATCH):
+        if len(kept) >= want:
+            break
+        batch = ranked[k:k + VERIFY_BATCH]
+        verdict: dict[int, dict] = {}
+        todo: list[tuple[int, Found]] = []  # кого ещё не проверяли: уже проверенных для этой темы не спрашиваем
+        for n, c in enumerate(batch, 1):
+            old = _cache_get(f"v:{tkey}:{c.id}", VERDICT_TTL)
+            if isinstance(old, dict):
+                verdict[n] = old
+            else:
+                todo.append((n, c))
+        if todo and not failed:
+            listing = "\n\n".join(f"{i}. {c.title}\n" + "\n".join(f"   - {t}" for t in (c.recent_titles or c.titles)[:6])
+                                   for i, (_n, c) in enumerate(todo, 1))
+            for attempt in range(2):
+                try:
+                    data = json_dict(ask(prompt, listing, llm, cancel, "niche_verify"))
+                    fresh: dict[str, Any] = {}
+                    for row in data.get("channels") or []:
+                        i = int(row.get("n") or 0) if isinstance(row, dict) else 0
+                        if 1 <= i <= len(todo):
+                            n, c = todo[i - 1]
+                            verdict[n] = {"lang": str(row.get("lang") or "").strip().lower()[:2],
+                                          "on_topic": row.get("on_topic")}
+                            fresh[f"v:{tkey}:{c.id}"] = verdict[n]
+                    _cache_put(fresh)
+                    break
+                except Exception as exc:
+                    if cancel is not None:
+                        cancel.check()
+                    if attempt:
+                        failed = True
+                        log(f"Ниши: нейросеть не проверила пачку каналов ({str(exc)[:120]})")
+        for n, c in enumerate(batch, 1):
+            row = verdict.get(n) or {}
+            c.lang = str(row.get("lang") or "").strip().lower()[:2]
+            if c.lang and language_mismatch(c, langs):
+                dropped["wrong_lang"] = dropped.get("wrong_lang", 0) + 1
+                wrong.append(c.title)
+            elif row.get("on_topic") is False:
+                dropped["off_topic"] = dropped.get("off_topic", 0) + 1
+            else:
+                kept.append(c)
+    if failed:
+        notes.append("Нейросеть не проверила язык и тему части каналов — в выдаче могут быть каналы из соседних ниш. "
+                     "Проверь Codex или ключ LLM (Настройки).")
+    if wrong:
+        log(f"Ниши: не тот язык по оценке нейросети — {', '.join(wrong[:8])}")
+    return kept
+
+
+def _search_and_rank(label: str, keywords: list[str], by_lang: dict[str, list[str]], f: Filters, keys: list[str], *,
+                     exclude: frozenset[str] = frozenset(), extra: dict | None = None, topic: str = "", llm=None,
+                     spread: bool = False, cancel: CancelToken | None = None, progress=None) -> dict[str, Any]:
+    """Общий конвейер: запросы → ролики → каналы → отсев по критериям → рейтинг → проверка языка и темы → история.
+    exclude — каналы, которых в выдаче быть не должно (образец в «похожих»); by_lang — запросы по языкам;
+    spread — каналы на многих языках: в выдаче языки вперемешку, у каждого канала подпись языка."""
     from engine.rewrite.channels import _Api
 
-    log(f"Ниши: «{label}» — запросы: {', '.join(queries)}")
+    queries = list(dict.fromkeys(q for qs in by_lang.values() for q in qs))
+    log(f"Ниши: «{label}» — языки {', '.join(f.langs) or 'любые'}, запросы: {', '.join(queries)}")
     api = _Api(keys)
     dropped: dict[str, int] = {}
+    notes: list[str] = list((extra or {}).get("notes") or [])
     try:
-        channels, videos = search(api, queries, f, cancel=cancel, progress=progress)
+        channels, videos = search_languages(api, by_lang, f, cancel=cancel,
+                                            progress=(lambda p, m: progress(0.05 + 0.4 * p, m)) if progress else None)
         for cid in exclude:
             channels.pop(cid, None)
         dropped["short"] = sum(1 for v in videos.values() if v["minutes"] < MIN_MINUTES)
@@ -515,9 +841,9 @@ def _search_and_rank(label: str, keywords: list[str], queries: list[str], f: Fil
                 dropped[why[0]] = dropped.get(why[0], 0) + 1
             else:
                 cands.append(c)
-        # самые перспективные — первыми: много просмотров найденного ролика на подписчика
+        # самые перспективные — первыми: много просмотров найденного ролика на подписчика, меньше роликов на канале
         cands.sort(key=lambda c: -(math.log10(1 + c.found_heat) + math.log10(1 + c.best_views)
-                                   + math.log10(1 + c.best_views / max(1, c.subs))))
+                                   + math.log10(1 + c.best_views / max(1, c.subs)) - 0.15 * math.log10(1 + c.videos / 50)))
         dropped["not_checked"] = max(0, len(cands) - DEEP_MAX)
         deep = cands[:DEEP_MAX]
         for n, c in enumerate(deep, 1):
@@ -530,6 +856,7 @@ def _search_and_rank(label: str, keywords: list[str], queries: list[str], f: Fil
             except Exception as exc:
                 log(f"Ниши: последние ролики «{c.title}» не получены ({str(exc)[:120]})")
     finally:
+        spent, from_cache = getattr(api, "units", 0), getattr(api, "cached", 0)
         api.close()
     good = []
     for c in deep:
@@ -538,19 +865,26 @@ def _search_and_rank(label: str, keywords: list[str], queries: list[str], f: Fil
             dropped[k] = dropped.get(k, 0) + 1
         if not why:
             good.append(c)
-    dropped = {k: n for k, n in dropped.items() if n}
-    log(f"Ниши: роликов {len(videos)}, каналов {len(channels)}, разобрано {len(deep)}, подошли {len(good)}, "
-        f"отсеяно {dropped}")
     for c in good:
         # в 10+ раз больше подписчиков стабильно, или ролик-миллионник
         c.anomaly = c.recent_median >= 10 * max(1, c.subs) or c.top_views >= 1_000_000
         c.score = score(c, f)
-    good.sort(key=lambda c: -c.score)
-    top = good[:f.results]
+    good.sort(key=rank_key)
+    if progress:
+        progress(0.85, "Проверяю язык и тему каналов…")
+    kept = verify(good, topic, f.langs, llm, cancel, f.results * 2 if spread else f.results, dropped, notes,
+                  ANY_VERIFY_MAX if spread else VERIFY_MAX)
+    for c in kept:
+        c.lang = guess_language(c)  # у каждого канала в выдаче подписан язык
+    top = spread_languages(kept, f.results) if spread else kept[:f.results]
+    dropped = {k: n for k, n in dropped.items() if n}
+    log(f"Ниши: роликов {len(videos)}, каналов {len(channels)}, разобрано {len(deep)}, подошли {len(good)}, "
+        f"в выдаче {len(top)}, отсеяно {dropped}")
+    out_extra = {**(extra or {}), **({"notes": notes} if notes else {})}
     result = {"id": f"{time.time():.6f}", "niche": label, "keywords": list(keywords), "queries": queries,
-              "filters": asdict(f), "at": time.time(), **(extra or {}),
+              "filters": asdict(f), "at": time.time(), **out_extra,
               "stats": {"videos": len(videos), "channels": len(channels), "checked": len(deep), "passed": len(good),
-                        "dropped": dropped},
+                        "dropped": dropped, "quota": spent, "cached_searches": from_cache},
               "channels": [c.as_dict() for c in top]}
     save(result)
     return result
@@ -644,8 +978,8 @@ class SimilarLanguageError(SimilarError):
 
 
 def similar_queries(channel: dict, videos: list[dict], language: str, llm, cancel,
-                    forced: str = "") -> tuple[list[str], str, str]:
-    """→ (запросы, тема, язык аудитории образца). Нейросеть выводит тему/язык и пишет запросы; плюс названия лучших
+                    forced: str = "", limit: int = MAX_QUERIES) -> tuple[list[str], str, str]:
+    """→ (запросы, тема, язык аудитории образца; пусто — не определён). Нейросеть выводит тему/язык и пишет запросы; плюс названия лучших
     роликов образца — по ним YouTube сам находит ролики на то же. Нейросети нет — только названия и ключевые слова.
     forced — язык поиска, который выбрал человек: запросы и названия-образцы только на нём (а не на языке образца)."""
     sn = channel.get("snippet") or {}
@@ -657,11 +991,9 @@ def similar_queries(channel: dict, videos: list[dict], language: str, llm, cance
     by_title = [v["title"] for v in top if v["title"]][:TITLE_QUERIES]
     if titles or sn.get("description"):
         try:
-            from engine.publish.polls import ask
-
             target = f"поиска «{forced}» (задан человеком)" if forced else "аудитории"
             marked = [f"- {t}" + (" [лучшие]" if t in by_title else "") for t in titles]
-            raw = ask(_SIMILAR.replace("{n}", "6").replace("{target}", target),
+            raw = cached_ask(_SIMILAR.replace("{n}", "6").replace("{target}", target),
                       f"Канал: {sn.get('title') or ''}\nОписание: {(sn.get('description') or '')[:600]}\n"
                       f"Ключевые слова канала: {keywords[:300]}\nЗаписанный язык канала: {sn.get('defaultLanguage') or '—'}\n"
                       + (f"Язык поиска (ЗАДАН): {forced}\n" if forced else "")
@@ -692,14 +1024,46 @@ def similar_queries(channel: dict, videos: list[dict], language: str, llm, cance
     # язык поиска другой — берём их перевод (оригиналы дали бы выдачу на языке образца)
     if foreign:
         by_title = translated
-    room = max(0, MAX_QUERIES - len(by_title))
-    return list(dict.fromkeys([*queries[:room], *by_title]))[:MAX_QUERIES], topic, lang or language
+    room = max(0, limit - len(by_title))
+    # язык образца: нейросеть → по названиям его роликов (без нейросети тоже) → язык, который указал автор канала
+    lang = lang or title_language(" . ".join(titles)) or own
+    return list(dict.fromkeys([*queries[:room], *by_title]))[:limit], topic, lang
+
+
+_SIMILAR_MULTI = """Ты аналитик YouTube. Дан канал-образец (описание, ключевые слова, названия роликов). Нужно найти
+ПОХОЖИЕ каналы на РАЗНЫХ языках: та же тема и подача, та же аудитория.
+Для КАЖДОГО языка из списка напиши {n} коротких (2–5 слов) поисковых запроса, которыми зритель такого канала ищет
+ролики на YouTube, СТРОГО на этом языке, так, как пишут носители (не дословный перевод; учитывай местные имена и
+реалии: звёзды и герои — местные для этой страны, если тема про них), разные по смыслу. Не называй сам канал.
+Ответ — только JSON: {"queries": {"en": ["…", "…"], "it": ["…", "…"]}}"""
+
+
+def multi_queries(channel: dict, videos: list[dict], langs: list[str], llm, cancel,
+                  limit: int = ANY_QUERIES) -> dict[str, list[str]]:
+    """Запросы на всех языках из langs одним вопросом нейросети → {язык: [запросы]}."""
+    from engine.research.competition import _sample_text
+
+    names = ", ".join(f"{c} ({LANG_NAMES.get(c, c)})" for c in langs)
+    raw = cached_ask(_SIMILAR_MULTI.replace("{n}", str(limit)), f"{_sample_text(channel, videos)}\nЯзыки: {names}",
+              llm, cancel, "niche_similar")
+    qmap = json_dict(raw).get("queries")
+    qmap = qmap if isinstance(qmap, dict) else {}
+    out = {}
+    for code in langs:
+        qs = list(dict.fromkeys(str(q).strip() for q in qmap.get(code) or [] if str(q).strip()))[:limit]
+        if qs:
+            out[code] = qs
+    return out
 
 
 def find_similar(url: str, f: Filters, keys: list[str], llm: tuple[str, str, str] | None, *,
-                 auto_language: bool = True, cancel: CancelToken | None = None, progress=None) -> dict[str, Any]:
+                 auto_language: bool = True, all_languages: bool = False,
+                 cancel: CancelToken | None = None, progress=None) -> dict[str, Any]:
     """Каналы, похожие на образец по ссылке, с теми же критериями, что у поиска по нише.
-    auto_language — язык аудитории берём у образца (нейросеть выводит его по названиям), иначе — из Filters."""
+    auto_language — язык аудитории берём у образца (нейросеть выводит его по названиям), иначе — из Filters
+    (один язык или несколько: запросы пишутся на каждом, в выдаче — каналы только на выбранных).
+    all_languages — «любой язык»: свой язык образца и все остальные из списка поиска; у каждого канала в выдаче
+    подписан его язык, языки перемешаны."""
     from engine.rewrite.channels import _Api
 
     if not keys:
@@ -717,19 +1081,62 @@ def find_similar(url: str, f: Filters, keys: list[str], llm: tuple[str, str, str
         raise SimilarError("У канала нет длинных роликов (от 5 минут) — по чему искать похожие, непонятно")
     if progress:
         progress(0.04, "Определяю тему и язык образца…")
-    queries, topic, lang = similar_queries(channel, videos, f.language, llm, cancel,
-                                           forced="" if auto_language else f.language)
-    if auto_language and lang in LANG_REGION:
-        f = Filters.of({**asdict(f), "language": lang, "region": ""})
-    if not queries:
+    notes: list[str] = []
+    topic = ""
+    if all_languages:
+        queries, topic, lang = similar_queries(channel, videos, f.language, llm, cancel, limit=ANY_OWN_QUERIES)
+        own = lang if lang in LANG_REGION else ""
+        by_lang = {own: queries}
+        try:
+            by_lang.update(multi_queries(channel, videos, [c for c in LANG_REGION if c != own], llm, cancel))
+        except Exception as exc:
+            if cancel is not None:
+                cancel.check()
+            log(f"Ниши: запросы на других языках не получены ({str(exc)[:120]})")
+            notes.append("Нейросеть не составила запросы на других языках — искал только на языке образца "
+                         "(Настройки → LLM).")
+        codes = [c for c in by_lang if c]
+        f = replace(f, language=own or (codes[0] if codes else ""), languages=codes, region="")
+    elif auto_language:
+        queries, topic, lang = similar_queries(channel, videos, f.language, llm, cancel)
+        if lang in LANG_REGION:
+            f = Filters.of({**asdict(f), "language": lang, "languages": [lang], "region": ""})
+        else:  # язык не определился или не из наших — каналы на нём не проверить, ищем без проверки языка
+            f = replace(f, language=lang, languages=[], region="")
+            notes.append("Язык образца определить не удалось — язык найденных каналов не проверялся."
+                         if not lang else f"Язык образца «{lang}» не из списка поиска — язык найденных каналов не проверялся.")
+        by_lang = {f.language: queries}
+    else:
+        langs = f.langs or [f.language]
+        by_lang, errors = {}, []
+        for code in langs:
+            try:
+                q, tp, _lang = similar_queries(channel, videos, code, llm, cancel, forced=code,
+                                               limit=per_language_limit(len(langs)))
+            except SimilarLanguageError as exc:
+                errors.append(exc)
+                continue
+            by_lang[code] = q
+            topic = topic or tp
+        if not any(by_lang.values()) and errors:
+            raise errors[0]
+        for code in langs:
+            if code not in by_lang:
+                notes.append(f"Для языка «{LANG_NAMES.get(code, code)}» запросы составить не удалось (нужна нейросеть) — "
+                             "его пропустил.")
+        f = replace(f, languages=[c for c in langs if c in by_lang] if len(langs) > 1 else f.languages)
+    if not any(by_lang.values()):
         raise SimilarError("Не удалось составить запросы по каналу — нужен ключ нейросети (Настройки → LLM)")
     title = sn.get("title") or channel["id"]
     source = {"id": channel["id"], "title": title, "url": f"https://www.youtube.com/channel/{channel['id']}",
               "subs": 0 if st.get("hiddenSubscriberCount") else _int(st.get("subscriberCount")), "topic": topic,
-              "language": f.language}
-    log(f"Ниши: образец «{title}» — {topic or 'тема не определена'}, язык {f.language}")
-    return _search_and_rank(f"Похожие на «{title}»", [], queries, f, keys, exclude=frozenset({channel["id"]}),
-                            extra={"similar": source}, cancel=cancel, progress=progress)
+              "language": f.language, "languages": f.langs, **({"all_languages": True} if all_languages else {})}
+    log(f"Ниши: образец «{title}» — {topic or 'тема не определена'}, язык {', '.join(f.langs) or '—'}")
+    best = [v["title"] for v in sorted(videos, key=lambda v: -v["views"])[:6] if v["title"]]
+    about = f"канал «{title}»: {topic or 'тема не определена'}. Его ролики: " + "; ".join(best)
+    return _search_and_rank(f"Похожие на «{title}»", [], by_lang, f, keys, exclude=frozenset({channel["id"]}),
+                            extra={"similar": source, **({"notes": notes} if notes else {})}, topic=about, llm=llm,
+                            spread=all_languages, cancel=cancel, progress=progress)
 
 
 # ---------- история ----------

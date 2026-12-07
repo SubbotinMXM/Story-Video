@@ -271,6 +271,8 @@ class _Api:
         # поэтому «негодные» ключи помним отдельно для поиска и для остальных запросов
         self.pools = {"search": KeyPool(keys), "other": KeyPool(keys)}
         self.http = httpx.Client(timeout=30.0, trust_env=False)
+        self.units = 0  # сколько единиц квоты потрачено этим клиентом (поиск — 100, остальное — 1)
+        self.cached = 0  # сколько поисков взято из кэша (квоту не тратили)
 
     def close(self) -> None:
         self.http.close()
@@ -280,6 +282,7 @@ class _Api:
 
         cacheable = path == "search"  # поиск стоит 100 единиц — повторный такой же запрос берём из кэша
         if cacheable and (hit := youtube_cache.get(params)) is not None:
+            self.cached += 1
             return hit
         pool = self.pools["search" if cacheable else "other"]
         problems: dict[str, str] = {}  # ключ → почему не работает (для понятного сообщения)
@@ -298,6 +301,7 @@ class _Api:
             if resp.status_code >= 400:
                 raise ChannelError(f"YouTube API {resp.status_code}: {resp.text[:150]}")
             data = resp.json()
+            self.units += 100 if cacheable else 1
             if cacheable:
                 youtube_cache.put(params, data)
             return data

@@ -34,6 +34,22 @@ class PromptTests(unittest.TestCase):
         self.assertTrue(text.startswith("ЯЗЫК: румынский. Пиши на румынском языке, 5000–6000 слов. Старое: румынском, 5000–6000"))
         self.assertIn("ПРОИЗНОШЕНИЕ", text)
 
+    def test_rewrite_must_not_soften_the_original(self) -> None:
+        """07.12: «дружелюбный психопат» при рерайте смягчили — правило об остроте дописывается к любому промпту."""
+        for text in ("Перепиши текст на {языке}, {слов} слов", pr.DEFAULT_PROMPTS[1]["text"], pr.DEFAULT_PROMPTS[0]["text"]):
+            filled = pr.fill(text, language="ru", words="5000")
+            self.assertIn("ОСТРОТА ОРИГИНАЛА", filled)
+            self.assertIn("дружелюбным психопатом", filled)
+            self.assertEqual(filled.count("ОСТРОТА ОРИГИНАЛА"), 1, "дважды не дописывается")
+        self.assertEqual(pr.fill(pr.fill("x {язык} {слов}", language="ru", words="1"), language="ru", words="1")
+                         .count("ОСТРОТА ОРИГИНАЛА"), 1)
+
+    def test_analysis_and_review_do_not_push_to_soften(self) -> None:
+        from engine.rewrite import analysis, review
+
+        self.assertIn("не предлагай смягчать", analysis._FORMAT)
+        self.assertIn("не смягчай", review._COMMON)
+
     def test_default_prompts_use_variables(self) -> None:
         for p in pr.DEFAULT_PROMPTS:
             self.assertEqual(pr.missing_variables(p["text"]), [], p["name"])

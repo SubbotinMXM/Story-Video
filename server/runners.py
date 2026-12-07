@@ -883,13 +883,15 @@ def _similar_job(cfg: dict, params: dict, url: str) -> tuple[str, Any]:
         raise ValueError("Нужен ключ YouTube Data API (Настройки → Ключи → YouTube)")
     raw = params.get("filters") or {}
     # язык «как у канала» (по умолчанию): аудиторию определяет сама программа по названиям роликов образца
-    auto = str(raw.get("language") or "auto") == "auto"
-    f = niches.Filters.of({k: v for k, v in raw.items() if not (k == "language" and auto)})
+    mode = "" if raw.get("languages") else str(raw.get("language") or "auto")
+    auto, every = mode == "auto", mode == "any"  # «как у канала» / «любой язык» — не язык, а режим
+    f = niches.Filters.of({k: v for k, v in raw.items() if not (k == "language" and (auto or every))})
     llm = _llm_opt(cfg)
 
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
         try:
-            res = niches.find_similar(url, f, keys, llm, auto_language=auto, cancel=cancel, progress=progress)
+            res = niches.find_similar(url, f, keys, llm, auto_language=auto, all_languages=every, cancel=cancel,
+                                      progress=progress)
         except niches.SimilarError as exc:
             raise ValueError(str(exc)) from None
         st, src = res["stats"], res["similar"]
