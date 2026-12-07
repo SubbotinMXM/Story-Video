@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 from test_api_server import ApiTestCase  # noqa: E402
 
+from engine.core import config as cfg_mod  # noqa: E402
 from server import jobs as jobs_mod  # noqa: E402
 from server import templates as tp  # noqa: E402
 
@@ -254,3 +255,24 @@ class LaunchTests(ApiTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SourceKindTests(unittest.TestCase):
+    """Вид исходника («Ссылки на каналы» и т.д.) входит в шаблон и возвращается при его загрузке."""
+
+    def test_source_kind_saved_and_applied(self) -> None:
+        cfg = {**cfg_mod.DEFAULTS, "source_kind": {"broll": "channels", "slides": "links"},
+               "source_rewrite_text": {"broll": True}, "rewrite_channels": {"broll": "https://youtube.com/@a", "slides": ""}}
+        snap = tp.capture(cfg, "broll")
+        self.assertEqual(snap["source_kind"], {"broll": "channels"}, "в шаблон — только свой раздел")
+        self.assertEqual(snap["source_rewrite_text"], {"broll": True})
+        live = {**cfg_mod.DEFAULTS, "source_kind": {"broll": "text", "slides": "audio"}}
+        patch = tp.patch_for(live, {"section": "broll", "settings": snap})
+        self.assertEqual(patch["source_kind"], {"broll": "channels", "slides": "audio"}, "чужой раздел не трогается")
+
+    def test_old_template_with_channels_opens_as_channels(self) -> None:
+        old = {"section": "broll", "settings": {"rewrite_channels": {"broll": "https://youtube.com/@a"}}}
+        live = {**cfg_mod.DEFAULTS, "source_kind": {"broll": "text"}}
+        self.assertEqual(tp.patch_for(live, old)["source_kind"]["broll"], "channels")
+        empty = {"section": "broll", "settings": {"rewrite_channels": {"broll": ""}}}
+        self.assertNotIn("source_kind", tp.patch_for(live, empty))

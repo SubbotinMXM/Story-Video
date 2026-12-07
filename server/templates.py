@@ -34,7 +34,7 @@ BROLL_ONLY = frozenset({"broll_dir", "head_dir", "intro_dir", "outro_dir", "over
 SLIDES_ONLY = frozenset({"media_mode", "music_track", "source_mix", "transition", "ai_gen_enabled", "ai_image_model",
                          "ai_video_model", "ai_budget_usd"})
 # словари «по разделам»: в шаблон — только запись своего раздела, при загрузке — вливается в общий словарь
-PER_SECTION = ("rewrite_channels", "rewrite_prompt")
+PER_SECTION = ("rewrite_channels", "rewrite_prompt", "source_kind", "source_rewrite_text")
 _TTS_SECRET = "api_key"
 
 
@@ -79,6 +79,10 @@ def capture(cfg: dict[str, Any], section: str) -> dict[str, Any]:
 def patch_for(cfg: dict[str, Any], tpl: dict[str, Any]) -> dict[str, Any]:
     """Что записать в конфиг, чтобы наложить шаблон: словари «по разделам» вливаются, у озвучки остаются секреты."""
     overlay = copy.deepcopy(tpl.get("settings") or {})
+    section = tpl.get("section")
+    # шаблон, сохранённый до того, как вид исходника стал частью шаблона: каналы-доноры есть — значит, был «По каналам»
+    if "source_kind" not in overlay and section and str((overlay.get("rewrite_channels") or {}).get(section) or "").strip():
+        overlay["source_kind"] = {section: "channels"}
     for k in PER_SECTION:
         if k in overlay:
             overlay[k] = {**(cfg.get(k) or {}), **overlay[k]}

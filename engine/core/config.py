@@ -74,6 +74,8 @@ DEFAULTS: dict[str, Any] = {
     "rewrite_language": "",  # язык рерайта по умолчанию; пусто — язык оригинала
     "rewrite_words": "7000–8000",
     "rewrite_channels": {"broll": "", "slides": ""},  # «По каналам»: ссылки на каналы конкурентов (по строке)
+    "source_kind": {},  # «Исходник» по разделам: text / audio / links / channels (пусто — как в окне раньше; входит в шаблон)
+    "source_rewrite_text": {},  # «Исходник → Текст → сначала переписать» по разделам (входит в шаблон)
     "rewrite_channels_count": 5,  # сколько роликов брать за запуск ВСЕГО (со всех каналов-доноров по очереди)
     "claude_model": "",  # модель Claude Code для рерайта: opus / sonnet / haiku; пусто — по умолчанию подписки
     "codex_model": "",  # модель Codex (подписка ChatGPT) для рерайта; пусто — по умолчанию Codex
@@ -258,6 +260,10 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
     from engine.publish.analytics_auto import normalize as _auto
 
     cfg["analytics_auto"] = _auto(cfg.get("analytics_auto"))
+    kinds = cfg.get("source_kind") if isinstance(cfg.get("source_kind"), dict) else {}
+    cfg["source_kind"] = {str(s): k for s, k in kinds.items() if k in ("text", "audio", "links", "channels")}
+    rw = cfg.get("source_rewrite_text") if isinstance(cfg.get("source_rewrite_text"), dict) else {}
+    cfg["source_rewrite_text"] = {str(s): bool(v) for s, v in rw.items()}
     from engine.updater import normalize as _upd
 
     cfg["update_auto"] = _upd(cfg.get("update_auto"))

@@ -99,6 +99,8 @@ export type Settings = {
   rewrite_language: string;
   rewrite_words: string;
   rewrite_channels: Record<string, string>;
+  source_kind?: Record<string, string>;
+  source_rewrite_text?: Record<string, boolean>;
   rewrite_channels_count: number;
   claude_model: string;
   codex_model?: string;

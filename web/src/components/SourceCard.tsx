@@ -39,23 +39,30 @@ export function useSource(section: Section) {
   const { settings, meta, update } = useLoadedSettings();
   const { enqueue } = useJobs();
   const { push } = useToasts();
-  const [kind, setKindState] = useState<Kind>(() => readKind(section));
+  // вид исходника хранится в настройках (а не только в браузере): входит в шаблон и подтягивается при его загрузке
+  const stored = settings.source_kind?.[section];
+  const kind: Kind = KINDS.some((k) => k.id === stored) ? (stored as Kind) : readKind(section);
   const [texts, setTexts] = useState<TextEntry[]>([{ id: nid(), text: "", name: null }]);
   const [audios, setAudios] = useState<{ id: string; path: string }[]>([{ id: nid(), path: "" }]);
   const [links, setLinks] = useState("");
-  const [rewriteText, setRewriteText] = useState(false);
+  const rewriteText = Boolean(settings.source_rewrite_text?.[section]);
+  const setRewriteText = (v: boolean) => update({ source_rewrite_text: { ...(settings.source_rewrite_text || {}), [section]: v } });
   const [over, setOver] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [stats, setStats] = useState<ChannelStat[]>([]);
 
-  const setKind = (k: Kind) => {
-    setKindState(k);
-    try {
-      localStorage.setItem(`source-${section}`, k);
-    } catch {
-      /* storage недоступен */
+  const setKind = (k: Kind) => update({ source_kind: { ...(settings.source_kind || {}), [section]: k } });
+  // выбор, сделанный до этой версии (хранился только в браузере), переезжает в настройки — иначе шаблон его не запомнит
+  useEffect(() => {
+    const have = settings.source_kind || {};
+    const next = { ...have };
+    for (const sec of ["broll", "slides"] as Section[]) {
+      const legacy = readKind(sec);
+      if (!KINDS.some((k) => k.id === have[sec]) && legacy !== "text") next[sec] = legacy; // оба раздела разом: два вызова не затирают друг друга
     }
-  };
+    if (JSON.stringify(next) !== JSON.stringify(have)) update({ source_kind: next });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const channelText = settings.rewrite_channels?.[section] ?? "";
   // поля не путаются: в каждое — только своё; чужое слово/ссылка = ошибка и «Пуск» закрыт (а не молчаливый запуск не того)
