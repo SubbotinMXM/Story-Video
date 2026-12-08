@@ -44,6 +44,18 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(pr.fill(pr.fill("x {язык} {слов}", language="ru", words="1"), language="ru", words="1")
                          .count("ОСТРОТА ОРИГИНАЛА"), 1)
 
+    def test_stock_prompt_has_retention_rules(self) -> None:
+        """08.12: у стоков досматривают 3–4% — в промпт добавлены правила из гайда (разбор интриги, хук с раскрытием,
+        без выдумок и накрутки объёма, удобно на слух) и удержание по ходу текста."""
+        from engine.rewrite import analysis
+
+        task, rewrite = analysis.split_steps(pr.DEFAULT_PROMPTS[1]["text"])
+        for need in ("вступление, развитие интриги и финал", "неподтверждённые цитаты", "Ошибки автоматической расшифровки"):
+            self.assertIn(need, task)
+        for need in ("Обещание вступления должно раскрываться", "Не добавляй выдуманные факты и цитаты",
+                     "Не набирай объём повторами", "удобно для восприятия на слух", "УДЕРЖАНИЕ ПО ХОДУ ТЕКСТА"):
+            self.assertIn(need, rewrite)
+
     def test_analysis_and_review_do_not_push_to_soften(self) -> None:
         from engine.rewrite import analysis, review
 
