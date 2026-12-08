@@ -199,5 +199,36 @@ class StudioOfflineTests(unittest.TestCase):
         self.assertTrue(jobs_mod.is_transient(RuntimeError("шаг «x»: нет связи с YouTube — браузер не открыл страницу")))
 
 
+class IdleTests(_NetCase):
+    def test_idle_queue_does_not_touch_vpn(self) -> None:
+        """Очередь пуста — человек выключил VPN сам: сторож не проверяет связь и не просит Happ подключиться."""
+        netguard._set(False, "ConnectTimeout")
+        calls = {"probe": 0, "repair": 0}
+
+        def probe(*a, **k):
+            calls["probe"] += 1
+            return False, "x"
+
+        stop = threading.Event()
+
+        def fake_wait(timeout=None):
+            stop.set()
+            raise SystemExit  # один оборот цикла
+
+        with mock.patch.object(netguard, "probe", probe), \
+                mock.patch.object(netguard, "_repair", lambda cfg: calls.__setitem__("repair", calls["repair"] + 1)), \
+                mock.patch.object(netguard.time, "sleep", lambda s: None), \
+                mock.patch.object(netguard._wake, "wait", fake_wait), \
+                mock.patch.dict("os.environ", {}, clear=False), \
+                mock.patch.object(netguard, "enabled", lambda: True), \
+                mock.patch.object(netguard.sys, "platform", "darwin"):
+            import os
+            os.environ.pop("STORY_VIDEO_NO_BACKGROUND", None)
+            with self.assertRaises(SystemExit):
+                netguard.loop(lambda: {}, lambda: False)
+        self.assertEqual(calls, {"probe": 0, "repair": 0})
+        self.assertFalse(netguard.is_down(), "без задач плашка «нет доступа» не висит")
+
+
 if __name__ == "__main__":
     unittest.main()

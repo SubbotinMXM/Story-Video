@@ -453,6 +453,11 @@ class JobManager:
         with self._lock:
             return any(j.status in (QUEUED, RUNNING) for j in self._jobs)
 
+    def needs_net(self) -> bool:
+        """Есть ли задачи, которым нужен YouTube (ждут или идут) — только тогда сторож связи поднимает VPN."""
+        with self._lock:
+            return any(j.status in (QUEUED, RUNNING) and j.kind in NET_KINDS for j in self._jobs)
+
     # --- хранение ---
 
     def _save(self) -> None:
@@ -989,7 +994,8 @@ def get_manager() -> JobManager:
             log(f"Доделка роликов: проверка прошлых выкладок не удалась ({exc})")
         threading.Thread(target=collabs.loop, args=(manager,), name="collabs-auto", daemon=True).start()
         # сторож связи: YouTube доступен только через VPN — отвалился, переподключаем и держим очередь на паузе
-        threading.Thread(target=netguard.loop, args=(load_config,), name="netguard", daemon=True).start()
+        threading.Thread(target=netguard.loop, args=(load_config, manager.needs_net), name="netguard",
+                         daemon=True).start()
         from engine import updater
 
         threading.Thread(target=updater.loop, args=(manager, load_config), name="updater", daemon=True).start()

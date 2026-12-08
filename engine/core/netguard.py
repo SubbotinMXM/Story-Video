@@ -146,6 +146,17 @@ def _set(up: bool, reason: str) -> None:
     _emit()
 
 
+def _reset_idle() -> None:
+    """Задач с YouTube не осталось: сбросить «нет связи» без сообщений «вернулась» (VPN мог быть выключен намеренно)."""
+    with _lock:
+        s = _state
+        s.up, s.reason, s.action, s.down_since = True, "", "", 0.0
+        s.connects = s.restarts = 0
+        s.last_connect = s.last_restart = 0.0
+        s.stuck_notified = False
+    _emit()
+
+
 def _emit() -> None:
     snap = snapshot()
     for fn in list(_listeners):
@@ -247,13 +258,20 @@ def _repair(cfg: dict[str, Any]) -> None:
                 f"YouTube недоступен уже {down_for / 60:.0f} мин. Проверь VPN — очередь продолжит сама, как только он заработает.")
 
 
-def loop(load_config: Callable[[], dict[str, Any]]) -> None:
-    """Фоновая проверка, пока работает приложение."""
+def loop(load_config: Callable[[], dict[str, Any]], needed: Callable[[], bool] | None = None) -> None:
+    """Фоновая проверка, пока работает приложение. needed — нужен ли сейчас YouTube (есть задачи, которым он нужен):
+    если нет, VPN не трогаем — человек мог выключить его сам, когда всё выложено."""
     if not enabled() or os.environ.get("STORY_VIDEO_NO_BACKGROUND") or sys.platform != "darwin":
         return
     time.sleep(10)  # дать приложению подняться
     while True:
         try:
+            if needed is not None and not needed():
+                if not _state.up:  # связи не было, а работы для неё больше нет — плашку «нет доступа» не держим
+                    _reset_idle()
+                _wake.wait(CHECK_EVERY)
+                _wake.clear()
+                continue
             up, err = probe()
             if not up:
                 time.sleep(CONFIRM_DELAY)
