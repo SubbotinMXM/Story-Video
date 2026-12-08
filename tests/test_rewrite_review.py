@@ -97,6 +97,20 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("фактические ошибки", system)
         self.assertIn("ИСХОДНИК", user)
 
+    def test_slides_author_and_review_use_the_same_hook_rule(self) -> None:
+        from engine.rewrite.analysis import split_steps
+        from engine.rewrite.prompts import SLIDES_HOOK_RULE, pick_prompt
+
+        task, rewrite = split_steps(pick_prompt([], {}, "slides")["text"])
+        self.run_review({"fixes": [], "hook_score": 9}, section="slides")
+        _label, system, _user = FakeClient.calls[0]
+        self.assertIn("Выбери один главный вопрос", task)
+        self.assertIn("первые двадцать–тридцать секунд", task)
+        self.assertIn(SLIDES_HOOK_RULE, rewrite)
+        self.assertIn(SLIDES_HOOK_RULE, system)
+        self.assertIn("сохрани уже раскрытую улику", system)
+        self.assertNotIn("сами ответы не раскрывай", system)
+
     def test_broll_gets_cast_not_source(self) -> None:
         self.run_review({"fixes": [], "hook_score": 9}, source="исходник", cast=["Анна, мать, 52"])
         _label, system, user = FakeClient.calls[0]

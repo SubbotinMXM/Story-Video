@@ -1,4 +1,4 @@
-"""Тексты в озвучку из полей раздела: перед началом, примерно на 30-й секунде и в конце ролика.
+"""Тексты в озвучку из полей раздела: перед началом, после вступления и в конце ролика.
 
 Одно правило для футажей и стоков, для своего текста и для рерайта: поле пустое — ничего не вставляется,
 заполнено — вставляется ровно этот текст (на язык рассказа переводится, если язык другой). Никаких скрытых
@@ -29,8 +29,15 @@ NO_CTA = (
 MID_WORDS = 70
 # рассказ короче этого — «на 30-й секунде» не вставляем (это был бы уже конец)
 MID_MIN_STORY = MID_WORDS + 20
+# стоковые слайды: место выбирается до озвучки по примерному темпу диктора
+SLIDES_MID_WPM = 180
+SLIDES_MID_SECONDS = (30, 45)
+SLIDES_MID_TARGET = 40  # дать закончить первую мысль после хука
 
 _SENT = re.compile(r"(?<=[.!?…])\s+")
+_VOICE_SENT_END = re.compile(r"""([.!?…]+)[»”’"'\)\]]*(?=\s|$)""")
+_ABBREVIATION = re.compile(r"\b(?:[a-zа-яё]|mr|mrs|ms|dr|prof|st|им|ул|рис|см|напр)\.$", re.I)
+_PARAGRAPH_BREAK = re.compile(r"[^\S\n]*\n\s*\n")
 _KEYS = ("start", "mid", "end")
 
 
@@ -96,8 +103,30 @@ def insert_after_words(text: str, insert: str, words: int = MID_WORDS) -> str | 
     return None
 
 
+def _insert_slides_mid(text: str, insert: str, *, wpm: float, intro_words: int) -> str | None:
+    """Между 30-й и 45-й секундами по оценке: сначала ищем конец абзаца, затем конец утверждения."""
+    first, last = SLIDES_MID_SECONDS
+    total = len(text.split())
+    candidates: list[tuple[bool, float, int]] = []
+    seen = previous = 0
+    for ending in _VOICE_SENT_END.finditer(text):
+        end = ending.end()
+        seen += len(text[previous:end].split())
+        previous = end
+        seconds = (intro_words + seen) * 60 / wpm
+        if seconds > last or total - seen < 20:
+            break
+        if seconds < first or ending[1] not in (".", "!") or _ABBREVIATION.search(text[:ending.end(1)]):
+            continue
+        candidates.append((_PARAGRAPH_BREAK.match(text, end) is None, abs(seconds - SLIDES_MID_TARGET), end))
+    if not candidates:
+        return None
+    _, _, end = min(candidates)
+    return f"{text[:end].rstrip()}\n\n{insert}\n\n{text[end:].lstrip()}"
+
+
 def place_texts(story: str, texts: VoiceTexts, *, language: str | None = None, llm: tuple[str, str, str] | None = None,
-                cache_dir: Path | None = None) -> tuple[str, list[str]]:
+                cache_dir: Path | None = None, slides_mid_wpm: float | None = None) -> tuple[str, list[str]]:
     """Вставить тексты из полей в рассказ. → (текст, что сделано — для журнала и итога задачи).
     Язык рассказа другой — тексты переводятся (один запрос, результат запоминается); не вышло — ошибка:
     вставлять текст не на языке рассказа нельзя."""
@@ -107,12 +136,19 @@ def place_texts(story: str, texts: VoiceTexts, *, language: str | None = None, l
     texts = localize(texts, text, language=language, llm=llm, cache_dir=cache_dir)
     notes: list[str] = []
     if texts.mid:
-        placed = insert_after_words(text, texts.mid)
+        if slides_mid_wpm is None:
+            when = "примерно на 30-й секунде"
+            placed = insert_after_words(text, texts.mid)
+            skipped = "рассказ слишком короткий"
+        else:
+            when = "примерно на 30–45-й секунде"
+            placed = _insert_slides_mid(text, texts.mid, wpm=slides_mid_wpm, intro_words=len(texts.start.split()))
+            skipped = "нет подходящей паузы"
         if placed is None:
-            notes.append("текст «примерно на 30-й секунде» не вставлен: рассказ слишком короткий")
+            notes.append(f"текст «{when}» не вставлен: {skipped}")
         else:
             text = placed
-            notes.append("примерно на 30-й секунде — текст из поля")
+            notes.append(f"{when} — текст из поля")
     if texts.start:
         text = f"{texts.start}\n\n{text}"
         notes.insert(0, "перед началом — текст из поля")

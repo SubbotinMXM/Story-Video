@@ -54,6 +54,33 @@ class PlaceTests(unittest.TestCase):
         self.assertEqual(text, short)
         self.assertIn("слишком короткий", notes[0])
 
+    def test_slides_prefer_a_paragraph_end_in_the_window(self) -> None:
+        sent = "Герой наконец понял, зачем ему оставили письмо в пустом доме."
+        first = " ".join([sent] * 13)
+        story = f"{first}\n\n{BODY}"
+        with mock.patch.object(cta, "_ask", no_ask):
+            text, notes = cta.place_texts(story, cta.VoiceTexts(mid=MID), language="ru", slides_mid_wpm=180)
+        self.assertEqual(text, f"{first}\n\n{MID}\n\n{BODY}")
+        self.assertIn("30–45", notes[0])
+
+    def test_slides_count_the_intro_and_skip_questions(self) -> None:
+        sent = "Герой наконец понял, зачем ему оставили письмо в пустом доме."
+        intro = " ".join([sent] * 3)
+        questions = "Ты видел письмо, которое он оставил нам в пустом доме?"
+        first = " ".join([questions] * 7) + " " + sent
+        story = f"{first}\n\n{BODY}"
+        with mock.patch.object(cta, "_ask", no_ask):
+            text, _ = cta.place_texts(story, cta.VoiceTexts(start=intro, mid=MID), language="ru", slides_mid_wpm=180)
+        self.assertEqual(text, f"{intro}\n\n{first}\n\n{MID}\n\n{BODY}")
+        self.assertEqual(len(text.split(MID, 1)[0].split()), 110)
+
+    def test_slides_skip_the_insert_without_a_finished_thought_in_the_window(self) -> None:
+        story = " ".join(["Герой увидел письмо?"] * 60) + "\n\n" + BODY
+        with mock.patch.object(cta, "_ask", no_ask):
+            text, notes = cta.place_texts(story, cta.VoiceTexts(mid=MID), language="ru", slides_mid_wpm=180)
+        self.assertEqual(text, story)
+        self.assertIn("нет подходящей паузы", notes[0])
+
     def test_other_language_translated_once_and_cached(self) -> None:
         story = " ".join("Ana a deschis ușa și a văzut că nu era nimeni în casă." for _ in range(30))
         asked = []
@@ -195,6 +222,21 @@ class JobTests(unittest.TestCase):
         text, notes = self.runners._with_texts({"broll_text_end": END}, {}, "broll", "", audio=True)
         self.assertEqual(text, "")
         self.assertIn("готовой озвучке", notes[0])
+
+    def test_slides_resume_keeps_the_script_of_an_existing_tts_order(self) -> None:
+        run_dir = Path(self.tmp.name) / "run"
+        run_dir.mkdir()
+        saved = cta.insert_after_words(BODY, MID)
+        (run_dir / "script.txt").write_text(saved + "\n", encoding="utf-8")
+        (run_dir / "tts_order.json").write_text("{}", encoding="utf-8")
+        state = {"run_dir": str(run_dir)}
+        cfg = {"llm_api_key": "k", "slides_text_mid": MID}
+        _t, run = self.runners._slides_full(cfg, {"text": BODY}, state)
+        job = mock.MagicMock(state=state)
+        with mock.patch.object(self.runners, "run_full_pipeline", side_effect=RuntimeError("стоп")) as pipeline:
+            with self.assertRaisesRegex(RuntimeError, "стоп"):
+                run(job, lambda p, m: None, None)
+        self.assertEqual(pipeline.call_args.args[0].tts.text, saved)
 
 
 if __name__ == "__main__":

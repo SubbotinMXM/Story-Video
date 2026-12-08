@@ -26,7 +26,7 @@ from engine.slides.publish import lang_suffix
 from engine.slides.full_pipeline import FullRunRequest, run_full_pipeline
 from engine.slides.llm_client import DEFAULT_BASE_URL, DEFAULT_MODEL
 from engine.slides.media_pipeline import MediaRequest, run_media_stage, stock_keys_from_config
-from engine.slides.paths import RUNS_DIR, SOURCE_NAME, new_run_dir
+from engine.slides.paths import RUNS_DIR, SCRIPT_NAME, SOURCE_NAME, new_run_dir
 from engine.slides.render_pipeline import RenderRequest, run_render_stage
 from engine.slides.resume import describe_resume, detect_stage
 from engine.slides.speed_copies import BASE_NAME as BASE_VIDEO, write_speed_copies
@@ -359,9 +359,9 @@ def _broll_stages(work: Path) -> list[str]:
 
 
 def _with_texts(cfg: dict, params: dict, section: str, text: str, *, audio: bool = False) -> tuple[str, list[str]]:
-    """Тексты из полей раздела (перед началом / ~30-я секунда / в конце) — в текст для озвучки.
+    """Тексты из полей раздела (перед началом / после вступления / в конце) — в текст для озвучки.
     Своя готовая озвучка — вставлять некуда: только пометка в журнале."""
-    from engine.rewrite.cta import place_texts, section_texts
+    from engine.rewrite.cta import SLIDES_MID_WPM, place_texts, section_texts
     from engine.rewrite.run import REWRITES_DIR
 
     texts = section_texts(cfg, section)
@@ -371,8 +371,13 @@ def _with_texts(cfg: dict, params: dict, section: str, text: str, *, audio: bool
         note = "тексты из полей не вставлены: ролик по готовой озвучке"
         log(note)
         return text, [note]
+    slides_mid_wpm = None
+    if section == "slides" and texts.mid:
+        provider_id, opts = _tts(cfg)
+        speed = get_provider(provider_id).number(opts, "speed") if provider_id == "lumean" else 1.0
+        slides_mid_wpm = SLIDES_MID_WPM * speed
     return place_texts(text, texts, language=str(params.get("language") or "") or None, llm=_llm_opt(cfg),
-                       cache_dir=REWRITES_DIR)
+                       cache_dir=REWRITES_DIR, slides_mid_wpm=slides_mid_wpm)
 
 
 def _publish_copies(publish: dict, cfg: dict | None = None) -> int:
@@ -1225,8 +1230,12 @@ def _slides_pipeline(cfg: dict, params: dict, state: dict, *, voice_only: bool) 
             job.save_state(run_dir=str(rd), owned_dir=str(rd))
         req.resume_dir = rd
         _save_source(rd, params)
-        # тексты из полей — один раз в исходный текст (повтор задачи даёт тот же результат: перевод запомнен)
-        text, texts_lines = _with_texts(cfg, params, "slides", tj.text, audio=audio is not None or has_voice)
+        # У начатой озвучки текст уже сохранён. Другой текст не совпадёт с заказом у сервиса.
+        script = rd / SCRIPT_NAME
+        if audio is None and not has_voice and (rd / "tts_order.json").is_file() and script.is_file():
+            text, texts_lines = script.read_text(encoding="utf-8").strip(), []
+        else:
+            text, texts_lines = _with_texts(cfg, params, "slides", tj.text, audio=audio is not None or has_voice)
         req.tts = replace(req.tts, text=text) if text != req.tts.text else req.tts
         res = run_full_pipeline(req, cancel=cancel, on_progress=progress)
         if voice_only:
