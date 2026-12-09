@@ -295,16 +295,37 @@ def _error_code(resp: httpx.Response) -> str:
     return str(detail.get("code") if isinstance(detail, dict) else "")
 
 
+# известные ответы сервиса (по-английски) → по-русски; {0}, {1}… — числа из ответа
+_KNOWN_ERRORS = (
+    (re.compile(r"balance \$?([\d.]+) is below required \$?([\d.]+)", re.I),
+     "на балансе RoyalTechno ${0}, а для этой генерации нужно ${1} — пополни баланс"),
+    (re.compile(r"no funds|insufficient (?:funds|balance)", re.I), "на балансе RoyalTechno нет денег — пополни баланс"),
+    (re.compile(r"at most (\d+) items.*?not (\d+)", re.I | re.S),
+     "в запросе слишком много картинок: можно не больше {0}, передано {1}"),
+    (re.compile(r"cloudflare|origin web server", re.I), "сервер RoyalTechno перегружен или не ответил"),
+)
+_STATUS_HINTS = {400: "RoyalTechno отклонил запрос", 401: "ключ RoyalTechno неверный",
+                 402: "на балансе RoyalTechno не хватает денег — пополни баланс", 403: "доступ запрещён (ключ/бан)",
+                 404: "RoyalTechno не нашёл задачу", 422: "RoyalTechno не принял параметры запроса"}
+
+
 def _explain(resp: httpx.Response) -> str:
-    hint = {401: "ключ RoyalTechno неверный", 402: "на балансе RoyalTechno не хватает денег", 403: "доступ запрещён (ключ/бан)"}.get(resp.status_code, "")
+    """Ошибка RoyalTechno по-русски. Код ответа остаётся в тексте (« 402» и т. п.) — по нему решают, стоит ли повторять."""
     try:
         data = resp.json()
         err = data.get("error") if isinstance(data, dict) else None
         msg = (err or {}).get("message") if isinstance(err, dict) else data.get("detail")
     except ValueError:
         msg = resp.text[:200]
-    text = f"RoyalTechno {resp.status_code}: {msg}"
-    return f"{text} — {hint}" if hint else text
+    msg = str(msg or "").strip()
+    code = resp.status_code
+    for pattern, ru in _KNOWN_ERRORS:
+        if m := pattern.search(msg):
+            return f"{ru.format(*m.groups())} (RoyalTechno {code})"
+    if re.search(r"[а-яё]", msg, re.I):  # сервис уже ответил по-русски
+        return f"{msg} (RoyalTechno {code})"
+    hint = _STATUS_HINTS.get(code) or ("сервер RoyalTechno не отвечает" if code >= 500 else "ошибка RoyalTechno")
+    return f"{hint} (RoyalTechno {code}: {msg})" if msg else f"{hint} (RoyalTechno {code})"
 
 
 def balance_cents(api_key: str, *, timeout: float = 10.0) -> int | None:

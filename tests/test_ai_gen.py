@@ -595,5 +595,30 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(called, [1])
 
 
+class ExplainTest(unittest.TestCase):
+    """Ошибки RoyalTechno — по-русски, с кодом ответа (по « 402» решают, стоит ли повторять)."""
+
+    def _say(self, status: int, body: dict | None = None, text: str = "") -> str:
+        resp = httpx.Response(status, json=body) if body is not None else httpx.Response(status, text=text)
+        return ai_gen._explain(resp)
+
+    def test_balance_below_required(self):
+        msg = self._say(402, {"detail": "Balance $0.01 is below required $0.12 for this generation."})
+        self.assertEqual(msg, "на балансе RoyalTechno $0.01, а для этой генерации нужно $0.12 — пополни баланс (RoyalTechno 402)")
+        self.assertIn(" 402", msg)
+
+    def test_known_messages(self):
+        self.assertTrue(self._say(402, {"error": {"message": "no funds"}}).startswith("на балансе RoyalTechno нет денег"))
+        self.assertTrue(self._say(422, {"detail": "List should have at most 10 items after validation, not 11"})
+                        .startswith("в запросе слишком много картинок: можно не больше 10, передано 11"))
+        self.assertTrue(self._say(502, text="The origin web server returned an invalid response to Cloudflare.")
+                        .startswith("сервер RoyalTechno перегружен или не ответил"))
+
+    def test_unknown_message_leads_with_russian(self):
+        msg = self._say(401, {"error": {"message": "Invalid token"}})
+        self.assertEqual(msg, "ключ RoyalTechno неверный (RoyalTechno 401: Invalid token)")
+        self.assertTrue(self._say(503, text="").startswith("сервер RoyalTechno не отвечает (RoyalTechno 503"))
+
+
 if __name__ == "__main__":
     unittest.main()
