@@ -23,10 +23,10 @@ class SectionsApiTests(ApiTestCase):
         registry.sync([Profile("p1", "1", "Истории")])
         registry.set_channels("p1", [registry.Channel("UCa", "Канал А", handle="@a", language="ru")])
 
-    def test_meta_offers_only_subscriptions(self) -> None:
+    def test_meta_offers_builtin_and_codex(self) -> None:
         engines = self.client.get("/api/meta").json()["rewrite_engines"]
-        self.assertEqual(set(engines), {"claude_code", "codex"})
-        self.assertEqual(self.client.get("/api/settings").json()["rewrite_engine"], "claude_code")
+        self.assertEqual(set(engines), {"llm", "codex"})
+        self.assertEqual(self.client.get("/api/settings").json()["rewrite_engine"], "llm")
 
     def test_polls_generate(self) -> None:
         got = [polls.Poll("Вопрос?", ["Да", "Нет"])]

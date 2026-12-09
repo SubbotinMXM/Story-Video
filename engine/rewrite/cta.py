@@ -213,23 +213,17 @@ def _same_language(text: str, lang: str) -> bool:
 
 
 def _ask(*, system: str, user: str, llm: tuple[str, str, str] | None) -> str:
-    """Встроенная нейросеть (сама уйдёт в Claude, если сервис лежит); без ключа — сразу Claude."""
-    if llm and llm[0]:
-        from engine.slides.llm_client import LLMClient
-
-        client = LLMClient(llm[0], llm[2], llm[1])
-        try:
-            return client.complete(label="voice_texts", system=system, user=user)
-        finally:
-            client.close()
-    from engine.slides.llm_client import claude_fallback_ok
-
-    if not claude_fallback_ok():
+    """Перевод текстов для озвучки через встроенную нейросеть."""
+    if not llm or not llm[0]:
         raise ValueError("Тексты из полей на другом языке, чем рассказ, а перевести нечем: "
-                         "нужен ключ встроенной нейросети или Claude Code")
-    from engine.rewrite.engines import run_claude
+                         "нужен ключ встроенной нейросети (Настройки → LLM)")
+    from engine.slides.llm_client import LLMClient
 
-    return run_claude(f"{system}\n\n{user}", timeout=10 * 60)
+    client = LLMClient(llm[0], llm[2], llm[1])
+    try:
+        return client.complete(label="voice_texts", system=system, user=user)
+    finally:
+        client.close()
 
 
 def _read(path: Path | None) -> dict:

@@ -17,7 +17,7 @@ from engine.broll.output import run_output_dir
 from engine.broll.pipeline import PROGRESS_NAME as BROLL_PROGRESS
 from engine.broll.pipeline import BrollRequest, run_broll
 from engine.core.cancel import CancelToken
-from engine.core.config import load_config
+from engine.core.config import load_config, rewrite_engine
 from engine.core.logutil import log
 from engine.core.text_jobs import TextJob
 from engine.slides.dub_stage import source_language, start_dub
@@ -1603,7 +1603,8 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     if section not in _SECTION_KIND:
         raise ValueError(f"Неизвестный раздел: {section}")
     prompt = pick_prompt(cfg.get("rewrite_prompts"), cfg.get("rewrite_prompt"), section, str(params.get("prompt_id") or ""))
-    engine = str(params.get("engine") or cfg.get("rewrite_engine") or "claude_code")
+    requested_engine = str(params.get("engine") or cfg.get("rewrite_engine") or "")
+    engine = rewrite_engine(requested_engine)
     params.setdefault("engine", engine)
     params.setdefault("review", bool(cfg.get("rewrite_review", True)))
     if section == "slides":
@@ -1617,7 +1618,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         _publish_opts(cfg, "slides")
     _need_tts(cfg, None)
     if engine == "llm" and not _llm_opt(cfg):
-        raise ValueError("Нет ключа встроенной нейросети (Настройки → LLM) — или выбери Claude / Codex через подписку")
+        raise ValueError("Нет ключа встроенной нейросети (Настройки → LLM) — или выбери Codex через подписку")
     from engine.rewrite.engines import plan_problem
 
     if why := plan_problem(engine):  # бесплатный тариф: останавливаем до рерайта, а не на половине текста
@@ -1630,6 +1631,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         llm=_rewrite_llm(cfg), claude_model=_s(cfg, "claude_model"), codex_model=_s(cfg, "codex_model"),
         fallback=bool(cfg.get("rewrite_fallback", True)), section=section,
         source_text=source_text, source_name=source_name, variant=_donor_variant(cfg, section),
+        legacy_engine="claude_code" if requested_engine == "claude_code" else "",
     )
 
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:

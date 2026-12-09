@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import threading
 import time
@@ -136,13 +135,10 @@ class LLMUnavailable(RuntimeError):
 
 OUTAGE_SEC = 10 * 60  # столько не стучимся в лежащий сервис; потом первый же запрос проверяет, ожил ли он
 CONNECT_FAILS_DOWN = 2  # подряд не удалось даже подключиться — сервис лежит
-CLAUDE_BUSY_WAIT = 3 * 60  # перегружен, а Claude есть — ждём недолго и идём к Claude
-CLAUDE_TIMEOUT = 15 * 60
 _outage_lock = threading.Lock()
 _down_until = 0.0
 _down_logged = False
-_claude_slots = threading.Semaphore(2)
-_rejected: set[tuple[str, str]] = set()  # (сервис, модель), которую сервис не даёт — до перезапуска  # одновременно не больше двух запросов к Claude Code
+_rejected: set[tuple[str, str]] = set()  # (сервис, модель), которую сервис не даёт — до перезапуска
 
 
 def service_down() -> bool:
@@ -156,8 +152,7 @@ def _mark_down(why: str) -> None:
         _down_until = time.monotonic() + OUTAGE_SEC
         _down_logged = False
     if first:
-        log(f"Сервис LLM недоступен ({why[:140]}) — {OUTAGE_SEC // 60} мин: тексты — через Claude, "
-            "кадры — локальная оценка (CLIP)")
+        log(f"Сервис LLM недоступен ({why[:140]}) — пауза {OUTAGE_SEC // 60} мин; кадры пока оцениваются локально (CLIP)")
 
 
 def _mark_up() -> None:
@@ -176,32 +171,10 @@ def _connect_failure(exc: BaseException) -> bool:
                                    "connection refused", "nodename nor servname", "name or service not known"))
 
 
-# сразу встроенная нейросеть, без подписок:
-# - массовые задачи (оценка кадров — сотни запросов с картинкой на ролик, запросы поиска на каждый кусок):
-#   через Claude/Codex каждый — отдельный запуск на 10–30 с, подбор растянулся бы на часы и съел лимит;
-# - части рерайта встроенной нейросетью (rewrite_*): это её собственная схема — подписки рерайт уже пробовали;
-# - главы (chapters*): ~60 тыс. знаков расшифровки ради ответа на 400 токенов — дешёвая встроенная модель делает их
-#   не хуже, а у Claude это съедало ~20% лимита на ролик (журнал 14.11). Сервис лёг — главы всё равно уйдут подписке
-_BUILTIN_ONLY = re.compile(r"^(judge|beat_queries|rewrite_|chapters)")
-
-
-def builtin_only(label: str) -> bool:
-    return bool(_BUILTIN_ONLY.match(label or ""))
-
-
 def _report_clip(label: str) -> None:
     from engine.core import switches
 
     switches.report(f"запрос «{label}»", "llm", "CLIP (локально, без нейросети)", "сервис встроенной нейросети недоступен")
-
-
-def claude_fallback_ok() -> bool:
-    """Claude Code или Codex установлены — текстовые запросы можно отдать подписке (тесты — никогда)."""
-    if os.environ.get("STORY_VIDEO_LLM_OFFLINE"):
-        return False
-    from engine.rewrite.engines import claude_binary, codex_binary
-
-    return claude_binary() is not None or codex_binary() is not None
 
 
 def _param_unsupported(exc: BaseException, name: str) -> bool:
@@ -266,7 +239,6 @@ class LLMClient:
         # ответ потоком: длинная генерация (рерайт, разбор — 5+ минут) иначе обрывается прокси сервиса
         # (Cloudflare 524 «нет ответа 120 с») и уходит в повторы; поток идёт кусками — соединение живое
         self._stream_ok = True
-        self._claude_jobs: list = []  # запросы к Claude Code сейчас: «Стоп» (close) их обрывает
         self._http = httpx.Client(timeout=_CHAT_TIMEOUT, trust_env=False)
         self.client = OpenAI(
             api_key=api_key.strip(),
@@ -278,8 +250,6 @@ class LLMClient:
         log(f"LLM клиент: base_url={url} model={self.model or 'авто (по цене)'}")
 
     def close(self) -> None:
-        for token in list(self._claude_jobs):
-            token.cancel()
         try:
             self.client.close()
         except Exception:
@@ -371,18 +341,10 @@ class LLMClient:
         image_b64: str,
         mime: str = "image/jpeg",
         model: str | None = None,
-        subs: bool = True,
         models: tuple[str, ...] | None = None,
         on_route: Callable[[tuple[str, str]], None] | None = None,
     ) -> str:
-        """Multimodal chat: text + одно изображение (base64). Сначала — подписки (Claude → Codex), см. _via_subs."""
-        if subs:
-            import base64 as _b64
-
-            ext = (mime.split("/")[-1] or "jpg").replace("jpeg", "jpg")
-            got = self._via_subs(label, system, user_text, images=[(_b64.b64decode(image_b64), ext)])
-            if got is not None:
-                return got
+        """Один запрос к встроенной нейросети: текст и изображение."""
         user_content = [
             {"type": "text", "text": user_text},
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image_b64}"}},
@@ -390,64 +352,10 @@ class LLMClient:
         log(f"LLM VISION [{label}] → {self.base_url}/chat/completions img≈{len(image_b64)}b64")
         return self._chat(label, system, user_content, model=model, vision=True, vision_models=models, on_route=on_route)
 
-    def complete(self, *, label: str, system: str, user: str, model: str | None = None, subs: bool = True) -> str:
-        """Текстовый запрос. Порядок для всех задач программы: Claude → Codex → встроенная нейросеть
-        (массовые и внутренние задачи — сразу встроенная, см. builtin_only). subs=False — только встроенная."""
-        if subs:
-            got = self._via_subs(label, system, user)
-            if got is not None:
-                return got
+    def complete(self, *, label: str, system: str, user: str, model: str | None = None) -> str:
+        """Текстовый запрос к встроенной нейросети."""
         log(f"LLM REQ [{label}] → {self.base_url}/chat/completions chars≈{len(system) + len(user)}")
         return self._chat(label, system, user, model=model, vision=False)
-
-    def _via_subs(self, label: str, system: str, user: str,
-                  images: list[tuple[bytes, str]] | None = None) -> str | None:
-        """Подписки по приоритету: Claude, потом Codex (только с выполненным входом и без исчерпанного лимита).
-        → ответ; None — пусть отвечает встроенная (о смене — уведомление). Сбой подписки задачу не роняет."""
-        if builtin_only(label):
-            return None
-        from engine.core import switches
-        from engine.core.cancel import CancelToken
-        from engine.core.config import load_config
-        from engine.rewrite.engines import RewriteError, note_limit, run_sub, sub_available
-
-        tools = [e for e in switches.SUB_ORDER if sub_available(e)]
-        if not tools:
-            return None
-        prompt = (f"{system}\n\n=====\n\n{user}\n\n=====\nОтветь строго в том формате, который требуется выше, "
-                  "без пояснений и без markdown-обёртки.")
-        cfg = load_config()
-        task = f"запрос «{label}»"
-        prev, why = "", ""
-        for engine in tools:
-            if self._http.is_closed:
-                raise CancelledError("Остановлено пользователем")
-            if prev:
-                switches.report(task, prev, engine, why)
-            token = CancelToken()
-            self._claude_jobs.append(token)
-            t0 = time.monotonic()
-            log(f"{switches.name(engine)} [{label}] (chars≈{len(prompt)}{', картинка' if images else ''})")
-            try:
-                with _claude_slots:
-                    text = run_sub(engine, prompt, model=str(cfg.get("codex_model" if engine == "codex" else "claude_model") or ""),
-                                   timeout=CLAUDE_TIMEOUT, cancel=token, images=images)
-            except RewriteError as exc:
-                if self._http.is_closed:
-                    raise CancelledError("Остановлено пользователем") from exc
-                note_limit(engine, exc)
-                prev, why = engine, str(exc).splitlines()[0][:160]
-                log(f"{switches.name(engine)} [{label}] не смог: {why}")
-                continue
-            finally:
-                self._claude_jobs.remove(token)
-            if text.strip():
-                log(f"{switches.name(engine)} OK [{label}] ({int((time.monotonic() - t0) * 1000)} ms) out_chars={len(text)}")
-                return text.strip()
-            prev, why = engine, "пустой ответ"
-        if prev:
-            switches.report(task, prev, "llm", why)
-        return None
 
     def _chat(self, label: str, system: str, user, *, model: str | None, vision: bool,
               vision_models: tuple[str, ...] | None = None,
@@ -461,10 +369,8 @@ class LLMClient:
             if vision:
                 _report_clip(label)
                 raise LLMUnavailable("Сервис LLM недоступен — кадры оцениваю локально (CLIP)")
-            if claude_fallback_ok():
-                return self._claude(label, system, user)
-        claude = not vision and claude_fallback_ok()
-        busy_wait = min(self.busy_wait, CLAUDE_BUSY_WAIT) if claude else self.busy_wait
+            raise LLMUnavailable("Нет связи со встроенной нейросетью — сервис временно недоступен")
+        busy_wait = self.busy_wait
         connect_fails = 0
         models = list(vision_models) if vision_models else self.chain(label, model, vision=vision)
         # простым задачам глубокие размышления не нужны: ответ (в 5 раз дороже входа) короче, качество то же
@@ -520,15 +426,11 @@ class LLMClient:
                     if vision:
                         _report_clip(label)
                         raise LLMUnavailable("Сервис LLM недоступен — кадры оцениваю локально (CLIP)") from exc
-                    if claude:
-                        return self._claude(label, system, user, original=exc)
                     raise
                 # кадр не стоит долгих повторов: проверке картинки — не дольше busy_wait при любом сбое
                 if not _is_transient(exc) or ((busy or vision) and ms / 1000 >= busy_wait) \
                         or (not busy and attempt >= _CHAT_ATTEMPTS):
                     log(f"{tag} ERR [{label}] ({ms} ms): {_exc_chain(exc)}")
-                    if claude and (_is_transient(exc) or busy or _quota_exceeded(exc)):
-                        return self._claude(label, system, user, original=exc)
                     if _quota_exceeded(exc):
                         host = self.base_url.split("//")[-1].split("/")[0]
                         raise LLMQuotaError(
@@ -615,56 +517,3 @@ class LLMClient:
             self._stream_ok = False
             return self.client.chat.completions.create(model=model, messages=messages, **extra)
         return _Streamed("".join(parts), usage)
-
-    def _claude(self, label: str, system: str, user: str, *, original: BaseException | None = None) -> str:
-        """Тот же текстовый запрос — в подписку: Claude, не вышло — Codex (ChatGPT). Каждая смена — уведомление.
-        Ни одна не помогла — исходная ошибка сервиса LLM."""
-        from engine.core import switches
-        from engine.core.cancel import CancelToken
-        from engine.core.config import load_config
-        from engine.rewrite.engines import claude_binary, codex_binary, run_sub
-
-        prompt = (f"{system}\n\n=====\n\n{user}\n\n=====\nОтветь строго в том формате, который требуется выше, "
-                  "без пояснений и без markdown-обёртки.")
-        cfg = load_config()
-        task = f"запрос «{label}»"
-        why = (f"сервис встроенной нейросети: {str(original).splitlines()[0][:120]}" if original is not None
-               else "сервис встроенной нейросети недоступен")
-        from engine.rewrite.engines import sub_available
-
-        # с выполненным входом и без исчерпанного лимита; нет таких — хоть установленные (скажут, что не так)
-        tools = ([e for e in switches.SUB_ORDER if sub_available(e)]
-                 or [e for e in switches.SUB_ORDER
-                     if (claude_binary() if e == "claude_code" else codex_binary()) is not None] or ["claude_code"])
-        prev, last_exc = "llm", None
-        for engine in tools:
-            switches.report(task, prev, engine, why)
-            token = CancelToken()
-            self._claude_jobs.append(token)
-            t0 = time.monotonic()
-            log(f"LLM → {switches.name(engine)} [{label}] (chars≈{len(prompt)})")
-            try:
-                with _claude_slots:
-                    if self._http.is_closed:
-                        raise CancelledError("Остановлено пользователем")
-                    model = str(cfg.get("codex_model" if engine == "codex" else "claude_model") or "")
-                    text = run_sub(engine, prompt, model=model, timeout=CLAUDE_TIMEOUT, cancel=token)
-            except CancelledError:
-                raise
-            except Exception as exc:
-                if self._http.is_closed:
-                    raise CancelledError("Остановлено пользователем") from exc
-                log(f"LLM → {switches.name(engine)} [{label}] не вышло: {exc}")
-                prev, why, last_exc = engine, str(exc).splitlines()[0][:160], exc
-                continue
-            finally:
-                self._claude_jobs.remove(token)
-            log(f"LLM → {switches.name(engine)} OK [{label}] ({int((time.monotonic() - t0) * 1000)} ms) out_chars={len(text)}")
-            return text.strip()
-        exc = last_exc or RuntimeError("нет Claude Code и Codex")
-        if original is not None and _quota_exceeded(original):
-            raise LLMQuotaError(f"У ключа LLM закончилась квота или деньги, а подписки не помогли ({exc}). Пополни "
-                                "баланс и нажми «Продолжить».") from exc
-        if original is not None:
-            raise original from exc
-        raise LLMUnavailable(f"Сервис LLM недоступен, подписки (Claude, Codex) тоже не ответили: {exc}") from exc

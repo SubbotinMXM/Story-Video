@@ -95,23 +95,19 @@ class GenerateTests(unittest.TestCase):
 
 
 class AskTests(unittest.TestCase):
-    def test_codex_then_builtin_never_claude(self) -> None:
+    def test_polls_and_search_only_use_builtin(self) -> None:
         from engine.rewrite import engines
-        from engine.rewrite.engines import RewriteError
-
-        used = []
-
-        def run_sub(engine, prompt, **kw):
-            used.append(engine)
-            raise RewriteError("лимит")
 
         client = mock.MagicMock()
         client.complete.return_value = "ответ"
-        with mock.patch.object(engines, "sub_available", lambda e: True), mock.patch.object(engines, "run_sub", run_sub), \
-                mock.patch("engine.slides.llm_client.LLMClient", return_value=client):
+        with mock.patch.object(engines, "run_sub") as sub, \
+             mock.patch("engine.slides.llm_client.LLMClient", return_value=client):
             self.assertEqual(polls.ask("s", "u", ("k", "u", "m"), None), "ответ")
-        self.assertEqual(used, ["codex"])
-        self.assertFalse(client.complete.call_args.kwargs["subs"])  # встроенная без захода в Claude
+            self.assertEqual(polls.ask("s", "u", ("k", "u", "m"), None, "niche_verify"), "ответ")
+            with self.assertRaisesRegex(RuntimeError, "ключ"):
+                polls.ask("s", "u", None, None)
+        sub.assert_not_called()
+        self.assertEqual([c.kwargs["label"] for c in client.complete.call_args_list], ["community_polls", "niche_verify"])
 
 
 class JobTests(unittest.TestCase):

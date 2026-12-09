@@ -65,9 +65,8 @@ DEFAULTS: dict[str, Any] = {
     # фоновая музыка стоковых роликов: id трека из assets/music ("" — без музыки)
     "music_track": "",
     # переписывание сценария по ссылке на ролик (engine/rewrite)
-    # чем переписывать: claude_code (Claude) или codex. Не смог — другая подписка, потом встроенная нейросеть
-    # (она — только запасной вариант, выбрать её первой нельзя)
-    "rewrite_engine": "claude_code",
+    # чем переписывать: встроенная нейросеть или явно выбранный Codex
+    "rewrite_engine": "llm",
     "rewrite_review": True,  # показать текст перед сборкой; False — сразу собирать ролик
     "rewrite_prompts": [],  # своя библиотека промптов; пусто — промпты по умолчанию
     "rewrite_prompt": {"broll": "default-broll", "slides": "default-slides"},  # выбранный промпт раздела
@@ -80,8 +79,8 @@ DEFAULTS: dict[str, Any] = {
     "claude_model": "",  # модель Claude Code для рерайта: opus / sonnet / haiku; пусто — по умолчанию подписки
     "codex_model": "",  # модель Codex (подписка ChatGPT) для рерайта; пусто — по умолчанию Codex
     "rewrite_llm_model": "",  # модель встроенной нейросети для рерайта; пусто — как в разделе LLM (или авто)
-    # Claude недоступен / кончился лимит / оборвался — дописать встроенной нейросетью
-    "rewrite_fallback": True,  # модель Claude Code (пусто — по умолчанию подписки)
+    # Codex недоступен / кончился лимит / оборвался — продолжить встроенной нейросетью
+    "rewrite_fallback": True,
     # вкладка «Превью»: фото людей цветные (как нашлись) или чёрно-белые
     # AI-кадры (RoyalTechno AI): генерация фото/видео для кусков без хорошего живого кадра
     "royaltechno_api_key": "",
@@ -209,7 +208,12 @@ def _migrate_lumean(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 MEDIA_MODES = ("theme", "strict_3min", "strict_full", "stars")
-PICKABLE_ENGINES = ("claude_code", "codex")
+PICKABLE_ENGINES = ("llm", "codex")
+
+
+def rewrite_engine(value: str) -> str:
+    """Старые шаблоны с Claude запускаются через встроенную нейросеть."""
+    return value if value in PICKABLE_ENGINES else DEFAULTS["rewrite_engine"]
 
 
 def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
@@ -217,9 +221,7 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
     if not str(raw.get("youtube_api_keys") or "").strip() and str(raw.get("youtube_api_key") or "").strip():
         # раньше был один ключ YouTube — переносим в список
         raw = {**raw, "youtube_api_keys": str(raw["youtube_api_key"]).strip()}
-    if raw.get("rewrite_engine") not in PICKABLE_ENGINES:
-        # встроенная нейросеть теперь только запасная: первым идёт Claude (не смог — Codex, потом встроенная)
-        raw = {**raw, "rewrite_engine": "claude_code"}
+    raw = {**raw, "rewrite_engine": rewrite_engine(raw.get("rewrite_engine") or "")}
     if raw.get("media_mode") not in MEDIA_MODES:
         # старый чекбокс «строгое соответствие»
         raw = {**raw, "media_mode": "strict_3min" if raw.get("strict_sync") else "theme"}

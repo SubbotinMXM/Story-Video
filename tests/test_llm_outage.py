@@ -1,4 +1,4 @@
-"""Сервис LLM лёг: текстовые запросы — в Claude Code, кадры — локально (CLIP), сервис не дёргаем 10 минут."""
+"""Сбой встроенной нейросети: пауза для запросов, кадры оцениваются локально."""
 
 from __future__ import annotations
 
@@ -25,19 +25,17 @@ class OutageTests(unittest.TestCase):
         self.client._sleep = lambda sec: None
         self.create = mock.patch.object(self.client.client.chat.completions, "create").start()
         self.addCleanup(mock.patch.stopall)
-        self.claude = mock.patch("engine.rewrite.engines.run_claude", return_value='{"ok": 1}').start()
-        mock.patch.object(lc, "claude_fallback_ok", lambda: True).start()
+        self.sub = mock.patch("engine.rewrite.engines.run_sub").start()
 
-    def test_unreachable_service_goes_to_claude_and_is_remembered(self) -> None:
+    def test_unreachable_service_pauses_text_without_subscription(self) -> None:
         self.create.side_effect = handshake()
-        self.assertEqual(self.client.complete(label="theme_queries", system="s", user="u"), '{"ok": 1}')
-        self.assertEqual(self.create.call_count, lc.CONNECT_FAILS_DOWN, "две неудачи подключения — и хватит")
+        with self.assertRaises(httpx.ConnectTimeout):
+            self.client.complete(label="theme_queries", system="s", user="u")
         self.assertTrue(lc.service_down())
-        # следующий запрос — сразу в Claude, сервис не дёргаем
-        self.client.complete(label="stars_cast", system="s", user="u")
+        with self.assertRaises(lc.LLMUnavailable):
+            self.client.complete(label="stars_cast", system="s", user="u")
         self.assertEqual(self.create.call_count, lc.CONNECT_FAILS_DOWN)
-        self.assertEqual(self.claude.call_count, 2)
-        self.assertIn("s", self.claude.call_args.args[0])
+        self.sub.assert_not_called()
 
     def test_vision_while_down_is_skipped_for_local_scoring(self) -> None:
         self.create.side_effect = handshake()
@@ -48,7 +46,7 @@ class OutageTests(unittest.TestCase):
         with self.assertRaises(lc.LLMUnavailable):
             self.client.complete_vision(label="judge_pool", system="s", user_text="u", image_b64="AAAA")
         self.assertEqual(self.create.call_count, calls, "лежит — сразу CLIP, без ожидания")
-        self.claude.assert_not_called()
+        self.sub.assert_not_called()
 
     def test_service_back_after_outage(self) -> None:
         lc._down_until = 1.0  # срок вышел
@@ -58,23 +56,7 @@ class OutageTests(unittest.TestCase):
         self.create.return_value = resp
         self.assertEqual(self.client.complete(label="t", system="s", user="u"), "ответ")
         self.assertEqual(lc._down_until, 0.0)
-        self.claude.assert_not_called()
-
-    def test_claude_also_fails_keeps_original_error(self) -> None:
-        from engine.rewrite.engines import RewriteError
-
-        self.create.side_effect = handshake()
-        self.claude.side_effect = RewriteError("лимит", kind="limit")
-        with self.assertRaises(httpx.ConnectTimeout):
-            self.client.complete(label="t", system="s", user="u")
-
-    def test_without_claude_error_as_before(self) -> None:
-        mock.patch.object(lc, "claude_fallback_ok", lambda: False).start()
-        self.create.side_effect = handshake()
-        with self.assertRaises(httpx.ConnectTimeout):
-            self.client.complete(label="t", system="s", user="u")
-        self.claude.assert_not_called()
-
+        self.sub.assert_not_called()
 
 class JudgeOutageTests(unittest.TestCase):
     def test_judge_stays_on_after_outage(self) -> None:

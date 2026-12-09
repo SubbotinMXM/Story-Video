@@ -1,7 +1,7 @@
 """Голосования в сообществе канала: текстовые опросы по теме канала, первый — сразу, остальные — по расписанию.
 
 Тема канала — из названий его последних роликов (YouTube API / yt-dlp). Опросы пишет нейросеть
-(Codex → встроенная; подписку Claude не тратим), в стиле «вопрос к жизненному опыту зрителя + 3–4 разных взгляда».
+(встроенная), в стиле «вопрос к жизненному опыту зрителя + 3–4 разных взгляда».
 Публикация — на youtube.com, вкладка «Сообщество/Posts» канала: «Add a text poll» → вопрос, варианты →
 сразу «Post» или «Action menu» → «Schedule post» → дата, время → «Schedule». Всё проверяется чтением со
 страницы: вписанные поля, выставленные дата/время, сам пост во вкладке Published/Scheduled.
@@ -144,41 +144,18 @@ def parse(raw: str | None) -> list[Poll]:
     return [p for p in (clean(it) for it in items) if p]
 
 
-# опросы и поиск ниш — задачи лёгкие: подписку Claude не тратим, порядок Codex → встроенная нейросеть
-CHEAP_ORDER = ("codex",)
-
-
 def ask(system: str, user: str, llm: tuple[str, str, str] | None, cancel: CancelToken | None,
-        label: str = "community_polls", engines: tuple[str, ...] = CHEAP_ORDER) -> str:
-    """Подписки из engines (по умолчанию только Codex), потом встроенная нейросеть (о смене — уведомление)."""
-    from engine.core import switches
-    from engine.rewrite.engines import RewriteError, run_sub, sub_available
-
-    prompt = f"{system}\n\n=====\n\n{user}\n\n=====\nОтветь строго JSON, без пояснений и без markdown-обёртки."
-    prev, why = "", ""
-    for engine in engines:
-        if not sub_available(engine):
-            prev, why = prev or engine, why or "не выполнен вход или исчерпан лимит"
-            continue
-        if prev and prev != engine:
-            switches.report(f"запрос «{label}»", prev, engine, why)
-        try:
-            return run_sub(engine, prompt, cancel=cancel, timeout=10 * 60)
-        except RewriteError as exc:
-            if cancel is not None:
-                cancel.check()
-            prev, why = engine, str(exc).splitlines()[0][:160]
+        label: str = "community_polls") -> str:
+    """Опросы и поиск ниш используют встроенную нейросеть."""
     if not (llm and llm[0]):
-        raise RuntimeError(f"нейросеть недоступна: Codex — {why or 'нет входа'}, ключа встроенной нет (Настройки → LLM)")
-    if prev:
-        switches.report(f"запрос «{label}»", prev, "llm", why)
+        raise RuntimeError("Нужен ключ встроенной нейросети (Настройки → LLM)")
     from engine.slides.llm_client import LLMClient
 
     client = LLMClient(llm[0], llm[2], llm[1])
     if cancel is not None:
         cancel.register(client)
     try:
-        return client.complete(label=label, system=system, user=user, subs=False)  # subs=False — без Claude
+        return client.complete(label=label, system=system, user=user)
     finally:
         client.close()
 

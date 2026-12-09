@@ -254,6 +254,28 @@ class ClaudeTests(unittest.TestCase):
         self.assertIn("ПЛАН ИСТОРИИ:\n1. Завязка", calls[1])
         self.assertNotIn("ИСХОДНИК:", calls[1], "продолжения — по плану и написанному, исходник второй раз не шлём")
 
+    def test_codex_resumes_saved_part_with_full_context(self) -> None:
+        from engine.core.cancel import CancelledError
+
+        first = "Начало " + "слово " * 1200 + "важныйфакт " + "слово " * 1200
+        second = "Продолжение " + "подробность " * 2400
+        last = "Финал " + "слово " * 2400
+        replies = [f"{en.PLAN_MARK}\nПлан\n{en.STORY_MARK}\n{first}", CancelledError("Стоп")]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "parts.json"
+            args = dict(words="7000–8000", engine="codex", state_file=state)
+            with mock.patch.object(en, "run_codex", side_effect=replies), self.assertRaises(CancelledError):
+                en.rewrite_claude("ЗАДАНИЕ", "исходник", **args)
+            with mock.patch.object(en, "run_codex", side_effect=[second, f"{last}\n{en.PACKAGE_MARK}\nНазвания"]) as codex:
+                res = en.rewrite_claude("ЗАДАНИЕ", "исходник", **args)
+        self.assertTrue(res.complete)
+        self.assertEqual(codex.call_count, 2)
+        follow, finish = (call.args[0] for call in codex.call_args_list)
+        self.assertIn(first.strip(), follow)
+        self.assertIn(first.strip(), finish)
+        self.assertIn(second.strip(), finish)
+        self.assertIn("важныйфакт", res.story)
+
     def test_underdelivering_parts_are_compensated(self) -> None:
         """Claude пишет ~80% просимого — следующие части просят с поправкой, итог всё равно в объёме."""
         import re as _re
@@ -379,10 +401,11 @@ class FallbackTests(unittest.TestCase):
         for p in (mock.patch.object(rr, "REWRITES_DIR", root), mock.patch.object(rr, "LIMIT_FILE", root / "limit.json"),
                   mock.patch.object(rr, "fetch_source", lambda url, **kw: self.src),
                   mock.patch.object(rr, "rewrite_llm", fake_llm),
+                  mock.patch("engine.slides.llm_client.LLMClient.complete", return_value='{"fixes": []}'),
                   mock.patch.object(rr, "_sub_ready", lambda engine: engine == self.backup)):
             p.start()
             self.addCleanup(p.stop)
-        self.backup = ""  # запасная подписка (Claude ↔ Codex): по умолчанию входа нет
+        self.backup = ""  # запасная подписка по умолчанию без входа
 
     def req(self, **kw):
         return self.rr.RewriteRequest(url=self.src.url, prompt="на {языке}", words="1000–1200", engine="claude_code",
@@ -398,7 +421,7 @@ class FallbackTests(unittest.TestCase):
             return got
         return mock.patch.object(self.rr, "rewrite_claude", fake)
 
-    def test_claude_limit_goes_to_codex_when_logged_in(self) -> None:
+    def test_claude_limit_skips_codex_even_when_logged_in(self) -> None:
         import time
 
         self.backup = "codex"
@@ -406,13 +429,13 @@ class FallbackTests(unittest.TestCase):
         whole = en.Result("Слово " * 1100, "Пакет", complete=True)
         with self.claude(None, by_engine={"claude_code": limit, "codex": whole}):
             out = self.rr.rewrite_video(self.req())
-        self.assertEqual(self.engines_used, ["claude_code", "codex"])
-        self.assertIn("Codex", out.engine_note)
+        self.assertEqual(self.engines_used, ["claude_code"])
+        self.assertIn("встроенная нейросеть", out.engine_note)
         self.assertIn("лимит", out.engine_note)
-        self.assertEqual(self.llm_calls, [], "встроенная не понадобилась")
+        self.assertEqual(self.llm_calls, [""])
 
     def test_switches_are_reported_with_reason(self) -> None:
-        """Каждая автосмена — уведомление: Claude → Codex (лимит), Codex → встроенная (нет входа)."""
+        """При лимите Claude уведомляем о переходе на встроенную нейросеть."""
         import time
 
         from engine.core import switches
@@ -422,20 +445,18 @@ class FallbackTests(unittest.TestCase):
         self.addCleanup(switches.set_callback, None)
         self.backup = "codex"
         limit = en.RewriteError("лимит", kind="limit", until=time.time() + 1800)
-        auth = en.RewriteError("нет входа", kind="auth")
-        with self.claude(None, by_engine={"claude_code": limit, "codex": auth}):
+        with self.claude(limit):
             self.rr.rewrite_video(self.req())
         self.assertEqual([(g["from"], g["to"]) for g in got],
-                         [("Claude", "Codex (ChatGPT)"), ("Codex (ChatGPT)", "встроенная нейросеть")])
+                         [("Claude", "встроенная нейросеть")])
         self.assertIn("лимит подписки до", got[0]["reason"])
-        self.assertIn("не выполнен вход", got[1]["reason"])
         self.assertEqual(got[0]["task"], "рерайт")
 
-    def test_codex_selected_order_is_codex_then_claude(self) -> None:
+    def test_codex_selected_order_has_no_other_subscription(self) -> None:
         from engine.core import switches
 
-        self.assertEqual(switches.order_from("claude_code"), ["claude_code", "codex"])
-        self.assertEqual(switches.order_from("codex"), ["codex", "claude_code"])
+        self.assertEqual(switches.order_from("claude_code"), ["claude_code"])
+        self.assertEqual(switches.order_from("codex"), ["codex"])
 
     def test_codex_engine_with_its_own_model(self) -> None:
         whole = en.Result("Слово " * 1100, "Пакет", complete=True)
@@ -444,22 +465,29 @@ class FallbackTests(unittest.TestCase):
         def fake(prompt, source, **kw):
             seen.update(kw)
             return whole
-        with mock.patch.object(self.rr, "rewrite_claude", fake):
+        from engine.rewrite import analysis, review
+
+        with mock.patch.object(self.rr, "rewrite_claude", fake), \
+             mock.patch.object(analysis, "analyze", return_value="Разбор") as analyze, \
+             mock.patch.object(review, "review_story", return_value=review.Review(whole.story)) as check:
             out = self.rr.rewrite_video(self.rr.RewriteRequest(
-                url=self.src.url, prompt="на {языке}", words="1000–1200", engine="codex", llm=("k", "u", "m"),
+                url=self.src.url, prompt="Разбери\n===ШАГ===\nПиши на {языке}", words="1000–1200",
+                engine="codex", llm=("k", "u", "m"), section="slides",
                 claude_model="opus", codex_model="gpt-6.1-sol"))
         self.assertEqual(seen["engine"], "codex")
         self.assertEqual(seen["model"], "gpt-6.1-sol")
         self.assertEqual(out.engine_note, "Codex (ChatGPT)")
+        self.assertEqual(analyze.call_args.kwargs["engine"], "llm")
+        self.assertEqual(check.call_args.kwargs["subs"], [])
 
-    def test_both_subscriptions_fail_then_builtin(self) -> None:
-        self.backup = "codex"
-        auth = en.RewriteError("нет входа", kind="auth")
-        with self.claude(auth):
-            out = self.rr.rewrite_video(self.req())
-        self.assertEqual(self.engines_used, ["claude_code", "codex"])
-        self.assertEqual(self.llm_calls, [""])
-        self.assertIn("встроенная", out.engine_note)
+    def test_codex_saves_subscription_for_writing_when_api_is_available(self) -> None:
+        req = self.rr.RewriteRequest(url=self.src.url, prompt="тест", engine="codex", llm=("k", "u", "m"))
+        self.assertEqual(self.rr._auxiliary_engine(req), "llm")
+        self.assertEqual(self.rr._review_subs(req), [])
+        self.assertEqual(self.rr._auxiliary_engine(self.rr.RewriteRequest("", "", engine="codex")), "codex")
+        req.fallback = False
+        self.assertEqual(self.rr._auxiliary_engine(req), "llm")
+        self.assertEqual(self.rr._review_subs(req), [])
 
     def test_limit_before_answer_writes_with_builtin_and_remembers(self) -> None:
         import time

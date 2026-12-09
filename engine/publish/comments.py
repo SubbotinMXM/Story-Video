@@ -81,22 +81,16 @@ def generate_replies(comments: list[Comment], llm: tuple[str, str, str] | None) 
 
 
 def _ask(user: str, llm: tuple[str, str, str] | None) -> str:
-    """Встроенная нейросеть (сама уйдёт в Claude, если сервис лежит); без ключа — сразу Claude."""
-    if llm and llm[0]:
-        from engine.slides.llm_client import LLMClient
+    """Ответы на комментарии через встроенную нейросеть."""
+    if not llm or not llm[0]:
+        raise RuntimeError("Для ответов на комментарии нужен ключ встроенной нейросети (Настройки → LLM)")
+    from engine.slides.llm_client import LLMClient
 
-        client = LLMClient(llm[0], llm[2], llm[1])
-        try:
-            return client.complete(label="comment_replies", system=_SYSTEM, user=user)
-        finally:
-            client.close()
-    from engine.slides.llm_client import claude_fallback_ok
-
-    if not claude_fallback_ok():
-        raise RuntimeError("для ответов на комментарии нужна нейросеть: ключ LLM или Claude Code")
-    from engine.rewrite.engines import run_claude
-
-    return run_claude(f"{_SYSTEM}\n\n{user}", timeout=10 * 60)
+    client = LLMClient(llm[0], llm[2], llm[1])
+    try:
+        return client.complete(label="comment_replies", system=_SYSTEM, user=user)
+    finally:
+        client.close()
 
 
 def answer_comments(cdp_url: str, channel, *, llm: tuple[str, str, str] | None,

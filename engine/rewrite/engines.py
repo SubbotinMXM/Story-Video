@@ -379,9 +379,7 @@ def _plan_of(engine: str) -> dict:
 def plan_problem(engine: str, *, force: bool = False) -> str:
     """Проверка тарифа ДО рерайта: аккаунт на бесплатном тарифе (free) — лимиты крошечные, рассказ оборвётся.
     → предупреждение (пусто — всё хорошо или не проверить: тогда не мешаем). Ответ помнится 10 минут.
-    Claude: тариф спрашивается у самой программы (claude auth status) — всегда свежий. Codex: тариф записан в токене входа,
-    а токен обновляется только при работе — «free» из старого токена перепроверяем настоящим коротким запросом
-    (он заодно обновляет токен), чтобы не остановить работу из-за только что оплаченной подписки."""
+    Тариф проверяем по данным входа. Пробный запрос модели запускается только кнопкой «Проверить»."""
     import time as _t
 
     if engine not in ("claude_code", "codex") or os.environ.get("STORY_VIDEO_SUBS_OFF"):
@@ -395,13 +393,6 @@ def plan_problem(engine: str, *, force: bool = False) -> str:
         if (claude_binary() if engine == "claude_code" else codex_binary()) is not None:
             acct = _plan_of(engine)
             plan = str(acct.get("plan") or "").lower()
-            if plan in FREE_PLANS and engine == "codex" and acct.get("email"):
-                try:  # токен мог устареть: настоящий короткий запрос обновит его, потом читаем тариф заново
-                    run_codex("Ответь одним словом: ok", timeout=60)
-                except Exception:  # noqa: BLE001 — не получилось (лимит free, сеть) — решает тариф из токена
-                    pass
-                acct = _plan_of(engine)
-                plan = str(acct.get("plan") or "").lower()
             if plan in FREE_PLANS:
                 name = SUB_ENGINES.get(engine, engine)
                 who = f" ({acct['email']})" if acct.get("email") else ""
@@ -503,7 +494,7 @@ def _split_marks(raw: str) -> tuple[str, str, str]:
 
 def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = "", cancel: CancelToken | None = None,
                    progress: ProgressCb | None = None, engine: str = "claude_code",
-                   plan_check: Callable[[str], str] | None = None) -> Result:
+                   plan_check: Callable[[str], str] | None = None, state_file: Path | None = None) -> Result:
     """Claude по частям ~CLAUDE_PART_WORDS слов: план + первая часть, дальше продолжения. Объём следующей части —
     по остатку до цели (недобор/перебор выравнивают следующие части — без переписывания), последняя часть —
     повтор, только если итог вне ±10%. Пересказ вместо текста — повтор. Срыв посреди (лимит, сеть) —
@@ -513,8 +504,28 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
     одинаковое начало Claude берёт из кеша, лимит подписки тратится меньше."""
     lo, hi = word_range(words)
     target = (lo + hi) // 2
+    state = _State(state_file) if engine == "codex" and state_file is not None else None
+
+    def part(ask: str, want: int) -> tuple[str, str, str]:
+        if cancel is not None:
+            cancel.check()
+        if state is None:
+            return _claude_part(ask, want, model, cancel, engine)
+        key = hashlib.sha256(json.dumps([ask, want, model], ensure_ascii=False).encode("utf-8")).hexdigest()
+        cached = state.data.get(key)
+        if isinstance(cached, list) and len(cached) == 3 and all(isinstance(s, str) for s in cached):
+            log("Codex: часть сценария восстановлена из сохранённого ответа")
+            return cached[0], cached[1], cached[2]
+        result = _claude_part(ask, want, model, cancel, engine)
+        state.data[key] = result
+        try:
+            state.save()
+        except OSError as exc:
+            log(f"Codex: не сохранилась готовая часть сценария ({exc})")
+        return result
+
     if target <= CLAUDE_PART_WORDS * 1.3:
-        return _claude_whole(prompt, source, lo, hi, model, cancel, progress, engine)
+        return _claude_whole(prompt, source, lo, hi, part, progress, engine)
     plan, written, package = "", "", ""
     n_parts = max(2, math.ceil(target / CLAUDE_PART_WORDS))
     # сколько Claude реально пишет от просимого: пишет меньше/больше — следующие части просим с поправкой
@@ -544,14 +555,14 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
                                       ending=_CLAUDE_LAST if last else _CLAUDE_MIDDLE,
                                       package=f"\n{PACKAGE_MARK}\n<пакет>" if last else "")
         try:
-            part_plan, text, pkg = _claude_part(head + fmt, ask_words, model, cancel, engine)
+            part_plan, text, pkg = part(head + fmt, ask_words)
             if last and not _within(done + count_words(text), lo, hi):
                 # финал: компенсировать уже нечем — один повтор с точным объёмом
                 fix = max(400, int((target - done) / ratio))
                 log(f"Claude: итог {done + count_words(text)} слов вне цели {lo}–{hi} — переписываю финал на ~{fix}")
                 note = (f"\n\nПРОШЛЫЙ ВАРИАНТ ЭТОЙ ЧАСТИ БЫЛ {count_words(text)} СЛОВ — нужно около {fix} "
                         f"(от {int(fix * 0.9)} до {int(fix * 1.1)}). Напиши её заново полностью.")
-                _p2, text2, pkg2 = _claude_part(head + fmt + note, fix, model, cancel, engine)
+                _p2, text2, pkg2 = part(head + fmt + note, fix)
                 if abs(done + count_words(text2) - target) < abs(done + count_words(text) - target):
                     text, pkg = text2, pkg2 or pkg
         except RewriteError as exc:
@@ -568,7 +579,7 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
                         "Составь план и напиши первую часть заново: тот же жанр, те же роли героев, предмет конфликта и ВСЕ "
                         "повороты каркаса в том же порядке; меняй только имена, город, профессии, предметы и сами сцены.")
                 try:
-                    part_plan2, text2, _pkg2 = _claude_part(head + fmt + note, ask_words, model, cancel, engine)
+                    part_plan2, text2, _pkg2 = part(head + fmt + note, ask_words)
                     part_plan, text = part_plan2 or part_plan, text2
                 except RewriteError as exc:
                     log(f"Переделка плана не получилась ({str(exc)[:120]}) — оставляю прежний")
@@ -604,7 +615,7 @@ def _claude_part(ask: str, want: int, model: str, cancel: CancelToken | None,
     return plan, text, pkg
 
 
-def _claude_whole(prompt: str, source: str, lo: int, hi: int, model: str, cancel: CancelToken | None,
+def _claude_whole(prompt: str, source: str, lo: int, hi: int, part: Callable[[str, int], tuple[str, str, str]],
                   progress: ProgressCb | None, engine: str = "claude_code") -> Result:
     """Короткий рассказ (до ~3,5 тыс. слов) — одним ответом; вне ±10% цели — один повтор с точным объёмом."""
     target = (lo + hi) // 2
@@ -613,12 +624,12 @@ def _claude_whole(prompt: str, source: str, lo: int, hi: int, model: str, cancel
     head = f"{prompt}\n\nИСХОДНИК:\n{source}"
     fmt = _CLAUDE_WHOLE.format(want=target, min=int(target * 0.85), max=int(target * 1.1), story_mark=STORY_MARK,
                                package_mark=PACKAGE_MARK)
-    _plan, text, pkg = _claude_part(head + fmt, target, model, cancel, engine)
+    _plan, text, pkg = part(head + fmt, target)
     if not _within(count_words(text), lo, hi):
         log(f"Claude: {count_words(text)} слов вне цели {lo}–{hi} — прошу переписать в нужном объёме")
         note = (f"\n\nПРОШЛЫЙ ВАРИАНТ БЫЛ {count_words(text)} СЛОВ — нужно около {target} "
                 f"(от {int(target * 0.9)} до {int(target * 1.1)}). Напиши заново полностью.")
-        _p2, text2, pkg2 = _claude_part(head + fmt + note, target, model, cancel, engine)
+        _p2, text2, pkg2 = part(head + fmt + note, target)
         if abs(count_words(text2) - target) < abs(count_words(text) - target):
             text, pkg = text2, pkg2 or pkg
     return Result(text, pkg, complete=bool(pkg))
@@ -689,13 +700,21 @@ class _State:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         try:
-            self.data = json.loads(path.read_text(encoding="utf-8")) if path and path.is_file() else {}
+            data = json.loads(path.read_text(encoding="utf-8")) if path and path.is_file() else {}
+            self.data = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             self.data = {}
 
     def save(self) -> None:
         if self.path:
-            self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=1), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as handle:
+                tmp = Path(handle.name)
+                try:
+                    json.dump(self.data, handle, ensure_ascii=False, indent=1)
+                    handle.close()
+                    tmp.replace(self.path)
+                finally:
+                    tmp.unlink(missing_ok=True)
 
 
 def rewrite_llm(

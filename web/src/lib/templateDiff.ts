@@ -72,7 +72,6 @@ function defs(section: TemplateSection): Def[] {
     { key: "rewrite_channels", per: true, step: "source", label: "Каналы-конкуренты", fmt: links },
     { key: "rewrite_channels_count", step: "source", label: "Роликов за запуск (всего)", fmt: num },
     { key: "rewrite_engine", step: "source", label: "Чем переписываем", fmt: (v, c) => c.meta.rewrite_engines[String(v)] ?? String(v) },
-    { key: "claude_model", step: "source", label: "Модель Claude", fmt: (v, c) => c.meta.claude_models.find((m) => m.id === v)?.label ?? (String(v || "") || "по умолчанию") },
     { key: "codex_model", step: "source", label: "Модель Codex", fmt: (v) => String(v || "") || "по умолчанию" },
     { key: "rewrite_llm_model", step: "source", label: "Модель встроенной нейросети", fmt: (v) => String(v || "") || "авто" },
     { key: "rewrite_fallback", step: "source", label: "Запасная нейросеть при сбое", fmt: onOff },

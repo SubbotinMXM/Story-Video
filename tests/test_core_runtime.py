@@ -453,10 +453,10 @@ class ConfigTests(unittest.TestCase):
             self.addCleanup(p.stop)
         self.addCleanup(self.tmp.cleanup)
 
-    def test_builtin_rewrite_engine_becomes_claude(self) -> None:
-        """Встроенная нейросеть — только запасная: сохранённый выбор «llm» становится Claude, Codex остаётся."""
-        self.cfg_path.write_text(json.dumps({"rewrite_engine": "llm"}), encoding="utf-8")
-        self.assertEqual(cfg_mod.load_config()["rewrite_engine"], "claude_code")
+    def test_legacy_claude_rewrite_engine_becomes_builtin(self) -> None:
+        """Старые настройки Claude переходят на встроенную нейросеть, выбор Codex сохраняется."""
+        self.cfg_path.write_text(json.dumps({"rewrite_engine": "claude_code"}), encoding="utf-8")
+        self.assertEqual(cfg_mod.load_config()["rewrite_engine"], "llm")
         self.assertEqual(cfg_mod.save_config({"rewrite_engine": "codex"})["rewrite_engine"], "codex")
         self.assertEqual(cfg_mod.load_config()["rewrite_engine"], "codex")
 

@@ -1,4 +1,4 @@
-"""Автосмена инструмента или модели (Claude → Codex → встроенная нейросеть, модель недоступна → другая):
+"""Автосмена инструмента или модели:
 программа сообщает об этом пользователю — что сменилось, на что, почему и в какой задаче.
 
 Движок вызывает report(); очередь задач (server.jobs) подписывается через set_callback и показывает это
@@ -13,8 +13,6 @@ from typing import Callable
 
 from engine.core.logutil import current_job, log
 
-# порядок инструментов по подписке и запасных: сначала Claude, потом Codex (личный ChatGPT), потом встроенная
-SUB_ORDER = ("claude_code", "codex")
 NAMES = {"claude_code": "Claude", "codex": "Codex (ChatGPT)", "llm": "встроенная нейросеть"}
 
 Cb = Callable[[str | None, dict], None]
@@ -46,6 +44,5 @@ def report(task: str, frm: str, to: str, reason: str) -> None:
 
 
 def order_from(first: str) -> list[str]:
-    """Подписки по приоритету, начиная с выбранной: claude_code → [claude_code, codex]; codex → [codex, claude_code]."""
-    rest = [e for e in SUB_ORDER if e != first]
-    return ([first] if first in SUB_ORDER else []) + rest
+    """Подписку можно использовать только по явному выбору, запасной путь — встроенная нейросеть."""
+    return [first] if first in ("codex", "claude_code") else []

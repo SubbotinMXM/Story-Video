@@ -116,7 +116,7 @@ export function StepsPage() {
   const time = settings[`${section}_publish_time`] as string;
   const pubStep = Math.max(1, Number(settings[`${section}_publish_step`]) || 1);
   const outDir = section === "slides" ? settings.slides_output_dir : settings.broll_output_dir;
-  const engineName = settings.rewrite_engine === "claude_code" ? "Claude" : settings.rewrite_engine === "codex" ? "Codex" : "встроенная нейросеть";
+  const engineName = settings.rewrite_engine === "codex" ? "Codex" : "встроенная нейросеть";
 
   const voiceLine = useMemo(() => {
     const parts: string[] = [spec.label];

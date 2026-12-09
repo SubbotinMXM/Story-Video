@@ -108,22 +108,14 @@ class PlanCheckTests(unittest.TestCase):
         with mock.patch.object(self.en, "claude_account", lambda: {"logged_in": True, "plan": "max"}):
             self.assertEqual(self.en.plan_problem("claude_code", force=True), "")
 
-    def test_codex_free_is_rechecked_with_real_ping_and_token_refresh_clears_it(self) -> None:
-        from unittest import mock
-        plans = iter([{"plan": "free", "email": "a@b.c"}, {"plan": "plus", "email": "a@b.c"}])
-        ping = mock.Mock(return_value="ok")
-        with mock.patch.object(self.en, "codex_account", lambda: next(plans)), mock.patch.object(self.en, "run_codex", ping):
-            self.assertEqual(self.en.plan_problem("codex", force=True), "")
-        ping.assert_called_once()
-
-    def test_codex_still_free_after_ping_is_blocked_and_cached(self) -> None:
+    def test_codex_free_uses_account_data_without_model_ping(self) -> None:
         from unittest import mock
         acct = mock.Mock(return_value={"plan": "free", "email": "a@b.c"})
-        ping = mock.Mock(side_effect=RuntimeError("лимит"))
-        with mock.patch.object(self.en, "codex_account", acct), mock.patch.object(self.en, "run_codex", ping):
+        with mock.patch.object(self.en, "codex_account", acct), mock.patch.object(self.en, "run_codex") as ping:
             self.assertIn("ChatGPT", self.en.plan_problem("codex", force=True))
             self.en.plan_problem("codex")
-        self.assertEqual(ping.call_count, 1, "ответ помнится — запрос не повторяется")
+        acct.assert_called_once()
+        ping.assert_not_called()
 
     def test_unknown_plan_or_no_binary_does_not_block(self) -> None:
         from unittest import mock

@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from engine.core.cancel import CancelToken
-from engine.core.config import DATA_DIR
+from engine.core.config import DATA_DIR, PICKABLE_ENGINES
 from engine.core.logutil import log
 from engine.rewrite.engines import SUB_ENGINES, Result, RewriteError, rewrite_claude, rewrite_llm
 from engine.rewrite.prompts import DEFAULT_WORDS, fill, pick_words, word_range
@@ -24,8 +24,7 @@ ProgressCb = Callable[[float, str], None]
 REWRITES_DIR = DATA_DIR / "rewrites"
 ENGINES = {"llm": "Встроенная нейросеть, частями", "claude_code": "Claude через подписку",
            "codex": "Codex через подписку ChatGPT"}
-# что можно выбрать в интерфейсе: встроенная — только запасной вариант (порядок: выбранная → другая → встроенная)
-PICKABLE = {k: ENGINES[k] for k in ("claude_code", "codex")}
+PICKABLE = {k: ENGINES[k] for k in PICKABLE_ENGINES}
 
 
 @dataclass
@@ -46,6 +45,7 @@ class RewriteRequest:
     source_name: str = ""  # имя файла — название рерайта
     # для каких каналов (ключ): тот же донор для других каналов переписывается заново, в своей папке
     variant: str = ""
+    legacy_engine: str = ""  # для продолжения старой задачи без регенерации готового сценария
 
 
 @dataclass
@@ -105,7 +105,7 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     prompt = fill(req.prompt, language=language, words=req.words)
     story_file = folder / f"{safe_name(src.title)}.txt"
     package_path = folder / "описание.txt"
-    sig = hashlib.sha256("\u241f".join([src.text, prompt, req.words, req.engine]).encode("utf-8")).hexdigest()[:16]
+    sig = hashlib.sha256("\u241f".join([src.text, prompt, req.words, req.legacy_engine or req.engine]).encode("utf-8")).hexdigest()[:16]
     done = folder / "done.json"
     try:
         same = json.loads(done.read_text(encoding="utf-8")).get("sig") == sig and story_file.is_file()
@@ -125,10 +125,11 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     # пошаговый промпт (строка «===ШАГ===»): сначала отдельный разбор исходника, потом рерайт с этим разбором
     from engine.rewrite.analysis import FILE as ANALYSIS_FILE, analyze, split_steps, with_analysis
 
+    auxiliary = _auxiliary_engine(req)
     task, prompt = split_steps(prompt)
     if task:
         step(0.2, "Шаг 1: разбираю исходник — что мешает удержанию, фактические ошибки…")
-        found = analyze(task, src.text, folder, engine=req.engine, llm=req.llm, claude_model=req.claude_model,
+        found = analyze(task, src.text, folder, engine=auxiliary, llm=req.llm, claude_model=req.claude_model,
                         codex_model=req.codex_model, fallback=req.fallback, cancel=cancel)
         prompt = with_analysis(prompt, found)
         step(0.22, f"Шаг 2: рерайт с учётом разбора ({ANALYSIS_FILE})" if found else "Шаг 2: рерайт (разбор не получился)")
@@ -139,7 +140,7 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         from engine.rewrite import skeleton
 
         step(0.21, "Каркас оригинала: жанр, герои по ролям, повороты, финал…")
-        skel = skeleton.extract(src.text, folder, engine=req.engine, llm=req.llm, claude_model=req.claude_model,
+        skel = skeleton.extract(src.text, folder, engine=auxiliary, llm=req.llm, claude_model=req.claude_model,
                                 codex_model=req.codex_model, fallback=req.fallback, cancel=cancel)
         if skel:
             prompt = skeleton.with_skeleton(prompt, skel)
@@ -186,6 +187,11 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         package_file = package_path
         package_file.write_text(res.package.strip() + "\n", encoding="utf-8")
     done.write_text(json.dumps({"sig": sig}), encoding="utf-8")
+    if req.engine == "codex":
+        try:
+            (folder / f"codex_parts_{sig}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
     words = len(res.story.split())
     step(1.0, f"Рерайт готов: {words} слов ({note}). {rv.summary()}")
     return RewriteOutput(src, story_file, package_file, words, language, folder, note, review=rv.summary())
@@ -207,13 +213,18 @@ def _reuse_analysis(folder: Path) -> None:
             (folder / name).write_bytes(ready.read_bytes())
 
 
+def _auxiliary_engine(req: RewriteRequest) -> str:
+    """При наличии ключа Codex пишет сценарий, а разбор и проверка идут через встроенную нейросеть."""
+    return "llm" if req.engine == "codex" and req.llm and req.llm[0] else req.engine
+
+
 def _review_subs(req: RewriteRequest) -> list[tuple[str, str]]:
     """Кто проверяет рерайт: подписки по приоритету (с выбранной), без тех, у кого лимит или нет входа."""
     import time
 
     from engine.core import switches
 
-    if req.engine not in SUB_ENGINES:
+    if _auxiliary_engine(req) not in SUB_ENGINES:
         return []
     chain = switches.order_from(req.engine) if req.fallback else [req.engine]
     return [(e, _model_for(req, e)) for e in chain
@@ -282,8 +293,7 @@ def _why(exc: RewriteError) -> str:
 
 def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, folder: Path, sig: str, llm, step, cancel,
                                 task: str = "рерайт", plan_check=None):
-    """Подписки по приоритету — Claude → Codex (начиная с выбранной), потом встроенная нейросеть. Подписка не
-    смогла (лимит, нет входа, ошибка) — следующая; запасная берётся, только если в неё выполнен вход.
+    """Выбранная подписка, затем встроенная нейросеть.
     Оборвалась на середине — её начало остаётся, встроенная дописывает с места обрыва. О каждой смене —
     уведомление (что, на что, почему). → (результат, кто писал)."""
     import time
@@ -319,7 +329,8 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
             step(0.22, f"Пишу через {name}: у {SUB_ENGINES.get(prev, prev)} {reason}")
         try:
             res = rewrite_claude(prompt, source, words=req.words, model=_model_for(req, engine), cancel=cancel,
-                                 progress=lambda p, m: step(0.2 + 0.75 * p, m), engine=engine, plan_check=plan_check)
+                                 progress=lambda p, m: step(0.2 + 0.75 * p, m), engine=engine, plan_check=plan_check,
+                                 state_file=(folder / f"codex_parts_{sig}.json") if engine == "codex" else None)
         except RewriteError as exc:
             if exc.kind == "limit":
                 _block_claude(exc.until, engine)

@@ -39,7 +39,8 @@ LIGHT_MARKERS = ("luna", "mini", "nano", "lite", "flash")
 # не текстовые модели в общем списке сервиса
 _NOT_TEXT = ("image", "tts", "whisper", "embedding", "dall-e", "sora", "veo")
 # задачи, где нужна точность; остальные — light
-SMART_LABELS = ("judge", "rewrite_", "theme_context", "story_context", "stars_cast", "ai_prompts", "niche_similar")
+SMART_LABELS = ("judge", "rewrite_", "theme_context", "story_context", "stars_cast", "ai_prompts", "niche_similar",
+                "niche_verify", "niche_competition", "cover_title")
 # простые задачи: меньше скрытых размышлений (−20…40% токенов ответа). Проверено на запросах кадров
 # и главах — ответы те же; «none» не берём: у части моделей с ним ответ странно долгий
 LIGHT_REASONING = "low"
