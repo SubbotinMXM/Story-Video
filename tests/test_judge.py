@@ -7,7 +7,9 @@ import _isolate  # noqa: F401  (до импорта engine)
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -44,12 +46,24 @@ class FakeClient:
         self.busy_wait = 0
         self.prompts: list[str] = []
 
+    def vision_route(self, label, model):
+        from engine.slides.llm_models import reasoning_for
+
+        return (model or "smart", "fallback"), reasoning_for(label, vision=True)
+
     def complete_vision(self, *, label, system, user_text, image_b64, **kw):
         self.users.append(user_text)
         self.images.append(image_b64)
         ans = self.answers.pop(0)
         if isinstance(ans, Exception):
             raise ans
+        if kw.get("on_route"):
+            models, effort = self.vision_route(label, kw.get("model"))
+            if isinstance(ans, tuple):
+                ans, actual = ans
+            else:
+                actual = models[0]
+            kw["on_route"]((actual, effort))
         return ans
 
     def complete(self, *, label, system, user):
@@ -100,6 +114,75 @@ class JudgeTests(unittest.TestCase):
             self.assertEqual(len(frames), 2)
             sheet = jm.contact_sheet([frames, [image(Path(tmp) / "i.jpg", (10, 120, 10))]])
         self.assertGreater(len(sheet), 1000)
+
+    def test_only_exact_sheet_and_instructions_reuse_verdicts(self) -> None:
+        from engine.slides.judge import Judge
+
+        raw = verdicts((8, 8, 9, ""), (7, 7, 8, ""))
+        client = FakeClient([raw] * 8)
+        judge = Judge(client, japan_plan())
+        with tempfile.TemporaryDirectory() as tmp:
+            a = image(Path(tmp) / "a.jpg", (200, 30, 30))
+            b = image(Path(tmp) / "b.jpg", (30, 30, 200))
+            copy = a.with_name("elsewhere.jpg")
+            copy.write_bytes(a.read_bytes())
+            text = {"moment": "Fishing", "query": "boat"}
+            first = judge.rate([a, b], **text)
+            self.assertEqual(judge.rate([copy, b], **text), first)
+            self.assertEqual(judge.calls, 1)
+            for paths, context in [
+                ([b, a], text),
+                ([a, b], dict(text, moment="Market")),
+                ([a, b], dict(text, query="harbour")),
+                ([a, b], dict(text, opening=True)),
+                ([a, b], dict(text, opening=True, prime=True)),
+                ([a, b], dict(text, model="other")),
+                ([a, b], dict(text, label="judge_1")),
+            ]:
+                self.assertEqual(judge.rate(paths, **context), first)
+            self.assertEqual(judge.calls, 8)
+
+    def test_incomplete_and_fallback_vision_answers_are_retried(self) -> None:
+        from engine.slides.judge import Judge
+
+        full = verdicts((8, 8, 9, ""), (7, 7, 8, ""))
+        client = FakeClient([verdicts((8, 8, 9, "")), (full, "fallback"), full])
+        judge = Judge(client, japan_plan())
+        with tempfile.TemporaryDirectory() as tmp:
+            a = image(Path(tmp) / "a.jpg", (200, 30, 30))
+            b = image(Path(tmp) / "b.jpg", (30, 30, 200))
+            self.assertEqual(judge.rate([a, b])[1].reject, "нет оценки")
+            judge.rate([a, b])
+            self.assertEqual(judge.rate([a, b]), judge.rate([a, b]))
+        self.assertEqual(len(client.images), 3)
+
+    def test_concurrent_exact_sheet_shares_one_request(self) -> None:
+        from engine.slides.judge import Judge
+
+        client = FakeClient([verdicts((8, 8, 9, ""))])
+        judge = Judge(client, japan_plan())
+        entered, release = threading.Event(), threading.Event()
+        complete = client.complete_vision
+
+        def delayed(**kw):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return complete(**kw)
+
+        class WaitingFuture(Future):
+            def result(self, timeout=None):
+                release.set()
+                return super().result(timeout)
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as ex, \
+             mock.patch.object(client, "complete_vision", side_effect=delayed) as remote, \
+             mock.patch("engine.slides.judge.Future", WaitingFuture):
+            a = image(Path(tmp) / "a.jpg", (200, 30, 30))
+            first = ex.submit(judge.rate, [a])
+            self.assertTrue(entered.wait(5))
+            second = ex.submit(judge.rate, [a])
+        self.assertEqual(first.result(), second.result())
+        self.assertEqual(remote.call_count, 1)
 
     def test_photo_only_sheet_is_narrower_than_sheet_with_video(self) -> None:
         """Фото — один кадр в строке: пустую половину листа не отправляем (токены картинки); у видео — два кадра."""

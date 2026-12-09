@@ -9,12 +9,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from engine.core.cancel import CancelledError, CancelToken
 from engine.core.logutil import log
@@ -25,6 +28,8 @@ ProgressCb = Callable[[float, str], None]
 DESC_MAX = 4900  # YouTube — до 5000 символов
 COVER_DIR = "обложки"
 DEFAULT_DESC_CTA = "🔔 ПОДПИШИТЕСЬ НА КАНАЛ И ВКЛЮЧИТЕ КОЛОКОЛЬЧИК — новые истории выходят каждый день!"
+_CTA_CACHE = "description_cta_translations.json"
+_CTA_LOCKS = WeakValueDictionary()  # один перевод одного текста за раз, разные языки не ждут друг друга
 
 
 def chapters_file(folder: Path, video: str, pct: int) -> Path:
@@ -47,31 +52,69 @@ def description(cta: str, chapters: str) -> str:
 
 
 def localize_cta(cta: str, language: str, llm, cache: Path) -> str:
-    """Призыв на язык ролика (перевод запоминается в папке обложек)."""
+    """Призыв на язык ролика (готовый перевод переиспользуется между роликами)."""
     from engine.core.langdetect import detect_language
+    from engine.publish.store import LOCK, read_json, write_json
 
     code = (language or "").split("-")[0].lower()
     if not cta.strip() or not code or detect_language(cta) == code:
         return cta
+    system = "Ты переводчик текстов YouTube-канала. Отвечай только JSON."
+    user = (f"Переведи призыв на язык {cv.lang_label(code)}. Сохрани ЗАГЛАВНЫЕ буквы, эмодзи и тон. "
+            f'Ответ — JSON: {{"text": "..."}}\nПризыв: {cta}')
+    # Ключ API не пишем на диск. Смена текста, инструкции, языка или настройки модели требует нового перевода.
+    key = hashlib.sha256(json.dumps([system, user, (llm or ())[1:]], ensure_ascii=False).encode()).hexdigest()
+    old_key = f"{code}:{cta}"
+    with LOCK:
+        lock = _CTA_LOCKS.get(key)
+        if lock is None:
+            lock = _CTA_LOCKS[key] = threading.Lock()
+    with lock:
+        with LOCK:
+            old = _cta_file(cache).get(old_key)  # сохраняем перевод уже подготовленного ролика
+            if isinstance(old, str) and old.strip() and old != cta:
+                return old
+            out = read_json(_CTA_CACHE, {}).get(key)
+        if not isinstance(out, str) or not out.strip() or out == cta:
+            try:
+                data = cv._ask_text(llm, "desc_cta", system, user)
+            except Exception as exc:
+                log(f"Описание: призыв не перевёлся ({exc}) — оставляю как есть")
+                return cta
+            value = data.get("text")
+            out = value.strip() if isinstance(value, str) else ""
+            if not out or out == cta:
+                return cta
+            found = detect_language(out)
+            if found and found != code:
+                # Сомнительный перевод не переносим в другие ролики и дадим повторить.
+                return out
+            with LOCK:
+                stored = read_json(_CTA_CACHE, {})
+                stored[key] = out
+                try:
+                    write_json(_CTA_CACHE, stored)
+                except OSError as exc:
+                    log(f"Описание: не записал общий кэш призывов ({exc})")
+        with LOCK:
+            stored = _cta_file(cache)
+            stored[old_key] = out
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache.with_suffix(".tmp")
+                tmp.write_text(json.dumps(stored, ensure_ascii=False, indent=1), encoding="utf-8")
+                tmp.replace(cache)
+            except OSError as exc:
+                log(f"Описание: не записал кэш призыва ролика ({exc})")
+        return out
+
+
+def _cta_file(cache: Path) -> dict:
     try:
-        stored = json.loads(cache.read_text(encoding="utf-8"))
+        data = json.loads(cache.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        stored = {}
-    key = f"{code}:{cta}"
-    if key in stored:
-        return str(stored[key])
-    try:
-        data = cv._ask_text(llm, "desc_cta", "Ты переводчик текстов YouTube-канала. Отвечай только JSON.",
-                            f"Переведи призыв на язык {cv.lang_label(code)}. Сохрани ЗАГЛАВНЫЕ буквы, эмодзи и тон. "
-                            f'Ответ — JSON: {{"text": "..."}}\nПризыв: {cta}')
-        out = str(data.get("text") or "").strip() or cta
-    except Exception as exc:
-        log(f"Описание: призыв не перевёлся ({exc}) — оставляю как есть")
-        return cta
-    stored[key] = out
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps(stored, ensure_ascii=False, indent=1), encoding="utf-8")
-    return out
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 COVER_FAILED = "⚠ Обложка не сгенерировалась"

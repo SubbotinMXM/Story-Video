@@ -434,6 +434,7 @@ def _fill_kind(
     }
     # как выглядят уже взятые кадры: одинаковое фото с другого сайта или тот же клип — не берём
     looks = [fingerprint(pool.parent / str(item.get("path") or "")) for item in [*saved, *(exclude or [])]]
+    looks_lock = threading.Lock()
     unique_sec = sum(float(v.get("duration") or 0) for v in saved) if prefer_video else 0.0
     rejected = 0
     trials_left = max(need * 3, MAX_VIDEO_TRIALS if prefer_video else MAX_IMAGE_TRIALS)
@@ -460,6 +461,10 @@ def _fill_kind(
             return True
         return len(saved) + len(pending) >= need
 
+    def _duplicate(fp: int | None) -> bool:
+        with looks_lock:
+            return seen(fp, looks)
+
     def _job(cand: StockCandidate, hero: bool) -> dict | None:
         if cancel and cancel.is_cancelled():
             raise CancelledError("Остановлено пользователем")
@@ -475,6 +480,7 @@ def _fill_kind(
             hero=hero,
             min_height=MIN_HEIGHT,
             judge=judge,
+            duplicate=_duplicate,
         )
 
     # проверка LLM отвечает 15–50 с — кандидатов в работе больше, иначе пул собирается вдвое дольше
@@ -540,13 +546,12 @@ def _fill_kind(
                     Path(hit["trial"]).unlink(missing_ok=True)
                     continue
                 trial = Path(hit["trial"])
-                fp = fingerprint(trial)
-                if seen(fp, looks):
+                fp = hit["fp"]
+                if _duplicate(fp):
                     log(f"{kind}: такой кадр уже есть (другой сайт / тот же клип) — пропускаю")
                     trial.unlink(missing_ok=True)
                     rejected += 1
                     continue
-                looks.append(fp)
                 ext = trial.suffix or ".jpg"
                 n_name = len(saved)
                 dest = pool / f"{kind}_{n_name:02d}_{hit['provider']}{ext}"
@@ -572,6 +577,8 @@ def _fill_kind(
                         "quality": hit.get("quality"),
                     }
                 )
+                with looks_lock:
+                    looks.append(fp)
                 progress(
                     pct_lo
                     + (pct_hi - pct_lo)
@@ -601,6 +608,7 @@ def _evaluate_candidate(
     min_height: int,
     youtube=None,
     judge=None,
+    duplicate=None,
 ) -> dict | None:
     ext = ".mp4" if prefer_video else _ext_from_url(cand.download_url)
     trial = trials / f"{kind}_{cand.provider}_{cand.id}{ext}"
@@ -656,6 +664,12 @@ def _evaluate_candidate(
         log(f"Не по смыслу, меняю: {cand.provider} {cand.id} ({cand.query})")
         trial.unlink(missing_ok=True)
         return {"ok": False, "rejected": True}
+    fp = fingerprint(trial)
+    if duplicate is not None and duplicate(fp):
+        # Смотрим только на уже взятые кадры: соседний кандидат ещё может не пройти проверку.
+        log(f"{kind}: такой кадр уже есть (другой сайт / тот же клип) — пропускаю")
+        trial.unlink(missing_ok=True)
+        return {"ok": False, "rejected": True}
     quality = None
     if judge is not None and judge.enabled:
         judged = _judge_pool_item(judge, trial, cand, prefer_video=prefer_video)
@@ -667,6 +681,7 @@ def _evaluate_candidate(
     return {
         "ok": True,
         "trial": str(trial),
+        "fp": fp,
         "score": score,
         "duration": use_sec,
         "query": cand.query,

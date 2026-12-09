@@ -5,6 +5,7 @@ from __future__ import annotations
 import _isolate  # noqa: F401  (до импорта engine)
 
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -114,6 +115,43 @@ class ThemePoolTests(unittest.TestCase):
         self.assertGreater(need("place"), need("nature") - 1)
 
 
+class PoolDuplicatesTests(unittest.TestCase):
+    def test_only_taken_look_is_skipped_before_judge(self) -> None:
+        from engine.slides import theme_media as tm
+        from engine.slides.theme_plan import ThemePlan
+
+        candidates = [StockCandidate(provider="google", kind="photo", id=cid, query="photo",
+                                     preview_url="", download_url=f"https://example.test/{cid}.jpg")
+                      for cid in ("duplicate", "rejected", "replacement")]
+        looks = {"header.jpg": 0, "photo_google_duplicate.jpg": 0,
+                 "photo_google_rejected.jpg": (1 << 64) - 1, "photo_google_replacement.jpg": (1 << 64) - 1}
+
+        def download(http, url, dest, **kw):
+            dest.write_bytes(b"x" * 1000)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(tm, "_gather", return_value=candidates), \
+             mock.patch.object(tm, "get_clip"), \
+             mock.patch.object(tm, "_download", side_effect=download), \
+             mock.patch.object(tm, "_image_short_side", return_value=2000), \
+             mock.patch.object(tm, "_accept_samples", return_value=0.8), \
+             mock.patch.object(tm, "fingerprint", side_effect=lambda p: looks[p.name]), \
+             mock.patch.object(tm, "_judge_pool_item", side_effect=[None, (0.9, 8)]) as remote:
+            root = Path(tmp)
+            pool = root / "pool"
+            pool.mkdir()
+            got, rejected = tm._fill_kind(
+                None, {}, ThemePlan(), rng=random.Random(1), pool=pool, trials=root, frames=root,
+                kind="photo", queries=["photo"], req=mock.Mock(source_mix=None), cancel=None,
+                progress=lambda *a: None, pct_lo=0, pct_hi=1, sources=["google"], need=1,
+                exclude=[{"path": "header.jpg"}], judge=mock.Mock(enabled=True),
+            )
+        self.assertEqual([call.args[2].id for call in remote.call_args_list], ["rejected", "replacement"])
+        self.assertEqual(rejected, 2)
+        self.assertEqual([(item["id"], item["quality"]) for item in got], [("replacement", 8)])
+
+
 class LlmRetryTests(unittest.TestCase):
     def _client(self, handler):
         from engine.slides import llm_client as lc
@@ -137,6 +175,28 @@ class LlmRetryTests(unittest.TestCase):
             "id": "c", "object": "chat.completion", "created": 0, "model": "m",
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
         })
+
+    def test_judge_reuses_exact_vision_request_through_client(self) -> None:
+        from engine.slides.judge import Judge
+        from engine.slides.theme_plan import ThemePlan
+        from test_judge import image
+
+        calls = []
+
+        def handler(req):
+            calls.append(json.loads(req.content))
+            return self._ok('{"r": [[8, 8, 9, ""]]}')
+
+        judge = Judge(self._client(handler), ThemePlan())
+        self.addCleanup(judge.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = image(Path(tmp) / "photo.jpg", (200, 30, 30))
+            self.assertEqual(judge.rate([path], moment="scene", label="judge_4"),
+                             judge.rate([path], moment="scene", label="judge_4"))
+            for _ in range(2):
+                judge.rate([path], thematic=True, label="judge_pool_audit", model="m")
+        self.assertEqual(len(calls), 3, "обычный повтор из кэша, две контрольные проверки — свежие")
+        self.assertEqual(calls[0]["reasoning_effort"], "low")
 
     def test_retries_transient_then_succeeds(self) -> None:
         from engine.slides import llm_client as lc

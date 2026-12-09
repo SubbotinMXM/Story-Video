@@ -11,18 +11,20 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from engine.core.jsonish import json_object
 from engine.core.cancel import CancelledError
 from engine.core.logutil import log
 from engine.slides.ffprobe_util import grab_frame
-from engine.slides.llm_client import LLMClient
+from engine.slides.llm_client import LLMClient, service_down
 from engine.slides.story_context import JUDGE_AMBIGUITY_RULE
 from engine.slides.theme_plan import ThemePlan
 
@@ -38,6 +40,7 @@ _MAX_FAILS = 6
 _PAUSE_SEC = 3 * 60
 # перегруженный сервис: проверка кадра не стоит долгого ожидания — берём по CLIP
 _BUSY_WAIT = 90
+_SHEET_CACHE_SIZE = 256  # только на время подбора этого ролика
 
 _SYSTEM = """\
 You are a strict photo editor of a high-end documentary YouTube channel. You choose B-roll for a narrated film.
@@ -238,6 +241,8 @@ class Judge:
         self._lock = threading.Lock()
         self.calls = 0
         self._batcher: PoolBatcher | None = None
+        self._sheets: dict[tuple, list[Verdict]] = {}
+        self._inflight: dict[tuple, Future[list[Verdict] | None]] = {}
 
     def pool(self) -> PoolBatcher:
         """Проверка кадров пула листами по 4 (одна на ролик)."""
@@ -269,7 +274,7 @@ class Judge:
             rows = [_frames_of(p, Path(tmp), video=p.suffix.lower() in _VIDEO_EXT) for p in paths]
             if not all(rows):
                 return None
-            image = base64.b64encode(contact_sheet(rows)).decode()
+            sheet = contact_sheet(rows)
         what = (
             "This shot is a general theme shot for the film (no specific sentence)."
             if thematic or not moment.strip()
@@ -277,14 +282,57 @@ class Judge:
         )
         user = (f"FILM PASSPORT:\n{self.brief}\n\n{what}\n\n" + ((_OPENING_STORY if self.story else _OPENING) if opening else "")
                 + ((_PRIME_STORY if self.story else _PRIME) if prime else "") + f"Rate all {len(paths)} candidates.")
+        from engine.slides.llm_models import vision_tier
+
+        # На листах для аудита нужны свежие независимые ответы обеих моделей.
+        if service_down() or label == "judge_pool_audit" or (label == "judge_pool" and vision_tier(label) == "light"):
+            return self._rate_sheet(label, user, sheet, len(paths), model)
+        models, effort = self.client.vision_route(label, model)
+        route = (models[0], effort)
+        key = (_SYSTEM, user, hashlib.sha256(sheet).digest(), route)
+        with self._lock:
+            cached = self._sheets.get(key)
+            pending = self._inflight.get(key)
+            if cached is None and pending is None:
+                self._inflight[key] = Future()
+        if pending is not None:
+            cached = pending.result()
+        if cached is not None:
+            log(f"Проверка кадров [{label}]: тот же лист и запрос — из памяти")
+            return [replace(v) for v in cached]
+        if pending is not None:
+            return self._rate_sheet(label, user, sheet, len(paths), model)
+
+        used: list[tuple[str, str]] = []
+        reusable = None
         try:
-            raw = self.client.complete_vision(label=label, system=_SYSTEM, user_text=user, image_b64=image, model=model)
+            verdicts = self._rate_sheet(label, user, sheet, len(paths), model, models=models, used=used)
+            if verdicts is not None and used == [route] and all(v.reject != "нет оценки" for v in verdicts):
+                reusable = [replace(v) for v in verdicts]
+        except BaseException as exc:
+            with self._lock:
+                self._inflight.pop(key).set_exception(exc)
+            raise
+        with self._lock:
+            if reusable is not None:
+                if len(self._sheets) >= _SHEET_CACHE_SIZE:
+                    self._sheets.pop(next(iter(self._sheets)))
+                self._sheets[key] = reusable
+            self._inflight.pop(key).set_result(reusable)
+        return verdicts
+
+    def _rate_sheet(self, label: str, user: str, sheet: bytes, count: int, model: str | None, *,
+                    models: tuple[str, ...] | None = None, used: list[tuple[str, str]] | None = None) -> list[Verdict] | None:
+        image = base64.b64encode(sheet).decode()
+        try:
+            raw = self.client.complete_vision(label=label, system=_SYSTEM, user_text=user, image_b64=image, model=model,
+                                              models=models, on_route=used.append if used is not None else None)
         except CancelledError:
             raise
         except Exception as exc:
             self._failed(exc)
             return None
-        verdicts = _parse(raw, len(paths))
+        verdicts = _parse(raw, count)
         if verdicts is None:
             self._failed(ValueError(f"непонятный ответ: {raw[:120]!r}"))
             return None

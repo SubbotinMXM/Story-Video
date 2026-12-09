@@ -420,6 +420,39 @@ class CoverHelpersTest(unittest.TestCase):
             cv._client(None)
 
 
+class DescriptionCtaCacheTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = mock.patch.dict("os.environ", {"STORY_VIDEO_PUBLISH_DIR": str(self.root / "shared")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.llm = ("k", "u", "m")
+        self.cta = "🔔 ПОДПИШИСЬ НА КАНАЛ!"
+
+    def test_same_cta_and_language_reuse_translation_across_folders(self) -> None:
+        en = "🔔 SUBSCRIBE TO THE CHANNEL!"
+        es = "🔔 SUSCRÍBETE AL CANAL!"
+        with mock.patch.object(cv, "_ask_text", side_effect=[{"text": en}, {"text": es}, {"text": "JOIN US!"}]) as remote:
+            self.assertEqual(sm.localize_cta(self.cta, "en", self.llm, self.root / "a" / "cta.json"), en)
+            self.assertEqual(sm.localize_cta(self.cta, "en-US", self.llm, self.root / "b" / "cta.json"), en)
+            self.assertEqual(sm.localize_cta(self.cta, "es", self.llm, self.root / "c" / "cta.json"), es)
+            self.assertEqual(sm.localize_cta(self.cta + " 💡", "en", self.llm, self.root / "d" / "cta.json"), "JOIN US!")
+        self.assertEqual(remote.call_count, 3)
+
+    def test_preserves_existing_translation_and_retries_empty_answer(self) -> None:
+        cache = self.root / "cta.json"
+        cache.write_text(json.dumps({f"en:{self.cta}": "An existing translation"}), encoding="utf-8")
+        other = self.root / "other" / "cta.json"
+        en = "🔔 SUBSCRIBE TO THE CHANNEL!"
+        with mock.patch.object(cv, "_ask_text", side_effect=[{"text": ""}, {"text": en}]) as remote:
+            self.assertEqual(sm.localize_cta(self.cta, "en", self.llm, cache), "An existing translation")
+            self.assertEqual(sm.localize_cta(self.cta, "en", self.llm, other), self.cta)
+            self.assertEqual(sm.localize_cta(self.cta, "en", self.llm, other), en)
+        self.assertEqual(remote.call_count, 2)
+
+
 class SlidesMaterialsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.folder = Path(tempfile.mkdtemp())

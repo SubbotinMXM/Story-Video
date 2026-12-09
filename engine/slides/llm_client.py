@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable
 
 import httpx
 from openai import APIConnectionError, APITimeoutError, Omit, OpenAI
@@ -354,6 +355,13 @@ class LLMClient:
         alive = [m for m in models if (self.base_url, m) not in _rejected]
         return alive or models
 
+    def vision_route(self, label: str, model: str | None) -> tuple[tuple[str, ...], str]:
+        """Цепочка моделей и режим проверки кадра."""
+        from engine.slides.llm_models import reasoning_for
+
+        return (tuple(self.chain(label, model, vision=True)),
+                reasoning_for(label, vision=True) if self._reasoning_ok else "")
+
     def complete_vision(
         self,
         *,
@@ -364,6 +372,8 @@ class LLMClient:
         mime: str = "image/jpeg",
         model: str | None = None,
         subs: bool = True,
+        models: tuple[str, ...] | None = None,
+        on_route: Callable[[tuple[str, str]], None] | None = None,
     ) -> str:
         """Multimodal chat: text + одно изображение (base64). Сначала — подписки (Claude → Codex), см. _via_subs."""
         if subs:
@@ -378,7 +388,7 @@ class LLMClient:
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image_b64}"}},
         ]
         log(f"LLM VISION [{label}] → {self.base_url}/chat/completions img≈{len(image_b64)}b64")
-        return self._chat(label, system, user_content, model=model, vision=True)
+        return self._chat(label, system, user_content, model=model, vision=True, vision_models=models, on_route=on_route)
 
     def complete(self, *, label: str, system: str, user: str, model: str | None = None, subs: bool = True) -> str:
         """Текстовый запрос. Порядок для всех задач программы: Claude → Codex → встроенная нейросеть
@@ -439,7 +449,9 @@ class LLMClient:
             switches.report(task, prev, "llm", why)
         return None
 
-    def _chat(self, label: str, system: str, user, *, model: str | None, vision: bool) -> str:
+    def _chat(self, label: str, system: str, user, *, model: str | None, vision: bool,
+              vision_models: tuple[str, ...] | None = None,
+              on_route: Callable[[tuple[str, str]], None] | None = None) -> str:
         """Запрос с переходом по моделям: модель недоступна / не понимает картинки — следующая по цене;
         сервис перегружен — пробуем другие модели по кругу, между кругами ждём (не дольше busy_wait)."""
         from engine.slides import llm_models
@@ -454,7 +466,7 @@ class LLMClient:
         claude = not vision and claude_fallback_ok()
         busy_wait = min(self.busy_wait, CLAUDE_BUSY_WAIT) if claude else self.busy_wait
         connect_fails = 0
-        models = self.chain(label, model, vision=vision)
+        models = list(vision_models) if vision_models else self.chain(label, model, vision=vision)
         # простым задачам глубокие размышления не нужны: ответ (в 5 раз дороже входа) короче, качество то же
         extra: dict = {}
         if llm_models.reasoning_for(label, vision=vision) and self._reasoning_ok:
@@ -557,6 +569,8 @@ class LLMClient:
             raise RuntimeError(f"Пустой ответ модели {use_model}")
         log(f"{tag} OK  [{label}] ({ms} ms) model={use_model} out_chars={len(content)}{_usage_line(resp, label)}")
         _mark_up()
+        if on_route is not None:
+            on_route((use_model, extra.get("reasoning_effort", "")))
         return content.strip()
 
     def _create(self, model: str, messages: list, extra: dict):
