@@ -7,3 +7,6 @@ web/node_modules/
 assets/subscribe.mp4
 # собранный интерфейс (web/dist) коммитится: пользователю не нужен Node.js
 .coverage
+# старые копии музыки (бэкапы, в репозиторий не нужны)
+assets/music_old_freepd/
+assets/music_old_vocals/
