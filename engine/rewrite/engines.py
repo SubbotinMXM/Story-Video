@@ -1,4 +1,4 @@
-"""Переписывание сценария: встроенная LLM по частям или Claude через подписку (Claude Code).
+"""Переписывание сценария: Claude (Claude Code) или Codex по подписке, запасной путь — встроенная LLM по частям.
 
 Встроенная LLM за один ответ длинный текст (7–8 тысяч слов) не пишет, поэтому — по частям:
 1. План: LLM читает исходник целиком по промпту пользователя и составляет «паспорт» нового
@@ -132,6 +132,8 @@ def run_claude(prompt: str, *, model: str = "", timeout: float = CLAUDE_TIMEOUT,
     # свой короткий системный промпт вместо служебного промпта Claude Code (он про код, файлы и инструменты):
     # на каждый вызов ~6,5 тыс. токенов → ~0,8 тыс. (замер 14.11). Задание и правила — целиком в самом запросе
     cmd += ["--system-prompt", CLAUDE_SYSTEM]
+    # MCP-серверы из личных настроек Claude Code не подключаем: их инструменты в каждом запросе — лишние токены
+    cmd += ["--strict-mcp-config"]
     env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000"}
     # пустая временная папка: Claude Code не видит файлов проекта и ничего не трогает
     with tempfile.TemporaryDirectory() as tmp:
@@ -504,7 +506,8 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
     одинаковое начало Claude берёт из кеша, лимит подписки тратится меньше."""
     lo, hi = word_range(words)
     target = (lo + hi) // 2
-    state = _State(state_file) if engine == "codex" and state_file is not None else None
+    state = _State(state_file) if state_file is not None else None
+    who = SUB_ENGINES.get(engine, engine)
 
     def part(ask: str, want: int) -> tuple[str, str, str]:
         if cancel is not None:
@@ -514,14 +517,14 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
         key = hashlib.sha256(json.dumps([ask, want, model], ensure_ascii=False).encode("utf-8")).hexdigest()
         cached = state.data.get(key)
         if isinstance(cached, list) and len(cached) == 3 and all(isinstance(s, str) for s in cached):
-            log("Codex: часть сценария восстановлена из сохранённого ответа")
+            log(f"{who}: часть сценария восстановлена из сохранённого ответа")
             return cached[0], cached[1], cached[2]
         result = _claude_part(ask, want, model, cancel, engine)
         state.data[key] = result
         try:
             state.save()
         except OSError as exc:
-            log(f"Codex: не сохранилась готовая часть сценария ({exc})")
+            log(f"{who}: не сохранилась готовая часть сценария ({exc})")
         return result
 
     if target <= CLAUDE_PART_WORDS * 1.3:

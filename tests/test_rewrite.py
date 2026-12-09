@@ -402,10 +402,11 @@ class FallbackTests(unittest.TestCase):
                   mock.patch.object(rr, "fetch_source", lambda url, **kw: self.src),
                   mock.patch.object(rr, "rewrite_llm", fake_llm),
                   mock.patch("engine.slides.llm_client.LLMClient.complete", return_value='{"fixes": []}'),
-                  mock.patch.object(rr, "_sub_ready", lambda engine: engine == self.backup)):
+                  mock.patch.object(rr, "_sub_ready", lambda engine: engine in (self.primary, self.backup))):
             p.start()
             self.addCleanup(p.stop)
-        self.backup = ""  # запасная подписка по умолчанию без входа
+        self.primary = "claude_code"  # выбранная подписка: вход выполнен
+        self.backup = ""  # запасная подписка (Claude ↔ Codex): по умолчанию входа нет
 
     def req(self, **kw):
         return self.rr.RewriteRequest(url=self.src.url, prompt="на {языке}", words="1000–1200", engine="claude_code",
@@ -421,7 +422,7 @@ class FallbackTests(unittest.TestCase):
             return got
         return mock.patch.object(self.rr, "rewrite_claude", fake)
 
-    def test_claude_limit_skips_codex_even_when_logged_in(self) -> None:
+    def test_claude_limit_goes_to_codex_when_logged_in(self) -> None:
         import time
 
         self.backup = "codex"
@@ -429,13 +430,39 @@ class FallbackTests(unittest.TestCase):
         whole = en.Result("Слово " * 1100, "Пакет", complete=True)
         with self.claude(None, by_engine={"claude_code": limit, "codex": whole}):
             out = self.rr.rewrite_video(self.req())
-        self.assertEqual(self.engines_used, ["claude_code"])
-        self.assertIn("встроенная нейросеть", out.engine_note)
+        self.assertEqual(self.engines_used, ["claude_code", "codex"])
+        self.assertIn("Codex", out.engine_note)
         self.assertIn("лимит", out.engine_note)
+        self.assertEqual(self.llm_calls, [], "встроенная не понадобилась")
+
+    def test_claude_without_login_goes_to_codex_without_starting_claude(self) -> None:
+        self.primary, self.backup = "", "codex"
+        whole = en.Result("Слово " * 1100, "Пакет", complete=True)
+        with self.claude(whole):
+            out = self.rr.rewrite_video(self.req())
+        self.assertEqual(self.engines_used, ["codex"])
+        self.assertIn("не выполнен вход", out.engine_note)
+        self.assertEqual(self.llm_calls, [])
+
+    def test_no_subscription_ready_writes_with_builtin(self) -> None:
+        self.primary = ""
+        with self.claude(None):
+            out = self.rr.rewrite_video(self.req())
+        self.assertEqual(getattr(self, "engines_used", []), [])
         self.assertEqual(self.llm_calls, [""])
+        self.assertIn("встроенная", out.engine_note)
+
+    def test_both_subscriptions_fail_then_builtin(self) -> None:
+        self.backup = "codex"
+        auth = en.RewriteError("нет входа", kind="auth")
+        with self.claude(auth):
+            out = self.rr.rewrite_video(self.req())
+        self.assertEqual(self.engines_used, ["claude_code", "codex"])
+        self.assertEqual(self.llm_calls, [""])
+        self.assertIn("встроенная", out.engine_note)
 
     def test_switches_are_reported_with_reason(self) -> None:
-        """При лимите Claude уведомляем о переходе на встроенную нейросеть."""
+        """Каждая автосмена — уведомление: Claude → Codex (лимит), Codex → встроенная (нет входа)."""
         import time
 
         from engine.core import switches
@@ -445,20 +472,24 @@ class FallbackTests(unittest.TestCase):
         self.addCleanup(switches.set_callback, None)
         self.backup = "codex"
         limit = en.RewriteError("лимит", kind="limit", until=time.time() + 1800)
-        with self.claude(limit):
+        auth = en.RewriteError("нет входа", kind="auth")
+        with self.claude(None, by_engine={"claude_code": limit, "codex": auth}):
             self.rr.rewrite_video(self.req())
         self.assertEqual([(g["from"], g["to"]) for g in got],
-                         [("Claude", "встроенная нейросеть")])
+                         [("Claude", "Codex (ChatGPT)"), ("Codex (ChatGPT)", "встроенная нейросеть")])
         self.assertIn("лимит подписки до", got[0]["reason"])
+        self.assertIn("не выполнен вход", got[1]["reason"])
         self.assertEqual(got[0]["task"], "рерайт")
 
-    def test_codex_selected_order_has_no_other_subscription(self) -> None:
+    def test_subscription_order_claude_then_codex(self) -> None:
         from engine.core import switches
 
-        self.assertEqual(switches.order_from("claude_code"), ["claude_code"])
-        self.assertEqual(switches.order_from("codex"), ["codex"])
+        self.assertEqual(switches.order_from("claude_code"), ["claude_code", "codex"])
+        self.assertEqual(switches.order_from("codex"), ["codex", "claude_code"])
+        self.assertEqual(switches.order_from("llm"), [])
 
     def test_codex_engine_with_its_own_model(self) -> None:
+        self.primary = "codex"
         whole = en.Result("Слово " * 1100, "Пакет", complete=True)
         seen = {}
 
@@ -488,6 +519,9 @@ class FallbackTests(unittest.TestCase):
         req.fallback = False
         self.assertEqual(self.rr._auxiliary_engine(req), "llm")
         self.assertEqual(self.rr._review_subs(req), [])
+        claude = self.rr.RewriteRequest(url=self.src.url, prompt="тест", engine="claude_code", llm=("k", "u", "m"))
+        self.assertEqual(self.rr._auxiliary_engine(claude), "llm", "Claude тоже тратится только на сам текст")
+        self.assertEqual(self.rr._review_subs(claude), [])
 
     def test_limit_before_answer_writes_with_builtin_and_remembers(self) -> None:
         import time

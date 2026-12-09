@@ -198,6 +198,7 @@ export type Meta = {
   rewrite_languages: { id: string; label: string }[];
   rewrite_engines: Record<string, string>;
   rewrite_auto_model: string;
+  claude_models: { id: string; label: string }[];
   ffmpeg: boolean;
   desktop: boolean;
 };
@@ -472,6 +473,9 @@ export const api = {
   reveal: (path: string) => request<{ ok: boolean }>("POST", "/api/reveal", { path }),
   nexlev: () => request<{ channels: { channel_id: string; label: string }[] }>("GET", "/api/publish/nexlev"),
   open: (path: string) => request<{ ok: boolean }>("POST", "/api/open", { path }),
+  claudeStatus: () => request<SubStatus>("GET", "/api/claude/status"),
+  claudeCheck: () => request<{ ok: boolean; message: string }>("POST", "/api/claude/check"),
+  claudeTerminal: (action: SubAction = "login") => request<{ ok: boolean }>("POST", "/api/claude/terminal", { action }),
   codexStatus: () => request<SubStatus>("GET", "/api/codex/status"),
   codexCheck: () => request<{ ok: boolean; message: string }>("POST", "/api/codex/check"),
   codexTerminal: (action: SubAction = "login") => request<{ ok: boolean }>("POST", "/api/codex/terminal", { action }),

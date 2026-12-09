@@ -43,6 +43,13 @@ def report(task: str, frm: str, to: str, reason: str) -> None:
             pass
 
 
+# порядок подписок для написания сценария: сначала Claude, потом Codex (ChatGPT); после них — встроенная нейросеть
+SUB_ORDER = ("claude_code", "codex")
+
+
 def order_from(first: str) -> list[str]:
-    """Подписку можно использовать только по явному выбору, запасной путь — встроенная нейросеть."""
-    return [first] if first in ("codex", "claude_code") else []
+    """Подписки по приоритету, начиная с выбранной: claude_code → [claude_code, codex]; codex → [codex, claude_code];
+    встроенная (llm) — подписки не нужны."""
+    if first not in SUB_ORDER:
+        return []
+    return [first, *(e for e in SUB_ORDER if e != first)]

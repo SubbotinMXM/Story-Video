@@ -316,7 +316,7 @@ export function useSource(section: Section) {
             options={prompts.map((p) => ({ value: p.id, label: p.name }))}
           />
         </Field>
-        <Field label="Чем переписывать" hint={settings.rewrite_engine === "codex" ? "Запасной вариант — встроенная нейросеть" : undefined}>
+        <Field label="Чем переписывать" hint={settings.rewrite_engine === "claude_code" ? "Не смог — Codex, потом встроенная нейросеть" : settings.rewrite_engine === "codex" ? "Не смог — Claude, потом встроенная нейросеть" : undefined}>
           <Select
             value={settings.rewrite_engine}
             onChange={(v) => update({ rewrite_engine: v })}
@@ -371,7 +371,7 @@ export function useSource(section: Section) {
     kind === "text" ? "Вставь текст" : kind === "audio" ? "Выбери аудио" : kind === "links" ? "Вставь ссылки на ролики" : "Укажи каналы";
   const publishOn = Boolean(settings[`${section}_publish` as keyof typeof settings]);
   const publishTo = ((settings[`${section}_publish_channels` as keyof typeof settings] as string[] | undefined) ?? []).length;
-  const engine = settings.rewrite_engine === "codex" ? "Codex" : "встроенная нейросеть";
+  const engine = settings.rewrite_engine === "claude_code" ? "Claude" : settings.rewrite_engine === "codex" ? "Codex" : "встроенная нейросеть";
   const steps = [
     ...(rewriting ? [`рерайт (${engine})`, ...(settings.rewrite_review ? ["твоя проверка текста"] : [])] : []),
     kind === "audio" ? "твоя озвучка" : "озвучка",

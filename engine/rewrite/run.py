@@ -187,9 +187,9 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         package_file = package_path
         package_file.write_text(res.package.strip() + "\n", encoding="utf-8")
     done.write_text(json.dumps({"sig": sig}), encoding="utf-8")
-    if req.engine == "codex":
+    for eng in SUB_ENGINES:
         try:
-            (folder / f"codex_parts_{sig}.json").unlink(missing_ok=True)
+            _parts_file(folder, eng, sig).unlink(missing_ok=True)
         except OSError:
             pass
     words = len(res.story.split())
@@ -214,8 +214,9 @@ def _reuse_analysis(folder: Path) -> None:
 
 
 def _auxiliary_engine(req: RewriteRequest) -> str:
-    """При наличии ключа Codex пишет сценарий, а разбор и проверка идут через встроенную нейросеть."""
-    return "llm" if req.engine == "codex" and req.llm and req.llm[0] else req.engine
+    """Подписка (Claude / Codex) пишет только сценарий; разбор, каркас и проверка при наличии ключа LLM идут через
+    встроенную нейросеть — лимит подписки уходит на сам текст."""
+    return "llm" if req.engine in SUB_ENGINES and req.llm and req.llm[0] else req.engine
 
 
 def _review_subs(req: RewriteRequest) -> list[tuple[str, str]]:
@@ -267,6 +268,11 @@ def _block_claude(until: float | None, engine: str = "claude_code") -> None:
     f.write_text(json.dumps({"until": until or time.time() + LIMIT_DEFAULT_SEC}), encoding="utf-8")
 
 
+def _parts_file(folder: Path, engine: str, sig: str) -> Path:
+    """Готовые части сценария подписки: повтор задачи берёт их, лимит второй раз не тратится."""
+    return folder / f"{'codex' if engine == 'codex' else 'claude'}_parts_{sig}.json"
+
+
 def _model_for(req: RewriteRequest, engine: str) -> str:
     return req.codex_model if engine == "codex" else req.claude_model
 
@@ -293,7 +299,8 @@ def _why(exc: RewriteError) -> str:
 
 def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, folder: Path, sig: str, llm, step, cancel,
                                 task: str = "рерайт", plan_check=None):
-    """Выбранная подписка, затем встроенная нейросеть.
+    """Подписки по приоритету (Claude → Codex, начиная с выбранной), затем встроенная нейросеть. Подписка без входа,
+    без установки, на бесплатном тарифе или с исчерпанным лимитом пропускается.
     Оборвалась на середине — её начало остаётся, встроенная дописывает с места обрыва. О каждой смене —
     уведомление (что, на что, почему). → (результат, кто писал)."""
     import time
@@ -320,9 +327,17 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
             first_reason = first_reason or why
             notes.append(f"{name}: {why}")
             continue
-        if n > 0 and not _sub_ready(engine):
-            log(f"Рерайт: запасная подписка {name} без входа — пропускаю")
-            notes.append(f"{name}: не выполнен вход")
+        if not _sub_ready(engine):
+            from engine.rewrite.engines import plan_problem
+
+            why = "бесплатный тариф" if plan_problem(engine) else "не установлен или не выполнен вход"
+            if not req.fallback:
+                raise RewriteError(f"{name}: {why} — включи запасной вариант или выбери другую нейросеть")
+            log(f"Рерайт: {name} — {why}, пропускаю")
+            step(0.2, f"{name}: {why} — беру следующий инструмент")
+            prev, reason = engine, why
+            first_reason = first_reason or why
+            notes.append(f"{name}: {why}")
             continue
         if prev:
             switches.report(task, prev, engine, reason)
@@ -330,7 +345,7 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
         try:
             res = rewrite_claude(prompt, source, words=req.words, model=_model_for(req, engine), cancel=cancel,
                                  progress=lambda p, m: step(0.2 + 0.75 * p, m), engine=engine, plan_check=plan_check,
-                                 state_file=(folder / f"codex_parts_{sig}.json") if engine == "codex" else None)
+                                 state_file=_parts_file(folder, engine, sig))
         except RewriteError as exc:
             if exc.kind == "limit":
                 _block_claude(exc.until, engine)

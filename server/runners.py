@@ -1618,10 +1618,13 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         _publish_opts(cfg, "slides")
     _need_tts(cfg, None)
     if engine == "llm" and not _llm_opt(cfg):
-        raise ValueError("Нет ключа встроенной нейросети (Настройки → LLM) — или выбери Codex через подписку")
+        raise ValueError("Нет ключа встроенной нейросети (Настройки → LLM) — или выбери Claude / Codex через подписку")
     from engine.rewrite.engines import plan_problem
 
-    if why := plan_problem(engine):  # бесплатный тариф: останавливаем до рерайта, а не на половине текста
+    fallback = bool(cfg.get("rewrite_fallback", True))
+    # бесплатный тариф без запасного пути: останавливаем до рерайта, а не на половине текста
+    # (с запасным путём такая подписка просто пропускается — дальше Codex / встроенная)
+    if not fallback and (why := plan_problem(engine)):
         raise ValueError(why)
     # призывы — только тексты из полей раздела (вставляются при сборке ролика), нейросеть своих не пишет
     prompt_text = str(prompt["text"]) + NO_CTA
@@ -1629,7 +1632,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         url=url, prompt=prompt_text, language=str(params.get("language") or cfg.get("rewrite_language") or ""),
         words=str(params.get("words") or cfg.get("rewrite_words") or "7000–8000"), engine=engine,
         llm=_rewrite_llm(cfg), claude_model=_s(cfg, "claude_model"), codex_model=_s(cfg, "codex_model"),
-        fallback=bool(cfg.get("rewrite_fallback", True)), section=section,
+        fallback=fallback, section=section,
         source_text=source_text, source_name=source_name, variant=_donor_variant(cfg, section),
         legacy_engine="claude_code" if requested_engine == "claude_code" else "",
     )
@@ -1637,7 +1640,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
         from engine.slides.paths import DESKTOP
 
-        if why := plan_problem(engine):  # задача могла ждать в очереди: тариф проверяем заново перед самим рерайтом
+        if not fallback and (why := plan_problem(engine)):  # задача ждала в очереди: тариф — заново перед рерайтом
             raise ValueError(why)
         nonlocal url, req
         from dataclasses import replace as _replace

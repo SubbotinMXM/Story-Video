@@ -54,8 +54,9 @@ export function RewriteSettingsCard() {
     <Card title="Переписывание сценариев" description="Ролик YouTube по ссылке → уникальный текст по промпту раздела.">
       <div className="stack">
         <div className="muted small">
-          В карточке «Исходник» выбери встроенную нейросеть или Codex для написания сценария. Здесь можно войти в Codex
-          и настроить модели.
+          Сценарий пишет нейросеть, выбранная в карточке «Исходник». Порядок по умолчанию:{" "}
+          <b>Claude → Codex → встроенная нейросеть</b> — не смогла одна (нет входа, кончился лимит, ошибка), пишет следующая.
+          Здесь — вход в аккаунты и модели.
         </div>
         <div className="grid grid-2">
           <Field
@@ -72,6 +73,20 @@ export function RewriteSettingsCard() {
             <datalist id="rewrite-llm-models">
               {meta.llm_models.map((m) => (
                 <option key={m} value={m} />
+              ))}
+            </datalist>
+          </Field>
+          <Field label="Модель Claude" hint="Через Claude Code по подписке. Можно вписать и точное имя модели">
+            <input
+              className="input mono"
+              list="claude-models"
+              value={settings.claude_model ?? ""}
+              placeholder="по умолчанию подписки"
+              onChange={(e) => update({ claude_model: e.target.value })}
+            />
+            <datalist id="claude-models">
+              {(meta.claude_models ?? []).filter((m) => m.id).map((m) => (
+                <option key={m.id} value={m.id} label={m.label} />
               ))}
             </datalist>
           </Field>
@@ -94,13 +109,20 @@ export function RewriteSettingsCard() {
           checked={settings.rewrite_fallback}
           onChange={(v) => update({ rewrite_fallback: v })}
           label="Если у подписки кончился лимит — запасной вариант"
-          description="Если Codex недоступен, встроенная нейросеть продолжит рерайт с того же места. Готовое начало сохраняется."
+          description="Claude не смог (нет входа, кончился лимит, ошибка) — пишет Codex, если в него выполнен вход, иначе встроенная нейросеть. Оборвался на середине — начало остаётся, встроенная продолжает с места обрыва. Пока лимит не снимется, следующие ролики сразу идут запасным путём."
         />
         <div className="notice small">
-          <b>Встроенная нейросеть готовит ролик и материалы для выкладки.</b> При выборе Codex для рерайта его подписка
-          используется для написания текста. Разбор исходника и проверка идут через встроенную нейросеть при наличии ключа LLM.
+          <b>Встроенная нейросеть готовит ролик и материалы для выкладки.</b> Подписки Claude и Codex тратятся только на
+          написание текста. Разбор исходника, каркас и проверка идут через встроенную нейросеть при наличии ключа LLM.
         </div>
         <div className="grid grid-2">
+          <SubAccount
+            name="Claude"
+            what="подписка Claude (Pro / Max)"
+            status={api.claudeStatus}
+            terminal={api.claudeTerminal}
+            check={api.claudeCheck}
+          />
           <SubAccount
             name="Codex"
             what="подписка ChatGPT (Plus / Pro)"

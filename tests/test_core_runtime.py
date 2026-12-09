@@ -453,10 +453,13 @@ class ConfigTests(unittest.TestCase):
             self.addCleanup(p.stop)
         self.addCleanup(self.tmp.cleanup)
 
-    def test_legacy_claude_rewrite_engine_becomes_builtin(self) -> None:
-        """Старые настройки Claude переходят на встроенную нейросеть, выбор Codex сохраняется."""
+    def test_rewrite_engine_choice_kept_unknown_becomes_claude(self) -> None:
+        """Claude, Codex и встроенная сохраняются как выбраны; неизвестное значение — порядок по умолчанию (Claude)."""
         self.cfg_path.write_text(json.dumps({"rewrite_engine": "claude_code"}), encoding="utf-8")
-        self.assertEqual(cfg_mod.load_config()["rewrite_engine"], "llm")
+        self.assertEqual(cfg_mod.load_config()["rewrite_engine"], "claude_code")
+        self.cfg_path.write_text(json.dumps({"rewrite_engine": "gemini"}), encoding="utf-8")
+        self.assertEqual(cfg_mod.load_config()["rewrite_engine"], "claude_code")
+        self.assertEqual(cfg_mod.save_config({"rewrite_engine": "llm"})["rewrite_engine"], "llm")
         self.assertEqual(cfg_mod.save_config({"rewrite_engine": "codex"})["rewrite_engine"], "codex")
         self.assertEqual(cfg_mod.load_config()["rewrite_engine"], "codex")
 

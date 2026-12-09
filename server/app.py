@@ -120,6 +120,15 @@ def _cover_meta() -> dict[str, Any]:
     }
 
 
+# модели Claude Code (псевдонимы CLI — всегда последняя версия семейства)
+CLAUDE_MODELS = [
+    {"id": "", "label": "По умолчанию подписки"},
+    {"id": "opus", "label": "Opus — самый сильный, лимит тратится быстрее"},
+    {"id": "sonnet", "label": "Sonnet — быстрее, лимита хватает надолго"},
+    {"id": "haiku", "label": "Haiku — самый быстрый и простой"},
+]
+
+
 def _rewrite_meta() -> dict[str, Any]:
     from engine.rewrite.prompts import DEFAULT_PROMPTS, LANGUAGES, SECTIONS
     from engine.rewrite.run import PICKABLE
@@ -130,6 +139,7 @@ def _rewrite_meta() -> dict[str, Any]:
         "rewrite_languages": [{"id": k, "label": v[0].capitalize()} for k, v in LANGUAGES.items()],
         "rewrite_engines": PICKABLE,
         "rewrite_auto_model": _rewrite_auto_model(),
+        "claude_models": CLAUDE_MODELS,
     }
 
 
@@ -1211,6 +1221,27 @@ def open_file(body: PathIn) -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.get("/api/claude/status")
+def claude_status() -> dict[str, Any]:
+    """Claude Code: установлен ли, выполнен ли вход и в какой аккаунт (почта, тариф)."""
+    from engine.rewrite.engines import claude_account
+
+    return claude_account()
+
+
+@app.post("/api/claude/check")
+def claude_check() -> dict[str, Any]:
+    """Пробный запрос к Claude Code (только по кнопке «Проверить»): установлен ли и выполнен ли вход."""
+    from engine.core.config import load_config
+    from engine.rewrite.engines import RewriteError, run_claude
+
+    try:
+        answer = run_claude("Ответь одним словом: готово", model=str(load_config().get("claude_model") or ""), timeout=120)
+    except RewriteError as exc:
+        return {"ok": False, "message": str(exc)}
+    return {"ok": True, "message": f"Claude отвечает: {answer.strip()[:60]}"}
+
+
 class SubLoginIn(BaseModel):
     action: str = "login"  # login — войти; switch — выйти и войти в другой аккаунт; install — поставить и войти
 
@@ -1226,6 +1257,26 @@ def _terminal(cmd: str) -> None:
 
 
 _DONE_HINT = "; echo; echo 'Готово — вернись в Story Video и нажми «Обновить»'"
+
+
+@app.post("/api/claude/terminal")
+def claude_terminal(body: SubLoginIn | None = None) -> dict[str, bool]:
+    """Claude Code: войти / сменить аккаунт / установить. Вход — подписка Claude (браузер)."""
+    from engine.rewrite.engines import claude_binary
+
+    action = (body.action if body else "login") or "login"
+    path = claude_binary()
+    if not path:
+        _terminal("curl -fsSL https://claude.ai/install.sh | bash && ~/.local/bin/claude auth login --claudeai" + _DONE_HINT)
+        return {"ok": True}
+    q = f"'{path}'"
+    if action == "switch":
+        _terminal(f"{q} auth logout; {q} auth login --claudeai" + _DONE_HINT)
+    elif action == "logout":
+        subprocess.run([path, "auth", "logout"], capture_output=True, timeout=30, check=False)
+    else:
+        _terminal(f"{q} auth login --claudeai" + _DONE_HINT)
+    return {"ok": True}
 
 
 @app.get("/api/codex/status")
