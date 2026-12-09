@@ -3,7 +3,7 @@ import { WifiOff } from "lucide-react";
 import { api } from "../lib/api";
 import { useJobs } from "../lib/store";
 
-/** Плашка «нет доступа к YouTube»: отключился VPN — задачи с YouTube на паузе, программа переподключает VPN сама. */
+/** Плашка «нет доступа к YouTube»: задачи ждут связи, сторож показывает текущее действие. */
 export function NetBanner() {
   const { net } = useJobs();
   const [checking, setChecking] = useState(false);
@@ -32,8 +32,8 @@ export function NetBanner() {
           Нет доступа к YouTube{at ? ` с ${at}` : ""}
           {mins ? ` (${mins} мин)` : ""}
         </b>{" "}
-        — похоже, отключился VPN. Выкладка и задачи с YouTube ждут (попытки не
-        тратятся), ролики собираются дальше: {net.action || "переподключаю VPN"}
+        — задачи с YouTube ждут (попытки не тратятся), ролики собираются дальше:{" "}
+        {net.action || "жду восстановления связи"}
         . Продолжит сама, как только связь вернётся.
       </div>
       <button

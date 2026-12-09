@@ -62,21 +62,29 @@ class RepairTests(_NetCase):
              mock.patch.object(netguard, "_connect", lambda *a: calls.append("connect")), \
              mock.patch.object(netguard, "_restart", lambda *a: calls.append("restart")):
             netguard._set(False, "x")
-            netguard._repair({})
-            netguard._repair({})  # минута ещё не прошла — не дёргаем VPN снова
+            netguard._state.down_since -= netguard.RESTART_AFTER + 1  # долго не было связи ещё до выкладки
+            netguard._repair({}, lambda: True)
+            netguard._repair({}, lambda: True)  # минута ещё не прошла — не дёргаем VPN снова
             self.assertEqual(calls, ["connect"])
-            netguard._state.down_since -= netguard.RESTART_AFTER + 1
+            netguard._state.repair_since -= netguard.RESTART_AFTER + 1
             netguard._state.last_connect = 0
-            netguard._repair({})
+            netguard._repair({}, lambda: True)
             self.assertEqual(calls, ["connect", "restart"], "«подключиться» не помогло — перезапуск приложения VPN")
             netguard._state.last_connect = 0
-            netguard._repair({})
+            netguard._repair({}, lambda: True)
             self.assertEqual(calls[-1], "connect", "перезапуск — не чаще раза в 15 мин, между ними — «подключиться»")
         self.assertEqual(netguard.snapshot()["restarts"], 1)
 
     def test_reconnect_can_be_turned_off(self) -> None:
         self.assertIsNone(netguard.vpn_app({"vpn_reconnect": False}))
         self.assertIsNone(netguard.vpn_app({"vpn_app": "НетТакого"}))
+
+    def test_happ_does_not_connect_if_publish_ended_while_app_was_opening(self) -> None:
+        with mock.patch.object(netguard, "_running", return_value=False), \
+                mock.patch.object(netguard.time, "sleep"), mock.patch.object(netguard.subprocess, "run") as run:
+            netguard._connect("Happ", "/Applications/Happ.app", "happ://connect", mock.Mock(side_effect=[True, True, False]))
+        self.assertEqual(run.call_args.args[0], ["open", "-g", "-a", "/Applications/Happ.app"])
+        self.assertEqual(run.call_count, 1)
 
 
 class QueueTests(_NetCase, _ManagerCase):
@@ -97,11 +105,11 @@ class QueueTests(_NetCase, _ManagerCase):
             return "Выкладка", run
 
         m = jobs_mod.JobManager(builder)
-        with mock.patch.object(netguard, "check_now", lambda: (netguard._set(False, "ERR_FAILED"), False)[1]):
+        with mock.patch.object(netguard, "check_now", lambda **kw: (netguard._set(False, "ERR_FAILED"), False)[1]):
             job = m.add(m.create("publish", {}))
             _wait(lambda: job.state.get("wait_net") and job.status == jobs_mod.QUEUED)
         self.assertNotIn("auto_retries", job.state, "обрыв связи — попытка не засчитана")
-        self.assertIn("VPN", job.message)
+        self.assertIn("Нет связи с YouTube", job.message)
         time.sleep(0.3)
         self.assertEqual(len(runs), 1, "пока связи нет — задача не начинается")
         netguard._set(True, "")
@@ -149,6 +157,29 @@ class QueueTests(_NetCase, _ManagerCase):
         self.assertFalse(started.is_set())
         netguard._set(True, "")
         self.assertTrue(started.wait(3), "связь вернулась — не ждём часовую паузу")
+
+    def test_only_active_or_ready_publish_needs_vpn(self) -> None:
+        m = jobs_mod.JobManager(lambda kind, params, state: (kind, lambda *a: {}))
+        with m._lock:
+            analytics = m.create("analytics", {})
+            analytics.status = jobs_mod.RUNNING
+            m._jobs.append(analytics)
+            self.assertTrue(m.needs_net())
+            self.assertFalse(m.needs_publish_vpn())
+            pub = m.create("publish", {})
+            pub.status = jobs_mod.QUEUED
+            pub.state["retry_at"] = time.time() + 3600
+            m._jobs.append(pub)
+            self.assertFalse(m.needs_publish_vpn(), "будущий повтор не должен включать VPN")
+            pub.state.pop("retry_at")
+            self.assertFalse(m.needs_publish_vpn(), "выкладка ещё ждёт окончания аналитики")
+            analytics.status = jobs_mod.DONE
+            self.assertTrue(m.needs_publish_vpn(), "выкладка может ждать сеть ещё до старта")
+            pub.status = jobs_mod.RUNNING
+            self.assertTrue(m.needs_publish_vpn())
+            pub.cancel.cancel()
+            self.assertFalse(m.needs_publish_vpn())
+            m._jobs.clear()
 
 
 class MemoryTests(_ManagerCase):
@@ -216,7 +247,7 @@ class IdleTests(_NetCase):
             raise SystemExit  # один оборот цикла
 
         with mock.patch.object(netguard, "probe", probe), \
-                mock.patch.object(netguard, "_repair", lambda cfg: calls.__setitem__("repair", calls["repair"] + 1)), \
+                mock.patch.object(netguard, "_repair", lambda *a: calls.__setitem__("repair", calls["repair"] + 1)), \
                 mock.patch.object(netguard.time, "sleep", lambda s: None), \
                 mock.patch.object(netguard._wake, "wait", fake_wait), \
                 mock.patch.dict("os.environ", {}, clear=False), \
@@ -225,9 +256,39 @@ class IdleTests(_NetCase):
             import os
             os.environ.pop("STORY_VIDEO_NO_BACKGROUND", None)
             with self.assertRaises(SystemExit):
-                netguard.loop(lambda: {}, lambda: False)
+                netguard.loop(lambda: {}, lambda: False, lambda: False)
         self.assertEqual(calls, {"probe": 0, "repair": 0})
         self.assertFalse(netguard.is_down(), "без задач плашка «нет доступа» не висит")
+
+    def test_analytics_checks_network_without_opening_happ(self) -> None:
+        with mock.patch.dict("os.environ", {"STORY_VIDEO_NO_BACKGROUND": ""}), \
+                mock.patch.object(netguard.sys, "platform", "darwin"), \
+                mock.patch.object(netguard, "enabled", return_value=True), \
+                mock.patch.object(netguard.time, "sleep"), \
+                mock.patch.object(netguard._wake, "wait", side_effect=SystemExit), \
+                mock.patch.object(netguard, "probe", return_value=(False, "x")) as probe, \
+                mock.patch.object(netguard, "_repair") as repair, mock.patch.object(netguard, "_connect") as connect:
+            with self.assertRaises(SystemExit):
+                netguard.loop(lambda: {}, lambda: True, lambda: False)
+        self.assertEqual(probe.call_args_list, [mock.call(studio=False)] * 2)
+        repair.assert_not_called()
+        connect.assert_not_called()
+        self.assertIn("жду восстановления", netguard.snapshot()["action"])
+
+    def test_publish_checks_studio_and_keeps_happ_connected_even_when_reachable(self) -> None:
+        app = ("Happ", "/Applications/Happ.app", "happ://connect")
+        allowed = lambda: True
+        with mock.patch.dict("os.environ", {"STORY_VIDEO_NO_BACKGROUND": ""}), \
+                mock.patch.object(netguard.sys, "platform", "darwin"), \
+                mock.patch.object(netguard, "enabled", return_value=True), \
+                mock.patch.object(netguard.time, "sleep"), \
+                mock.patch.object(netguard._wake, "wait", side_effect=SystemExit), \
+                mock.patch.object(netguard, "probe", return_value=(True, "")) as probe, \
+                mock.patch.object(netguard, "vpn_app", return_value=app), mock.patch.object(netguard, "_connect") as connect:
+            with self.assertRaises(SystemExit):
+                netguard.loop(lambda: {}, lambda: True, allowed)
+        probe.assert_called_once_with(studio=True)
+        connect.assert_called_once_with(*app, allowed)
 
 
 if __name__ == "__main__":

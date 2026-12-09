@@ -91,8 +91,8 @@ def mem_need(kind: str) -> int:
     return 0
 
 
-# без доступа к YouTube (отключился VPN) эти задачи не начинаем: им нужен сам YouTube (Studio, ролик-источник,
-# YouTube API). Сборка роликов из готового текста, озвучка и стоки идут дальше — VPN им не нужен
+# без доступа к YouTube эти задачи не начинаем: им нужен сам YouTube (Studio, ролик-источник, YouTube API).
+# Сборка роликов из готового текста, озвучка и стоки идут дальше.
 NET_KINDS = UPLOAD_KINDS | frozenset({"rewrite", "niches", "competition"})
 
 
@@ -454,9 +454,19 @@ class JobManager:
             return any(j.status in (QUEUED, RUNNING) for j in self._jobs)
 
     def needs_net(self) -> bool:
-        """Есть ли задачи, которым нужен YouTube (ждут или идут) — только тогда сторож связи поднимает VPN."""
+        """Есть ли задачи, которым нужен YouTube (ждут или идут) — только тогда проверяем связь."""
         with self._lock:
             return any(j.status in (QUEUED, RUNNING) and j.kind in NET_KINDS for j in self._jobs)
+
+    def needs_publish_vpn(self) -> bool:
+        """Happ нужен для идущей или готовой к старту выкладки, в том числе ждущей связи."""
+        now = time.time()
+        with self._lock:
+            active = next((j for j in self._jobs if j.status == RUNNING and j.kind in UPLOAD_KINDS), None)
+            if active is not None:
+                return active.kind == "publish" and not active.cancel.is_cancelled()
+            return any(j.kind == "publish" and j.status == QUEUED and j.runner is not None
+                       and float(j.state.get("retry_at") or 0) <= now for j in self._jobs)
 
     # --- хранение ---
 
@@ -540,6 +550,8 @@ class JobManager:
     def _notify(self) -> None:
         with self._lock:
             self._work.notify_all()
+        if self.needs_publish_vpn():
+            netguard.kick()
 
     def _claim(self, lane: str = "main") -> Job:
         """Ждать задачу в очереди и забрать её (атомарно — два исполнителя не возьмут одну).
@@ -547,8 +559,7 @@ class JobManager:
         with self._lock:
             while True:
                 now = time.time()
-                # нет доступа к YouTube (отключился VPN) — задачи, которым он нужен, не начинаем (не тратят попытки),
-                # сторож переподключает VPN и разбудит очередь, когда связь вернётся; остальные идут
+                # Нет доступа к YouTube — ждём связи без траты попыток. Остальные задачи идут.
                 offline = netguard.is_down()
                 job = next((j for j in self._jobs if j.status == QUEUED and j.runner is not None
                             and lane_of(j.kind) == lane
@@ -618,6 +629,8 @@ class JobManager:
     def _run(self, job: Job) -> None:
         with self._lock:
             self._uncounted.add(job.id)
+        if job.kind == "publish":
+            netguard.kick()
         self._save()
         self._emit(job)
         log(f"▶ {job.title}" + (f" (попытка {job.attempts})" if job.attempts > 1 else ""))
@@ -777,8 +790,8 @@ class JobManager:
 
     def _maybe_retry(self, job: Job, exc: BaseException) -> None:
         """Краткий сбой сети/сервиса — поставить задачу обратно в очередь с паузой (с места падения)."""
-        if not netguard.check_now():
-            # упало из-за обрыва связи (VPN) — ждём связь без счёта попыток, продолжим сразу, как вернётся
+        if not netguard.check_now(studio=job.kind == "publish"):
+            # Обрыв связи — ждём без счёта попыток, продолжим сразу, как вернётся.
             try:
                 title, runner = self._build(job.kind, job.params, job.state)
             except Exception as build_exc:
@@ -789,7 +802,7 @@ class JobManager:
             job.runner, job.title = runner, title
             job.status = QUEUED
             job.cancel = CancelToken()
-            job.message = "Нет связи с YouTube (отключился VPN) — переподключаю, продолжу с места падения сам"
+            job.message = "Нет связи с YouTube — продолжу с места падения, когда связь вернётся"
             log(f"↻ {job.title}: {job.message}")
             return
         retry_at = getattr(exc, "retry_at", None)
@@ -993,8 +1006,8 @@ def get_manager() -> JobManager:
         except Exception as exc:  # noqa: BLE001
             log(f"Доделка роликов: проверка прошлых выкладок не удалась ({exc})")
         threading.Thread(target=collabs.loop, args=(manager,), name="collabs-auto", daemon=True).start()
-        # сторож связи: YouTube доступен только через VPN — отвалился, переподключаем и держим очередь на паузе
-        threading.Thread(target=netguard.loop, args=(load_config, manager.needs_net), name="netguard",
+        # Проверяем YouTube для всей очереди, а VPN автоматически поддерживаем только для выкладки.
+        threading.Thread(target=netguard.loop, args=(load_config, manager.needs_net, manager.needs_publish_vpn), name="netguard",
                          daemon=True).start()
         from engine import updater
 
