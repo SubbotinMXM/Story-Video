@@ -190,7 +190,7 @@ class ReasoningTests(ClientFallbackTests):
         c.complete_vision(label="judge", system="s", user_text="u", image_b64="AAAA")
         c.complete(label="rewrite_plan", system="s", user="u")
         self.assertEqual(bodies[0].get("reasoning_effort"), "low")
-        self.assertEqual(bodies[1].get("reasoning_effort"), "low", "проверка рерайта: точная модель, короткие размышления")
+        self.assertNotIn("reasoning_effort", bodies[1], "проверка рерайта думает в полную силу (решение владельца 10.12)")
         self.assertNotIn("reasoning_effort", bodies[2])
         self.assertNotIn("reasoning_effort", bodies[3], "план рерайта думает в полную силу")
 
