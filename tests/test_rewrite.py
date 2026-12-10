@@ -50,7 +50,8 @@ class PromptTests(unittest.TestCase):
         from engine.rewrite import analysis
 
         task, rewrite = analysis.split_steps(pr.DEFAULT_PROMPTS[1]["text"])
-        for need in ("вступление, развитие интриги и финал", "неподтверждённые цитаты", "Ошибки автоматической расшифровки"):
+        for need in ("вступление, развитие интриги и финал", "явные фактические ошибки", "Ошибки автоматической расшифровки",
+                     "Выпиши все крючки вступления исходника"):
             self.assertIn(need, task)
         for need in ("Обещание вступления должно раскрываться", "Не добавляй выдуманные факты и цитаты",
                      "Не набирай объём повторами", "удобно для восприятия на слух", "УДЕРЖАНИЕ ПО ХОДУ ТЕКСТА"):
@@ -61,6 +62,23 @@ class PromptTests(unittest.TestCase):
 
         self.assertIn("не предлагай смягчать", analysis._FORMAT)
         self.assertIn("не смягчай", review._COMMON)
+
+    def test_hook_keeps_source_hooks_without_hedging(self) -> None:
+        """10.12: рерайт «Игорь Николаев» — главный крючок донора ушёл на 8-ю минуту, после первой фразы шли оговорки
+        «в пересказе, не подтверждено» (их просил разбор). Хук не слабее донора, оговорок нет нигде."""
+        from engine.rewrite import analysis, review
+
+        _task, rewrite = analysis.split_steps(pr.DEFAULT_PROMPTS[1]["text"])
+        for need in ("Сохрани все крючки вступления исходника", "два-четыре конкретных крючка",
+                     "Главную разгадку во вступлении не отдавай", "Никаких оговорок о достоверности",
+                     "не добавляй оговорок о достоверности"):
+            self.assertIn(need, rewrite)
+        self.assertNotIn("неподтверждённые цитаты", pr.DEFAULT_PROMPTS[1]["text"])
+        self.assertNotIn("Не перечисляй несколько интриг", pr.SLIDES_HOOK_RULE)
+        self.assertIn("Хук не слабее вступления исходника", pr.DEFAULT_PROMPTS[0]["text"])
+        self.assertIn("Достоверность самой истории и её источники не оценивай", analysis._FORMAT)
+        self.assertIn("крючки вступления исходника", analysis._FORMAT)
+        self.assertIn("оговорки о достоверности", review._CHECKS["slides"])
 
     def test_default_prompts_use_variables(self) -> None:
         for p in pr.DEFAULT_PROMPTS:

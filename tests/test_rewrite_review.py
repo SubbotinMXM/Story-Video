@@ -104,12 +104,12 @@ class ReviewTests(unittest.TestCase):
         task, rewrite = split_steps(pick_prompt([], {}, "slides")["text"])
         self.run_review({"fixes": [], "hook_score": 9}, section="slides")
         _label, system, _user = FakeClient.calls[0]
-        self.assertIn("Выбери один главный вопрос", task)
+        self.assertIn("Выпиши все крючки вступления исходника", task)
         self.assertIn("первые двадцать–тридцать секунд", task)
         self.assertIn(SLIDES_HOOK_RULE, rewrite)
         self.assertIn(SLIDES_HOOK_RULE, system)
-        self.assertIn("сохрани уже раскрытую улику", system)
-        self.assertNotIn("сами ответы не раскрывай", system)
+        self.assertIn("сравни начало с началом ИСХОДНИКА", system)
+        self.assertIn("слабее начала исходника", system)
 
     def test_broll_gets_cast_not_source(self) -> None:
         self.run_review({"fixes": [], "hook_score": 9}, source="исходник", cast=["Анна, мать, 52"])
