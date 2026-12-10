@@ -188,8 +188,18 @@ def read_channel(page, channel, cancel: CancelToken | None = None) -> Stats:
 
     st = Stats(channel_id=channel.id, name=channel.name, handle=channel.handle)
     pause(cancel)
-    if youtube.studio_channel(page, hub_url(channel.id)) != channel.id:
-        raise AnalyticsError("Studio открылась не от имени этого канала")
+    cid = youtube.studio_channel(page, hub_url(channel.id))
+    if cid != channel.id:
+        # 10.12.2026: аналитика второго канала грузилась дольше 45 с, и канал прочитался с недогруженной страницы
+        # («Гордость Нации», утром — «Точки на карте»). Переключаемся заново и открываем ещё раз, а не сдаёмся
+        log(f"Аналитика {channel.handle}: Studio открылась от имени {cid or 'неизвестного канала'} — "
+            "переключаюсь на канал заново и открываю ещё раз")
+        pause(cancel)
+        youtube.switch_to(page, channel, cancel=cancel)
+        cid = youtube.studio_channel(page, hub_url(channel.id))
+        if cid != channel.id:
+            raise AnalyticsError(f"Studio открылась не от имени этого канала (открылся {cid or 'неизвестный'}) "
+                                 "даже после повторного переключения")
     if not _wait(page, f"{HUB_GRID} > li", 2, cancel):
         raise AnalyticsError("главная аналитики канала не загрузилась")
     items = page.locator(f"{HUB_GRID} > li")
