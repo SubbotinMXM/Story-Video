@@ -177,6 +177,211 @@ def clean_hedging(llm, lines: list[str], language: str) -> list[str]:
     return [x for x in cut if x] or lines
 
 
+def _same_line(a: str, b: str) -> bool:
+    norm = lambda x: " ".join(re.sub(r"[^\w ]+", " ", x.upper().replace("Ё", "Е")).split())
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def copied_lines(text: list[str], original: list[str]) -> list[str]:
+    """Строки надписи, оставшиеся дословно как на образце (заголовки — от двух слов; ярлыки «СРОЧНО» не в счёт)."""
+    return [t for t in text if len(t.split()) >= 2 and any(_same_line(t, o) for o in original)]
+
+
+def fresh_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
+    """Надпись не может остаться слово в слово как у образца (правило пользователя 10.12.2026: «Прижали к стенке /
+    Бунт на Первом» перенесли дословно). Совпавшие строки нейросеть переписывает другими словами с тем же смыслом
+    и градусом; строка только из имён может остаться (имена — в другом порядке). Не вышло — надпись как была."""
+    same = copied_lines(text, original)
+    if not same:
+        return text
+    log(f"Обложка: надпись совпадает с образцом дословно ({' / '.join(same)}) — переписываю")
+    user = ("Надписи нашей обложки (JSON): " + json.dumps(text, ensure_ascii=False)
+            + "\nНадписи образца (JSON): " + json.dumps(original, ensure_ascii=False)
+            + "\nСтроки, совпавшие с образцом дословно: " + json.dumps(same, ensure_ascii=False)
+            + f"\nПерепиши КАЖДУЮ совпавшую строку другими словами, язык: {lang_label(language)}: тот же смысл, та же "
+            "провокация и резкость (синоним, другой жёсткий глагол, перестановка: «ДОПРОС УТЁК» → «ДОПРОС СЛИЛИ», "
+            "«АРХИВ ОБНАРОДОВАН» → «АРХИВ В СЕТИ», «ПРИЖАЛИ К СТЕНКЕ» → «ЗАГНАЛИ В УГОЛ»), не длиннее, тот же "
+            "регистр. Мат остаётся матом. Строка, где только имена людей, может остаться, но поставь имена в другом "
+            "порядке (её перечисли в names_only). Остальные строки не меняй. Число строк то же. Ответ — только JSON: "
+            '{"text": ["строка 1", …], "names_only": ["строка из одних имён", …]}')
+    for _ in range(2):
+        try:
+            data = _ask_text(llm, "cover_fresh_text", "Ты редактор надписей на YouTube-обложках." + NO_HEDGE_RU, user)
+        except Exception as exc:
+            log(f"Обложка: переписать надпись не вышло ({str(exc)[:100]})")
+            return text
+        new = _lines(data.get("text"))
+        names = _lines(data.get("names_only"))
+        left = [t for t in copied_lines(new, original) if not any(_same_line(t, x) for x in names)]
+        if new and not left and not hedging.found(new):
+            log(f"Обложка: новая надпись — {' / '.join(new)}")
+            return new
+        user += "\nВ ответе всё ещё дословно как у образца: " + ", ".join(left or same) + ". Перепиши их."
+    return text
+
+
+def hide_faces(jpeg: bytes) -> bytes:
+    """Образец для генератора с размытыми лицами: лица известных людей он берёт только с их других фото, а не
+    перерисовывает кадр образца (10.12.2026: у Николаева так вышло то же фото, что у донора). Лиц нет — как было."""
+    import tempfile
+
+    from PIL import Image, ImageDraw, ImageFilter
+
+    from engine.slides import faces
+
+    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
+        f.write(jpeg)
+        tmp = Path(f.name)
+    try:
+        boxes = faces.face_boxes(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if not boxes:
+        return jpeg
+    im = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    blurred = im.filter(ImageFilter.GaussianBlur(radius=max(10, min(im.size) // 30)))
+    mask = Image.new("L", im.size, 0)
+    draw = ImageDraw.Draw(mask)
+    for x, y, w, h in boxes:  # овал лица чуть шире рамки детектора; надписи вокруг не трогаем
+        draw.ellipse((x - w * 0.1, y - h * 0.2, x + w * 1.1, y + h * 1.08), fill=255)
+    im.paste(blurred, (0, 0), mask.filter(ImageFilter.GaussianBlur(radius=6)))
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=90)
+    return out.getvalue()
+
+
+HIDDEN_FACES_EN = ("Image 1 is the layout reference: the faces in it are deliberately blurred. Never reproduce the "
+                   "blur and never invent those faces from it — every real person's face, hair and head pose comes "
+                   "from that person's own attached photo; every face is sharp and natural.")
+
+
+BACKGROUND_DEFAULT = [  # нейросеть не назвала отличия фона — общие, но всё равно видимые
+    "change the color of the background lighting and walls (e.g. blue -> purple or warm amber)",
+    "move the background scene to the other side of the frame or show it from a clearly different angle",
+    "background people: different number (add or remove one), different clothes in other colors, other hairstyles",
+    "vehicles, equipment and props: a different model, color or viewpoint than in the reference",
+]
+
+
+def _background(value: Any) -> list[str]:
+    got = _lines(value)[:6]
+    return got if len(got) >= 3 else got + BACKGROUND_DEFAULT[: 4 - len(got)]
+
+
+def more_people(llm, ref: bytes, ref_path: Path, people: list[dict], *, title: str = "") -> list[dict]:
+    """Обложка про знаменитостей, а крупных лиц на образце больше, чем названо людей: переспросить, кто остальные
+    (10.12: Эрнста на «Бунте на Первом» не назвали — генератор нарисовал вместо него случайного мужчину)."""
+    try:
+        from engine.slides import faces
+
+        big = len(faces.face_boxes(ref_path))
+    except Exception as exc:
+        log(f"Обложка: лица на образце не посчитать ({exc})")
+        return people
+    if big <= len(people):
+        return people
+    named = ", ".join(f"{p['name']} ({p['where']})" for p in people)
+    log(f"Обложка: на образце {big} крупных лиц, названо {len(people)} — уточняю, кто остальные")
+    user = (f"На этой обложке {big} крупных лиц. Уже названы: {named}." + (f" Название ролика: {title}." if title else "")
+            + " Кто остальные? Это известные люди (артисты, ведущие, руководители каналов, политики) — назови "
+            "каждого полным именем, как его ищут в интернете. Если человек правда безымянный — не называй. Ответ — "
+            'только JSON: {"people": [{"name": "<полное имя>", "where": "<где он будет на нашей обложке, по-английски>"}]}')
+    try:
+        data = _ask_image(llm, "cover_people", "Ты узнаёшь известных людей на обложках YouTube.", user, ref)
+    except Exception as exc:
+        log(f"Обложка: уточнить людей не вышло ({str(exc)[:100]})")
+        return people
+    added = [p for p in _people(data.get("people")) if p["name"].lower() not in {x["name"].lower() for x in people}]
+    if added:
+        log("Обложка: ещё известные люди — " + ", ".join(p["name"] for p in added))
+    return _people(people + added)
+
+
+def _face_match(photo: Path, ref_faces: list) -> float:
+    from engine.slides import faces
+
+    vecs = faces.face_embeddings(photo)
+    return max((float(v @ r) for v in vecs[:1] for r in ref_faces), default=-1.0)
+
+
+def verify_people(llm, ref: bytes, work: Path, people: list[dict], photos: dict, *, title: str = "",
+                  cancel: CancelToken | None = None) -> tuple[list[dict], dict]:
+    """Найденное фото должно быть тем же человеком, что на образце: иначе нейросеть ошиблась с именем (10.12:
+    Юлию Меньшову назвала «Валерий Меньшов» — генератор нарисовал по его фото чужого мужчину). Ошибочные имена —
+    переспросить один раз; не вышло — фото не берём, генератор держится лица с образца."""
+    from engine.publish import cover_people
+    from engine.slides.faces import SAME_PERSON, face_embeddings
+
+    try:
+        ref_faces = face_embeddings(work / "образец.jpg")
+    except Exception as exc:
+        log(f"Обложка: лица образца не прочитались ({exc}) — имена не сверяю")
+        return people, photos
+    if not ref_faces:
+        return people, photos
+
+    def wrong_of(pp, ph):
+        return [p["name"] for p in pp if ph.get(p["name"]) and _face_match(ph[p["name"]], ref_faces) < SAME_PERSON]
+
+    wrong = wrong_of(people, photos)
+    if not wrong:
+        return people, photos
+    log(f"Обложка: фото не совпадает ни с одним лицом образца — имя, видимо, ошибочное: {', '.join(wrong)}")
+    right = [p for p in people if p["name"] not in wrong]
+    user = (f"На обложке {len(ref_faces)} крупных лиц. Названы верно: "
+            + (", ".join(f"{p['name']} ({p['where']})" for p in right) or "никто")
+            + f". ОШИБОЧНО названы (настоящие фото этих людей не похожи ни на одно лицо обложки): {', '.join(wrong)}."
+            + (f" Название ролика: {title}." if title else "")
+            + " Посмотри внимательно и назови заново тех, кто назван ошибочно, и всех неназванных известных людей "
+            "(полное имя, как ищут в интернете; помни о поле человека). Безымянных не называй. Ответ — только JSON: "
+            '{"people": [{"name": "<полное имя>", "where": "<где он будет на нашей обложке, по-английски>"}]}')
+    try:
+        data = _ask_image(llm, "cover_people", "Ты узнаёшь известных людей на обложках YouTube.", user, ref)
+        fresh = [p for p in _people(data.get("people"))
+                 if p["name"].lower() not in {x["name"].lower() for x in right + [{"name": w} for w in wrong]}]
+    except Exception as exc:
+        log(f"Обложка: переспросить имена не вышло ({str(exc)[:100]})")
+        fresh = []
+    new_photos = dict(photos)
+    if fresh:
+        log("Обложка: имена после проверки — " + ", ".join(p["name"] for p in fresh))
+        try:
+            new_photos.update(cover_people.find_photos([p["name"] for p in fresh], ref, work, cancel=cancel))
+        except CancelledError:
+            raise
+        except Exception as exc:
+            log(f"Обложка: поиск фото людей не удался ({exc})")
+    still = set(wrong_of(fresh, new_photos))
+    for name in wrong:  # ошибочное имя без замены — фото не берём: лицо с образца лучше чужого человека
+        new_photos[name] = None
+    for name in still:
+        log(f"Обложка: «{name}» тоже не совпал с образцом — лицо берётся с образца")
+        new_photos[name] = None
+    kept_wrong = [p for p in people if p["name"] in wrong] if not fresh else []
+    return _people(right + fresh + kept_wrong), new_photos
+
+
+def background_block(changes: list[str]) -> str:
+    """Обязательные отличия фона для генератора (10.12.2026: фон «Бунта на Первом» скопирован один в один)."""
+    return ("BACKGROUND CHANGES — MANDATORY, the background must look visibly different from image 1 while keeping "
+            "the same meaning of the scene (do not copy the reference's background, secondary people, vehicles or "
+            "equipment as they are):\n" + "\n".join(f"- {c}" for c in changes))
+
+
+def copied_faces(variant: Path, reference_faces: list) -> bool:
+    """На варианте лицо из того же кадра, что на образце (генератор перерисовал снимок донора)."""
+    from engine.publish.cover_people import SAME_PHOTO
+    from engine.slides import faces
+
+    if not reference_faces:
+        return False
+    try:
+        vecs = faces.face_embeddings(variant)
+    except Exception:
+        return False
+    return any(float(v @ r) >= SAME_PHOTO for v in vecs for r in reference_faces)
+
+
 def _apply_text(prompt: str, old: list[str], new: list[str]) -> str:
     """В промпт генератора вместо прежних надписей — новые (по строкам; число строк разное — оговорка в конце)."""
     if old == new:
@@ -217,7 +422,13 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
         user += ("\n\nО чём ролик — ТОЛЬКО чтобы понять, кто на обложке известный человек (ролик про конкретную "
                  "звезду, преступника, политика и т.п. — значит, его лицо на обложке, называй его по имени), а кто "
                  "случайный; обложку строй по образцу, а не по тексту ролика:\n" + context.strip()[:1500])
-    data = _ask_image(llm, "cover_analyze", _P(prompts, "analyze", язык=lang_label(language)), user, reference)
+    system = _P(prompts, "analyze", язык=lang_label(language))
+    try:
+        data = _ask_image(llm, "cover_analyze", system, user, reference)
+    except CoverError as exc:  # 10.12: ответ оборвался посреди JSON — второй раз обычно приходит целым
+        log(f"Обложка: разбор образца пришёл битым ({str(exc)[:80]}) — повторяю")
+        data = _ask_image(llm, "cover_analyze", system, user + "\n\nОтвет — строго валидный JSON, кавычки "
+                          "внутри строк экранируй.", reference)
     prompt = str(data.get("prompt") or "").strip()
     if len(prompt) < 80:
         raise CoverError("нейросеть не написала промпт для обложки")
@@ -226,10 +437,11 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
         log(f"Обложка: стиль образца — {style}")
         prompt = f"VISUAL STYLE (match the reference exactly, overrides other style words): {style}.\n{prompt}"
     text = _lines(data.get("text"))
-    clean = clean_hedging(llm, text, language)
+    original = _lines(data.get("original_text"))
+    clean = fresh_text(llm, clean_hedging(llm, text, language), original, language)
     prompt = _apply_text(prompt, text, clean)
-    return {"prompt": prompt, "text": clean, "original_text": _lines(data.get("original_text")),
-            "people": _people(data.get("people"))}
+    return {"prompt": prompt, "text": clean, "original_text": original,
+            "people": _people(data.get("people")), "background": _background(data.get("background_changes"))}
 
 
 def people_block(people: list[dict], photos: dict[str, Path | None], *, header: str = "",
@@ -1029,6 +1241,7 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
                             "нарядов, та же сцена и подача.")
             a = analyze_full(cs.llm, ref, language, prompts=cs.prompts, context=context)
             keep(prompt=a["prompt"], text=a["text"], original_text=a["original_text"], people=a["people"],
+                 background=a.get("background") or [],
                  language=language, source=source_key)
         else:
             prompt, text = concept(cs.llm, story, language, prompts=cs.prompts)
@@ -1037,6 +1250,9 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
+    if people and not info.get("people_checked"):
+        people = more_people(cs.llm, ref, work / "образец.jpg", people, title=title)
+        keep(people=people, people_checked=True)
     photos: dict[str, Path | None] = {}
     if people:
         from engine.publish import cover_people
@@ -1048,13 +1264,39 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
             raise
         except Exception as exc:  # поиск картинок упал — генератор держится лиц образца
             log(f"Обложка: поиск фото людей не удался ({exc})")
+        people, photos = verify_people(cs.llm, ref, work, people, photos, title=title, cancel=cancel)
+        keep(people=people)
         missing = [p["name"] for p in people if not photos.get(p["name"])]
         notes.append("известные люди: " + ", ".join(p["name"] for p in people)
                      + (f" (другое фото не нашлось: {', '.join(missing)} — лицо взято с образца)" if missing else
                         " — у каждого другое настоящее фото"))
     block, people_files = people_block(people, photos)
+    # у всех известных людей есть другие фото — генератору образец с размытыми лицами: иначе он перерисовывает
+    # кадр донора (то же фото звезды), а не берёт лицо с приложенного снимка
+    hidden = bool(ref and people and people_files and all(photos.get(p["name"]) for p in people))
+    gen_ref = ref
+    if hidden:
+        try:
+            gen_ref = hide_faces(ref)
+        except Exception as exc:  # модель лиц не загрузилась — образец как есть (проверка на тот же кадр останется)
+            log(f"Обложка: лица на образце не скрыть ({exc})")
+            hidden = False
+    if hidden:
+        block = HIDDEN_FACES_EN + "\n" + block
+    back = list(info.get("background") or [])
+    if ref and back:  # фон: конкретный список отличий, иначе генератор копирует фон с картинки образца
+        block = background_block(back) + ("\n\n" + block if block else "")
     full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
-    refs = ([data_uri(ref)] if ref else []) + [data_uri(f.read_bytes()) for f in people_files]
+    refs = ([data_uri(gen_ref)] if gen_ref else []) + [data_uri(f.read_bytes()) for f in people_files]
+    ref_faces: list = []
+    if ref and people:
+        try:
+            from engine.slides import faces
+
+            ref_faces = faces.face_embeddings(work / "образец.jpg")
+        except Exception as exc:
+            log(f"Обложка: лица на образце не прочитались ({exc}) — проверка на тот же кадр пропущена")
+    copied: dict[Path, bool] = {}
     variants: list[Path] = []
     text_ok: dict[Path, tuple[bool, str]] = {}
     best, ok, why = 0, False, ""
@@ -1072,7 +1314,7 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
         parts = [SAFE_RETRY_EN, str(info["calm_prompt"]), calm_block,
                  "Text on the thumbnail, line by line, spelled exactly: " + shown,
                  DIFFER_EN, PROFANITY_EN, SAFETY_EN, THUMB_RULES_EN]
-        images = ([data_uri(ref)] if with_ref else []) + [data_uri(f.read_bytes()) for f in calm_files]
+        images = ([data_uri(gen_ref)] if with_ref else []) + [data_uri(f.read_bytes()) for f in calm_files]
         return "\n\n".join(x for x in parts if x), images
 
     for rnd in range(1, MAX_ROUNDS + 1):
@@ -1103,13 +1345,17 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
             raise NothingMade(why, tries=cs.variants * MAX_ROUNDS, reason=why)
         # надписи: строгая проверка буква в буквку — вариант с ошибкой лучшим быть не может
         for v in got:
+            copied[v] = copied_faces(v, ref_faces)
+            if copied[v]:
+                log(f"Обложка: {v.name} — лицо звезды перерисовано с кадра образца, не с другого фото — брак")
             text_ok[v] = check_text(cs.llm, v, text, language)
-        clean = [v for v in variants if text_ok.get(v, (True, ""))[0]]
+        clean = [v for v in variants if text_ok.get(v, (True, ""))[0] and not copied.get(v)]
         if not clean:
             if rnd < MAX_ROUNDS:
-                notes.append(f"круг {rnd}: во всех вариантах ошибки в надписи — генерирую ещё")
+                notes.append(f"круг {rnd}: во всех вариантах ошибки в надписи или то же фото звезды, что у образца "
+                             "— генерирую ещё")
                 continue
-            clean = variants
+            clean = [v for v in variants if not copied.get(v)] or variants
         step(0.5, "Обложка: нейросеть выбирает лучший вариант…")
         k, ok, why = pick_best(cs.llm, ref, clean, text, language, prompts=cs.prompts, calm=calmed)
         best = variants.index(clean[k])
@@ -1118,6 +1364,10 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
             break
         if rnd < MAX_ROUNDS:
             notes.append(f"круг {rnd}: все варианты с браком ({why}) — генерирую ещё")
+    if copied.get(variants[best]):
+        notes.append("⚠ на обложке звезда с того же кадра, что у образца: генератор не взял другое фото во всех "
+                     "вариантах — сгенерируй обложку заново")
+        ok = False
     if not text_ok.get(variants[best], (True, ""))[0]:
         notes.append(f"⚠ в надписи на обложке ошибка («{text_ok[variants[best]][1]}») — во всех вариантах; "
                      "исправь надпись или сгенерируй заново")

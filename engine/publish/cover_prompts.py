@@ -217,7 +217,36 @@ DIFFER_RU = (
     'и поворот головы, другой ракурс, при возможности другой фон. Нельзя менять только выражение лица, оставив '
     'одежду того же цвета: так обложка выглядит копией. Цветокоррекция всей картинки (насыщенность, контраст, '
     'тон) остаётся как на образце — меняется цвет самой одежды, а не общая палитра. В промпте назови новый цвет '
-    'одежды каждого героя прямо («navy blue suit jacket instead of red»).')
+    'одежды каждого героя прямо («navy blue suit jacket instead of red»).'
+    # 10.12.2026 (замечания пользователя к «Бунт на Первом», «Допрос слили», «Последний звонок»)
+    '\nЗНАМЕНИТОСТЬ — ТОЛЬКО С ЕЁ ДРУГОГО ФОТО, НИКОГДА НЕ ТОТ ЖЕ КАДР С ОБРАЗЦА: лицо, причёска, поворот головы и '
+    'кадрирование героя берутся с приложенного настоящего фото этого человека, а не перерисовываются с образца. '
+    'Та же голова в том же ракурсе, что на образце, — это брак, даже если цвет одежды другой.'
+    '\nДВА И БОЛЬШЕ ГЕРОЕВ — ПОМЕНЯЙ ИХ МЕСТАМИ: другой порядок слева направо, чем на образце (Хабенский был в '
+    'центре — ставь его слева или справа; Малахов слева, Киркоров справа — наоборот). Самый крупный герой может '
+    'остаться самым крупным, но на другой стороне. Один герой — поверни его в другую сторону или переставь на '
+    'другую половину кадра, если надписи от этого не страдают.'
+    '\nФОН И ВТОРОСТЕПЕННОЕ — ТОЖЕ ДРУГИЕ, ПРИ ТОМ ЖЕ СМЫСЛЕ: второстепенные люди (оператор, врачи, охрана, толпа) — '
+    'в другой одежде другого цвета, с другой причёской, в другой позе; техника и транспорт другой модели, цвета '
+    'или с другого ракурса (другая скорая помощь, другая камера, другой стол, другие экраны в студии); тот же тип '
+    'места, но другой ракурс, освещение деталей, расстановка предметов. Сцену оставляй той же по смыслу. '
+    'Расплывчатое «slightly different background / slightly altered positions» генератор не выполняет — он копирует '
+    'фон с картинки образца. Поэтому в поле background_changes дай 3–5 КОНКРЕТНЫХ видимых изменений фона, которые '
+    'заметит зритель, и впиши их же в промпт: другой цвет света или стен студии (синий → фиолетовый/красный/'
+    'тёплый), другая сторона кадра для фоновой сцены, кого-то из фоновых людей убрать или добавить (оператор → '
+    'двое операторов; врач → врач и полицейский), другая одежда и причёска фоновых людей (оператор в чёрной '
+    'футболке → в бордовой рубашке, с хвостом), другая модель техники и транспорта (скорая-«Газель» → скорая-'
+    'фургон, другой цвет полос, вид спереди вместо вида сзади; студийная камера → камера на плече), другие '
+    'предметы (другие экраны, другой стол, другая вывеска). Смысл тот же: новости, съёмка, больница.'
+    '\nНАДПИСЬ — ВСЕГДА ДРУГИМИ СЛОВАМИ: ни одна строка заголовка не остаётся дословно как на образце. Тот же смысл '
+    'и тот же градус, но другие слова: синоним, другой резкий глагол, перестановка («ДОПРОС УТЁК» → «ДОПРОС СЛИЛИ», '
+    '«АРХИВ ОБНАРОДОВАН» → «АРХИВ В СЕТИ», «ПРИЖАЛИ К СТЕНКЕ» → «ЗАГНАЛИ В УГОЛ», «БУНТ НА ПЕРВОМ» → «МЯТЕЖ НА '
+    'ПЕРВОМ»). Не слабее и не длиннее образца. Ключевые образы надписи образца (ЗВОНОК, ПРАВДА, ДОПРОС, АРХИВ, '
+    'БУНТ) остаются — меняются глаголы и синонимы, а не сама история: «ПОСЛЕДНИЙ ЗВОНОК ВСКРЫЛ ПРАВДУ» → '
+    '«ПОСЛЕДНИЙ ЗВОНОК РАСКРЫЛ ВСЁ», а не пересказ сюжета ролика («СПОР О ПРАВАХ» — нельзя). Надпись строится по '
+    'образцу, а не по тексту ролика. Строка только из имён героев может остаться, но имена в ней '
+    'поставь в другом порядке; ярлык из одного слова («СРОЧНО», «ТОЛЬКО ЧТО») лучше тоже заменить '
+    '(«ЭКСТРЕННО», «СЕЙЧАС»).')
 PROFANITY_RU = (
     '\n\nМАТ НА ОБЛОЖКЕ: слова надписи можно менять, лишь бы суть осталась та же. Но если в надписи образца мат — '
     'на нашей обложке тоже мат: то же слово или другое, такое же крепкое матерное (например «ОХУЕВШИЕ» → '
@@ -237,8 +266,9 @@ NO_HEDGE_RU = (
     'сохраняются, ролик на формулировку не влияет — не смягчай и не «исправляй» заявление.')
 REAL_PEOPLE_EN = (
     "REAL PEOPLE (overrides any rule about new or different people): the following real public figures appear in "
-    "the reference and must stay the SAME, clearly recognizable people in the same places — but in a different "
-    "photo of them (different pose, angle, expression and an outfit in a different color than in the reference), "
+    "the reference and must stay the SAME, clearly recognizable people — but from a different photo of them "
+    "(different pose, angle, expression and an outfit in a different color than in the reference; with two or more "
+    "of them, in a different left-to-right order), "
     "never replaced by look-alikes or random people. "
     "Take each face and likeness from the attached photo of that person:")
 PROFANITY_EN = ("Render every text line exactly as given, including profanity and obscene words: never censor them, "
@@ -284,11 +314,17 @@ FORMAT: dict[str, str] = {
                 'oil painting on canvas with visible brushstrokes / digital painting / 3D render / …>", '
                 '"prompt": "<готовый промпт для генератора>", '
                 '"text": ["строка 1 надписи нашей обложки", …], "original_text": ["надписи образца как есть", …], '
+                '"background_changes": ["<3–5 КОНКРЕТНЫХ видимых отличий фона и второстепенного от образца, '
+                'по-английски, каждое — что именно и как: цвет, добавить/убрать, другая модель, другая сторона>", …], '
                 '"people": [{"name": "<полное имя известного человека, как его ищут в интернете>", '
-                '"where": "<где он на образце, по-английски: top row, 2nd from left / center / …>"}, …] '
+                '"where": "<где он будет на НАШЕЙ обложке, по-английски: left / center / right / top row, 2nd from left …; при '
+                'двух и больше героях — другое место, чем на образце>"}, …] '
                 '(пусто [], если известных людей на образце нет)}'),
     "concept": '\n\nОтвет — только JSON: {"prompt": "<промпт для генератора>", "text": ["строка 1 надписи", …]}',
-    "pick": ('\n\nПри выборе из прошедших отсев сравнивай и по правилам кликабельной обложки выше: где взгляд сразу '
+    "pick": ('\n\nФон и второстепенные люди скопированы с образца почти один в один (тот же оператор, та же скорая с '
+             'того же ракурса, тот же свет) — это минус: при прочих равных выбирай вариант, где фон заметно другой '
+             'при том же смысле.'
+             '\n\nПри выборе из прошедших отсев сравнивай и по правилам кликабельной обложки выше: где взгляд сразу '
              'находит главный объект и текст, текст читается в маленьком размере, нет мешанины.'
              '\n\nОТСЕВ всегда: фигура героя не как на образце (пышную героиню сделали стройной, стёрт контраст фигур, '
              'на котором держится обложка); цветокоррекция заметно бледнее или тусклее образца (или, наоборот, '
@@ -345,7 +381,14 @@ DIFFER_EN = ("DIFFERENCES FROM THE REFERENCE (overrides any wish to match the re
              "tie, print or accessories change). Recognizable real people also get a different expression, a different "
              "head turn and pose, a different angle and, if possible, a different background. Do not change only the "
              "facial expression while keeping the same colored clothes. The overall color grading of the picture "
-             "stays as in the reference; only the garments' own colors change.")
+             "stays as in the reference; only the garments' own colors change.\n"
+             "Real public figures: take the face, hairstyle, head turn and crop ONLY from the attached photo of that "
+             "person, never redraw the head from the reference picture — the same head at the same angle as in the "
+             "reference is a failure. With two or more real people, put them in a DIFFERENT left-to-right order "
+             "than in the reference (swap places). Secondary people and background details also differ while keeping "
+             "the same meaning: different clothes and hair on the camera operator, paramedics, crowd; a different "
+             "model, color or angle of vehicles and equipment (another ambulance, another camera, other studio "
+             "screens).")
 BODY_EN = ("BODY TYPES (overrides any wording about slim, model-like or 'feminine' figures): every person keeps the "
            "body build of the matching person in the reference. A plus-size, curvy, full-figured woman stays "
            "plus-size and curvy with a large full bust and the same neckline; a slim woman stays slim; a muscular "
@@ -432,7 +475,8 @@ GENERATE_GUARD = ("Match the reference's level of skin exposure and the sex appe
                   "knitwear), the same cleavage, bare skin, body shape and seductive pose and gaze as in the reference.\n"
                   "Redraw the reference, do not copy it pixel by pixel: a slightly different camera angle, a slightly "
                   "different arrangement of people and objects, different clothing colors, different faces for "
-                  "anonymous people (same type of looks and figure), slightly reworded text. Keep the scene, the "
+                  "anonymous people (same type of looks and figure), slightly reworded text, a visibly different "
+                  "background (see BACKGROUND CHANGES). Keep the meaning of the scene, the "
                   "people, their figures, the revealing level of their outfits, poses and gaze, the idea, mood and "
                   "text layout as in the reference. Text and plate colors may change if the text stays big, "
                   "high-contrast and easy to read.\n"

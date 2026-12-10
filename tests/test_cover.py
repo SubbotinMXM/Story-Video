@@ -287,6 +287,116 @@ class MakeCoverTest(unittest.TestCase):
         self.assertIn("never censor", self.prompt)
         self.assertTrue(any("Максим Галкин" in n and "не нашлось" in n for n in res.notes))
 
+    def test_all_people_found_faces_hidden_and_copies_rejected(self) -> None:
+        """10.12: у Николаева генератор перерисовал кадр донора, хотя другое фото было. Теперь образец для генератора —
+        с размытыми лицами, а вариант с лицом из того же кадра бракуется."""
+        from engine.publish import cover_people
+
+        self.people = [{"name": "Игорь Николаев", "where": "left"}]
+        photo = self.tmp / "nik.jpg"
+        photo.write_bytes(png_bytes(300, 300, noise=False))
+        hidden = []
+        copies = {"вариант1_1.png": True, "вариант1_2.png": False}
+
+        def hide(jpeg):
+            hidden.append(jpeg)
+            return b"HIDDEN"
+
+        def picked(llm, ref, clean, *a, **k):
+            self.clean = [v.name for v in clean]
+            return 0, True, "ок"
+
+        with mock.patch.object(cover_people, "find_photos", lambda *a, **k: {"Игорь Николаев": photo}), \
+                mock.patch.object(cv, "hide_faces", hide), \
+                mock.patch.object(cv, "verify_people", lambda llm, ref, work, pp, ph, **k: (pp, ph)), \
+                mock.patch("engine.slides.faces.face_embeddings", lambda p: [object()]), \
+                mock.patch.object(cv, "copied_faces", lambda v, ref: copies.get(v.name, False)), \
+                mock.patch.object(cv, "pick_best", picked):
+            res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertEqual(len(hidden), 1)
+        self.assertEqual(self.refs[0], cv.data_uri(b"HIDDEN"), "генератор видит образец без лиц")
+        self.assertIn("deliberately blurred", self.prompt)
+        self.assertEqual(self.clean, ["вариант1_2.png"], "вариант с кадром донора не выбирается")
+        self.assertEqual(res.path.name, "обложка.jpg")
+
+    def test_copy_of_reference_text_is_rewritten(self) -> None:
+        """10.12: «ПРИЖАЛИ К СТЕНКЕ / БУНТ НА ПЕРВОМ» перенесли с образца дословно."""
+        original = ["СРОЧНО", "МЕНЬШОВА И ХАБЕНСКИЙ", "ПРИЖАЛИ К СТЕНКЕ", "БУНТ НА ПЕРВОМ"]
+        self.assertEqual(cv.copied_lines(original, original), original[1:], "ярлык из одного слова не в счёт")
+        asked = []
+
+        def ask(llm, label, system, user):
+            asked.append(user)
+            return {"text": ["СРОЧНО", "ХАБЕНСКИЙ И МЕНЬШОВА", "ЗАГНАЛИ В УГОЛ", "МЯТЕЖ НА ПЕРВОМ"],
+                    "names_only": ["ХАБЕНСКИЙ И МЕНЬШОВА"]} if len(asked) > 1 else \
+                   {"text": ["СРОЧНО", "МЕНЬШОВА И ХАБЕНСКИЙ", "ПРИЖАЛИ К СТЕНКЕ", "МЯТЕЖ НА ПЕРВОМ"]}
+
+        with mock.patch.object(cv, "_ask_text", ask):
+            new = cv.fresh_text(("k", "u", "m"), list(original), original, "ru")
+        self.assertEqual(new, ["СРОЧНО", "ХАБЕНСКИЙ И МЕНЬШОВА", "ЗАГНАЛИ В УГОЛ", "МЯТЕЖ НА ПЕРВОМ"])
+        self.assertEqual(len(asked), 2, "первый ответ оставил строку образца — переспросили")
+        self.assertIn("ПРИЖАЛИ К СТЕНКЕ", asked[1].split("Перепиши КАЖДУЮ")[1])
+        with mock.patch.object(cv, "_ask_text", lambda *a: self.fail("не совпадает — не спрашиваем")):
+            self.assertEqual(cv.fresh_text(("k",), ["ДОПРОС СЛИЛИ"], ["ДОПРОС УТЁК"], "ru"), ["ДОПРОС СЛИЛИ"])
+
+    def test_background_changes_go_to_generator(self) -> None:
+        """10.12: фон «Бунта на Первом» (оператор, студия) скопирован один в один — генератору список конкретных
+        отличий фона; нейросеть не назвала их — общие."""
+        self.assertEqual(len(cv._background([])), 4)
+        self.assertEqual(cv._background(["a", "b", "c"]), ["a", "b", "c"])
+        with mock.patch.object(cv, "analyze_full", lambda *a, **k: {
+                "prompt": "P" * 100, "text": ["Т"], "original_text": ["О"], "people": [],
+                "background": ["purple studio light instead of blue", "two camera operators instead of one",
+                               "operator in a burgundy shirt"]}), \
+                mock.patch.object(cv, "pick_best", lambda *a, **k: (0, True, "ок")):
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertIn("BACKGROUND CHANGES — MANDATORY", self.prompt)
+        self.assertIn("- two camera operators instead of one", self.prompt)
+
+    def test_unnamed_big_faces_are_asked_about(self) -> None:
+        """10.12: на образце три лица, названы двое — Эрнста заменили случайным мужчиной. Переспрашиваем."""
+        people = [{"name": "Константин Хабенский", "where": "left"}, {"name": "Юлия Меньшова", "where": "center"}]
+        ask = mock.Mock(return_value={"people": [{"name": "Константин Эрнст", "where": "right"},
+                                                 {"name": "Юлия Меньшова", "where": "center"}]})
+        with mock.patch("engine.slides.faces.face_boxes", lambda p: [(0, 0, 9, 9)] * 3), \
+                mock.patch.object(cv, "_ask_image", ask):
+            got = cv.more_people(("k",), b"x", self.tmp / "r.jpg", people, title="Бунт")
+        self.assertEqual([p["name"] for p in got], ["Константин Хабенский", "Юлия Меньшова", "Константин Эрнст"])
+        with mock.patch("engine.slides.faces.face_boxes", lambda p: [(0, 0, 9, 9)] * 2), \
+                mock.patch.object(cv, "_ask_image", lambda *a: self.fail("все названы — не спрашиваем")):
+            self.assertEqual(cv.more_people(("k",), b"x", self.tmp / "r.jpg", people), people)
+
+    def test_wrong_name_is_caught_by_face(self) -> None:
+        """10.12: Юлию Меньшову назвали «Валерий Меньшов» — его фото не похоже ни на одно лицо образца."""
+        import numpy as np
+
+        a, b, c = np.eye(3, dtype=np.float32)
+        (self.tmp / "образец.jpg").write_bytes(b"x")
+        shots = {"khab.jpg": [a], "valera.jpg": [c], "yulia.jpg": [b]}
+        for n in shots:
+            (self.tmp / n).write_bytes(b"x")
+        emb = lambda p: [a, b] if p.name == "образец.jpg" else shots[p.name]
+        people = [{"name": "Константин Хабенский", "where": "left"}, {"name": "Валерий Меньшов", "where": "center"}]
+        photos = {"Константин Хабенский": self.tmp / "khab.jpg", "Валерий Меньшов": self.tmp / "valera.jpg"}
+        from engine.publish import cover_people
+
+        with mock.patch("engine.slides.faces.face_embeddings", emb), \
+                mock.patch.object(cv, "_ask_image", lambda *x: {"people": [{"name": "Юлия Меньшова", "where": "center"}]}), \
+                mock.patch.object(cover_people, "find_photos", lambda names, *x, **k: {"Юлия Меньшова": self.tmp / "yulia.jpg"}):
+            got, ph = cv.verify_people(("k",), b"x", self.tmp, people, photos)
+        self.assertEqual([p["name"] for p in got], ["Константин Хабенский", "Юлия Меньшова"])
+        self.assertIsNone(ph["Валерий Меньшов"])
+        self.assertEqual(ph["Юлия Меньшова"].name, "yulia.jpg")
+
+    def test_hide_faces_without_faces_returns_same(self) -> None:
+        jpeg = cv.to_jpeg(png_bytes(800, 450, noise=True))
+        with mock.patch("engine.slides.faces.face_boxes", lambda p: []):
+            self.assertEqual(cv.hide_faces(jpeg), jpeg)
+        with mock.patch("engine.slides.faces.face_boxes", lambda p: [(100, 100, 200, 200)]):
+            out = cv.hide_faces(jpeg)
+        self.assertNotEqual(out, jpeg)
+        self.assertEqual(Image.open(io.BytesIO(out)).size, Image.open(io.BytesIO(jpeg)).size)
+
     def test_no_people_no_extra_refs(self) -> None:
         with mock.patch.object(cv, "pick_best", lambda *a, **k: (0, True, "ок")):
             cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")

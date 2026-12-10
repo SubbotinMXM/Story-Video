@@ -103,6 +103,31 @@ def face_embeddings(path: Path) -> list[np.ndarray]:
     return [vec for _area, vec in sorted(out, key=lambda x: -x[0])]
 
 
+def face_boxes(path: Path) -> list[tuple[int, int, int, int]]:
+    """Крупные лица на картинке → прямоугольники (x, y, ширина, высота) в пикселях исходника."""
+    with _lock:
+        cv2, det, _rec = _get()
+        img = cv2.imread(str(path))
+        if img is None:
+            return []
+        h, w = img.shape[:2]
+        scale = min(1.0, _MAX_SIDE / max(h, w))
+        if scale < 1.0:
+            img = cv2.resize(img, (int(w * scale), int(h * scale)))
+        det.setInputSize((img.shape[1], img.shape[0]))
+        _ok, faces = det.detect(img)
+        if faces is None:
+            return []
+        short = min(img.shape[:2])
+        out = []
+        for face in faces:
+            fw, fh = float(face[2]), float(face[3])
+            if min(fw, fh) < short * MIN_FACE_FRAC:
+                continue
+            out.append(tuple(int(round(float(v) / scale)) for v in face[:4]))
+    return out
+
+
 def find_hero(per_image: list[list[np.ndarray]]) -> np.ndarray | None:
     """Лицо, которое встречается на наибольшем числе разных картинок → его средний вектор."""
     faces = [(i, vec) for i, vecs in enumerate(per_image) for vec in vecs]
