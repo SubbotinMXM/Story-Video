@@ -343,6 +343,14 @@ class VoiceGenProvider(TtsProvider):
     ) -> Path:
         self.check(opts)
         templates = NamedList.parse(opts.get("template"))
+        # ударения в именах знаменитостей — только в текст для диктора (сценарий и субтитры без знаков); проверено
+        # владельцем на слух 10.12.2026: знак над гласной диктор VoiceGen читает верно
+        from engine.tts.stress import mark
+
+        try:
+            text = mark(text)
+        except Exception as exc:  # улучшение, не условие
+            log(f"Ударения не расставлены ({str(exc)[:120]}) — озвучка без них")
         return synthesize_resumable(
             api_key=self.text(opts, "api_key"),
             text=text,

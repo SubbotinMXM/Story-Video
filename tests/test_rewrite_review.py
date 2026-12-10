@@ -215,6 +215,37 @@ class ReviewOrderTests(unittest.TestCase):
         self.assertEqual(builtin, ["rewrite_review"])
         self.assertEqual(out.hook_score, 9)
 
+    def test_text_check_fixes_opening_and_hook_keeps_rewrite_names(self) -> None:
+        """Проверка текста правит ошибки и в первых абзацах; хук берёт из донора силу, а не имена (у «Рассказов»
+        имена другие); список оговорок — только стокам: «слухи» в рассказе — сюжет."""
+        from engine.rewrite import review as rv_mod
+
+        seen = []
+
+        class Client:
+            busy_wait = 0
+
+            def __init__(self, *a):
+                pass
+
+            def complete(self, *, label, system, user, model=None):
+                seen.append((label, system, user))
+                return '{"fixes": [], "hook_score": 9}'
+
+            def close(self):
+                pass
+
+        story = self.STORY + " По деревне поползли слухи, и в пересказе соседей всё звучало страшнее."
+        with mock.patch("engine.slides.llm_client.LLMClient", Client):
+            rv_mod.review_story(story, section="broll", llm=("k", "https://x/v1", ""), source="Донор. " * 50,
+                                hook_subs=[])
+        text_sys, text_user = seen[0][1], seen[0][2]
+        self.assertIn("в том числе в первых абзацах", text_sys)
+        self.assertNotIn("ОГОВОРКИ О ДОСТОВЕРНОСТИ", text_user, "рассказ — вымысел, слухи там сюжет")
+        hook_sys = seen[-1][1]
+        self.assertEqual(seen[-1][0], "rewrite_hook")
+        self.assertIn("бери ТОЛЬКО из рерайта", hook_sys)
+
     def test_long_text_checked_in_parts(self) -> None:
         from engine.rewrite import review as rv_mod
 
