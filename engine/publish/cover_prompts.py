@@ -276,7 +276,20 @@ NO_HEDGE_RU = (
     '«возможно», «неподтверждённые», «поговаривают», «версия», «что известно» и аналогов на любом языке (rumors, '
     'allegedly, speculation, gossip, zvonuri…). Не превращай заявление в вопрос или «что скрывают?», если на '
     'образце утверждение: «СЛУХИ ОБ ОРГИЯХ» → «ОРГИИ В ОСТАНКИНО», а не «ЧТО ТВОРИЛОСЬ…?». Обложка конкурента перерисовывается как есть: смысл и дерзость надписи '
-    'сохраняются, ролик на формулировку не влияет — не смягчай и не «исправляй» заявление.')
+    'сохраняются, ролик на формулировку не влияет — не смягчай и не «исправляй» заявление.\n'
+    'НИКОГДА НЕ ПОДАВАЙ ИСТОРИЮ КАК ВЫМЫСЕЛ: никаких пометок «инсценировка», «вымышленная сцена», «реконструкция», '
+    '«постановка», «художественный вымысел», «иллюстрация», «не реальные события» и аналогов на любом языке '
+    '(dramatization, staged, fiction, reenactment, disclaimer) — ни надписью, ни плашкой, ни в промпте генератору. '
+    'Сцена с реальными людьми (арест, конвой, скандал) рисуется и подписывается так же уверенно, как на образце: '
+    'зритель не должен подумать, что рассказ выдуман. Ярлык образца («СРОЧНО») меняется на ярлык того же '
+    'смысла («ЭКСТРЕННО»), а не на оговорку. Дело не в отдельных словах, а в посыле: ни надпись, ни название, ни '
+    'картинка не намекают, что история сомнительна, недоказана, это чьё-то мнение или версия (никаких «возможно», '
+    '«по версии», «по мнению», «неофициально», «что известно», знаков вопроса и печатей «FAKE» над героями, '
+    'размытых «сомнительных» документов). Всё подаётся как случившееся на самом деле.')
+NO_FICTION_EN = ("Never add any caption, label, badge, watermark or visual cue saying the scene is staged, fictional, "
+                 "a dramatization, reenactment, reconstruction, illustration or AI-generated: present it exactly as "
+                 "confidently and realistically as the reference does. Nothing in the image may suggest that the "
+                 "story is doubtful, unproven, rumored or made up (no question marks over people, no FAKE stamps).")
 REAL_PEOPLE_EN = (
     "REAL PEOPLE (overrides any rule about new or different people): the following real public figures appear in "
     "the reference and must stay the SAME, clearly recognizable people — but from a different photo of them "
@@ -545,7 +558,7 @@ def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
         text += NO_HEDGE_RU
     text += FORMAT.get(role, "")
     if role == "generate":
-        text += "\n" + GENERATE_GUARD + "\n" + COLOR_EN + "\n" + BODY_EN + "\n" + DIFFER_EN + "\n" + PROFANITY_EN + "\n" + SAFETY_EN + "\n" + THUMB_RULES_EN
+        text += "\n" + GENERATE_GUARD + "\n" + NO_FICTION_EN + "\n" + COLOR_EN + "\n" + BODY_EN + "\n" + DIFFER_EN + "\n" + PROFANITY_EN + "\n" + SAFETY_EN + "\n" + THUMB_RULES_EN
     for key, value in values.items():
         text = text.replace("{" + key + "}", value)
     return text

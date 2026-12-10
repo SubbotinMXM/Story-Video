@@ -62,6 +62,61 @@ class CleanLinesTest(unittest.TestCase):
         self.assertFalse(hedging.found(res["prompt"]))
 
 
+
+class FictionTest(unittest.TestCase):
+    """10.12: обложка Долиной вышла с «ИНСЦЕНИРОВКА / ВЫМЫШЛЕННАЯ СЦЕНА» — превью подавало историю как выдумку."""
+
+    def test_fiction_labels_found_and_whole_line_dropped(self) -> None:
+        for text in ("ИНСЦЕНИРОВКА", "ВЫМЫШЛЕННАЯ СЦЕНА", "Реконструкция событий", "Dramatization", "staged scene"):
+            self.assertTrue(hedging.found(text), text)
+            self.assertEqual(hedging.strip(text), "", text)
+        self.assertEqual(hedging.found(["ВЫВЕЛИ ПОД КОНВОЕМ", "ЧИСТКА В ОСТАНКИНО", "ЭКСТРЕННО"]), [])
+
+    def test_doubtful_message_not_only_words(self) -> None:
+        """10.12: не только «вымысел» — любой посыл недостоверности: «возможно», «по версии», «что известно»."""
+        for text in ("Возможно, она ушла", "По версии следствия", "Что известно о романе", "по мотивам"):
+            self.assertTrue(hedging.found(text), text)
+        self.assertEqual(hedging.found("Невозможно поверить"), [])
+        self.assertIn("в посыле", cp.render(None, "title", язык="ru", вариантов="3"))
+
+    def test_story_text_hints_found(self) -> None:
+        from engine.rewrite import prompts as rp
+        from engine.rewrite.review import find_hedges
+
+        found = find_hedges("Все события воссозданы. Сюжет по мотивам. Любые совпадения случайны. "
+                            "Он жил под вымышленным именем.")
+        self.assertEqual(len(found), 3)
+        self.assertFalse(any("вымышленным именем»" in f for f in found), "обычные слова не трогаем")
+        self.assertIn("совпадения случайны", rp.EDGE_RULE)
+
+    def test_fiction_sentences_dropped_from_prompt(self) -> None:
+        prompt = ("Create a collage. Present the escort sequence explicitly as fiction, with a prominent Russian "
+                  "disclosure.\nMain characters: Dolina.")
+        self.assertEqual(hedging.drop_fiction(prompt), "Create a collage. Main characters: Dolina.")
+
+    def test_rules_in_prompts(self) -> None:
+        self.assertIn("НИКОГДА НЕ ПОДАВАЙ ИСТОРИЮ КАК ВЫМЫСЕЛ", cp.render({"analyze": "своё"}, "analyze", язык="ru"))
+        self.assertIn(cp.NO_FICTION_EN, cp.render(None, "generate", язык="ru"))
+
+    def test_analyze_full_removes_fiction(self) -> None:
+        data = {"prompt": "Redraw the reference collage. " + "x" * 90 + ". Present the scene as fiction with a disclaimer.",
+                "text": ["ИНСЦЕНИРОВКА", "ВЫМЫШЛЕННАЯ СЦЕНА", "ВЫВЕЛИ С ОХРАНОЙ"],
+                "original_text": ["СРОЧНО", "СЪЁМКИ СОРВАНЫ", "ВЫВЕЛИ ПОД КОНВОЕМ"],
+                "people": [{"name": "Лариса Долина", "where": "left portrait. right background fictional dramatization"}]}
+        asked = []
+
+        def ask(llm, label, system, user):
+            asked.append(user)
+            return {"text": ["ЭКСТРЕННО", "ЭФИР СОРВАН", "ВЫВЕЛИ С ОХРАНОЙ"]}
+
+        with mock.patch.object(cv, "_ask_image", lambda *a, **k: dict(data)), mock.patch.object(cv, "_ask_text", ask):
+            res = cv.analyze_full(("k", "u", "m"), b"img", "ru")
+        self.assertEqual(res["text"], ["ЭКСТРЕННО", "ЭФИР СОРВАН", "ВЫВЕЛИ С ОХРАНОЙ"])
+        self.assertIn("СЪЁМКИ СОРВАНЫ", asked[0], "образец — подсказка, чем заменить пометку")
+        self.assertFalse(hedging.fiction(res["prompt"]))
+        self.assertIn("Redraw the reference collage.", res["prompt"])
+        self.assertEqual(res["people"][0]["where"], "left portrait.")
+
 class TitlesTest(unittest.TestCase):
     def test_hedged_variants_dropped(self) -> None:
         data = {"titles": [{"title": "СЛУХИ О ЗВЁЗДАХ ЭФИРА", "keywords": []},

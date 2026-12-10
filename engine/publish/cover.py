@@ -153,16 +153,21 @@ def lang_label(code: str) -> str:
     return f"{names[c]} ({c})" if c in names else (c or "тот же язык, что в надписях образца")
 
 
-def clean_hedging(llm, lines: list[str], language: str) -> list[str]:
-    """Надписи без слов-оговорок («слухи», «домыслы», «якобы»…): нашлись — нейросеть переписывает (до 2 раз),
-    не вышло — слова вырезаются. Правило пользователя: на обложке их не бывает никогда."""
+def clean_hedging(llm, lines: list[str], language: str, *, original: list[str] | None = None) -> list[str]:
+    """Надписи без слов-оговорок («слухи», «домыслы», «якобы»…) и пометок «инсценировка/вымышленная сцена»:
+    нашлись — нейросеть переписывает (до 2 раз), не вышло — слова вырезаются, строки-пометки выкидываются.
+    Правило пользователя: на обложке их не бывает никогда. original — надписи образца (подсказка, чем заменить)."""
     bad = hedging.found(lines)
     if not bad:
         return lines
     log(f"Обложка: в надписи слова-оговорки ({', '.join(bad)}) — переписываю")
     user = ("Надписи обложки (JSON): " + json.dumps(lines, ensure_ascii=False)
+            + (("\nНадписи образца (JSON): " + json.dumps(original, ensure_ascii=False)) if original else "")
             + f"\nПерепиши их без слов-оговорок, язык: {lang_label(language)}. Утвердительно, резко и провокационно (не вопрос, не оправдание), та же крупность и "
-            "регистр (ЗАГЛАВНЫЕ — так же), то же число строк, не длиннее. Ответ — только JSON: {\"text\": [\"строка 1\", …]}")
+            "регистр (ЗАГЛАВНЫЕ — так же), то же число строк, не длиннее. Строку-пометку «инсценировка», «вымышленная "
+            "сцена», «реконструкция» замени резким ярлыком или заголовком того же смысла, что строка образца на этом "
+            "месте («СРОЧНО» → «ЭКСТРЕННО», «СЪЁМКИ СОРВАНЫ» → «ЭФИР СОРВАН»), — история подаётся как правда. "
+            "Ответ — только JSON: {\"text\": [\"строка 1\", …]}")
     for _ in range(2):
         try:
             data = _ask_text(llm, "cover_no_hedge", "Ты редактор надписей на YouTube-обложках." + NO_HEDGE_RU, user)
@@ -436,12 +441,17 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     if style:  # стиль образца — первой строкой: генератор держится его, что бы ни было ниже
         log(f"Обложка: стиль образца — {style}")
         prompt = f"VISUAL STYLE (match the reference exactly, overrides other style words): {style}.\n{prompt}"
+    if hedging.fiction(prompt):  # 10.12: «Present the escort sequence explicitly as fiction…» — смысл превью ломается
+        log("Обложка: в промпте сцену велено подать как вымысел — убираю эти предложения")
+        prompt = hedging.drop_fiction(prompt)
     text = _lines(data.get("text"))
     original = _lines(data.get("original_text"))
-    clean = fresh_text(llm, clean_hedging(llm, text, language), original, language)
+    clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language)
     prompt = _apply_text(prompt, text, clean)
+    people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
+    background = [b for b in _background(data.get("background_changes")) if not hedging.fiction(b)]
     return {"prompt": prompt, "text": clean, "original_text": original,
-            "people": _people(data.get("people")), "background": _background(data.get("background_changes"))}
+            "people": people, "background": _background(background)}
 
 
 def people_block(people: list[dict], photos: dict[str, Path | None], *, header: str = "",
@@ -470,7 +480,7 @@ def concept(llm, story: str, language: str, *, prompts: dict | None = None) -> t
     """Без образца: обложку придумывает нейросеть по тексту ролика."""
     sample = " ".join(story.split()[:900])
     data = _ask_text(llm, "cover_concept", _P(prompts, "concept", язык=lang_label(language)), f"Текст ролика:\n{sample}")
-    prompt = str(data.get("prompt") or "").strip()
+    prompt = hedging.drop_fiction(str(data.get("prompt") or "").strip())
     if len(prompt) < 60:
         raise CoverError("нейросеть не придумала обложку")
     text = _lines(data.get("text"))

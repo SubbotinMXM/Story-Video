@@ -18,8 +18,23 @@ _WORDS = (
     r"zvonur\w*", r"presupus\w*", r"se\s+spune",
     r"rumores?", r"supuestamente", r"presuntamente", r"boatos", r"gerüchte\w*", r"angeblich", r"rumeurs?",
     r"prétendument", r"voci\s+di", r"presumibilmente",
+    # 10.12.2026: не только слова, а посыл — «возможно», «по версии», «что известно» тоже ставят историю под сомнение
+    r"возможн(?:о|ый|ая|ое|ые|ого|ой|ую)", r"по\s+версии", r"по\s+мнению", r"неофициальн\w*", r"что\s+известно",
+    r"по\s+мотивам", r"possibly", r"unconfirmed", r"unverified",
 )
-_RE = re.compile(r"(?<!\w)(?:" + "|".join(_WORDS) + r")(?!\w)", re.IGNORECASE)
+# пометки «это вымысел» (правило пользователя 10.12.2026: на обложке про Долину нейросеть сама дописала
+# «ИНСЦЕНИРОВКА / ВЫМЫШЛЕННАЯ СЦЕНА» — смысл превью перевернулся). Такая строка выкидывается целиком,
+# а в промпте генератора — целое предложение
+_FICTION = (
+    r"инсценир\w*", r"вымышлен\w*", r"вымысл\w*", r"вымысел", r"выдуман\w*", r"выдумк\w*", r"реконструкц\w*",
+    r"постановочн\w*", r"иллюстративн\w*", r"не\s+реальн\w*", r"інсцен\w*", r"вигадан\w*", r"вигадк\w*",
+    r"dramati[sz]\w*", r"staged", r"fictional\w*", r"fiction", r"fictitious", r"re-?enact\w*", r"recreation",
+    r"not\s+real", r"disclaimer\w*", r"disclosure\w*", r"for\s+illustration\w*", r"illustrative\s+purposes",
+    r"ficțiun\w*", r"fictiv\w*", r"ficticio\w*", r"ficción", r"dramatización", r"escenificaci\w*",
+    r"inszenier\w*", r"fiktiv\w*", r"fictif\w*", r"reconstitution",
+)
+_FICTION_RE = re.compile(r"(?<!\w)(?:" + "|".join(_FICTION) + r")(?!\w)", re.IGNORECASE)
+_RE = re.compile(r"(?<!\w)(?:" + "|".join(_WORDS + _FICTION) + r")(?!\w)", re.IGNORECASE)
 # «слухи об оргиях» → после слова-оговорки обычно идёт предлог, он без слова повисает
 _TAIL = re.compile(r"(?<!\w)(?:об|о|про|вокруг|насчёт|что)(?!\w)", re.IGNORECASE)
 
@@ -36,9 +51,31 @@ def found(text: str | list[str] | None) -> list[str]:
     return seen
 
 
+def fiction(text: str | list[str] | None) -> bool:
+    """Есть ли пометка «это вымысел/инсценировка/реконструкция» (на любом из частых языков)."""
+    if isinstance(text, (list, tuple)):
+        text = "\n".join(str(x) for x in text)
+    return bool(_FICTION_RE.search(str(text or "")))
+
+
+def drop_fiction(prompt: str) -> str:
+    """Промпт генератора без предложений, где сцену велят подать как вымысел, инсценировку, с пометкой-оговоркой
+    («Present the escort sequence explicitly as fiction, with a prominent Russian disclosure.»)."""
+    parts = re.split(r"(?<=[.!?])\s+|\n", str(prompt or ""))
+    seps = re.findall(r"(?<=[.!?])\s+|\n", str(prompt or ""))
+    out = []
+    for k, part in enumerate(parts):
+        if not fiction(part):
+            out.append(part + (seps[k] if k < len(seps) else ""))
+    return "".join(out).strip()
+
+
 def strip(text: str) -> str:
     """Запасной вариант, когда нейросеть не справилась: слово-оговорка и предлог после него вырезаются
-    («слухи об оргиях» → «оргиях»…) — читается хуже, но оговорки на ролике нет."""
+    («слухи об оргиях» → «оргиях»…) — читается хуже, но оговорки на ролике нет. Строка-пометка «вымысел» —
+    выкидывается целиком (без неё смысл не теряется, а «СЦЕНА» без «ВЫМЫШЛЕННАЯ» бессмысленна)."""
+    if fiction(text):
+        return ""
     out, pos = [], 0
     s = str(text or "")
     for m in _RE.finditer(s):
