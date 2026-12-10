@@ -33,7 +33,7 @@ from engine.core.jsonish import json_object
 from engine.core.cancel import CancelledError, CancelToken
 from engine.core.logutil import log
 from engine.publish import hedging
-from engine.publish.cover_prompts import NO_HEDGE_RU
+from engine.publish.cover_prompts import NO_HEDGE_RU, PROFANITY_RU
 from engine.publish.cover_prompts import render as _P
 
 ProgressCb = Callable[[float, str], None]
@@ -222,6 +222,57 @@ def fresh_text(llm, text: list[str], original: list[str], language: str) -> list
             log(f"Обложка: новая надпись — {' / '.join(new)}")
             return new
         user += "\nВ ответе всё ещё дословно как у образца: " + ", ".join(left or same) + ". Перепиши их."
+    return text
+
+
+_STRONG = """Ты — редактор надписей на YouTube-обложках. Сравни надписи НАШЕЙ обложки с надписями ОБРАЗЦА по градусу.
+Наша надпись СЛАБЕЕ, если по сравнению с образцом она:
+- потеряла конфликт, обвинение, предательство, разоблачение, угрозу или срочность («СДАЛА КИРКОРОВА» → «ПУГАЧЁВА И
+  КИРКОРОВ», «ВСКРЫЛАСЬ ПРАВДА» → «ГОЛОСА ЭПОХИ», «ЗАДЕРЖАНА» → «В ОБЪЕКТИВЕ», «СРОЧНО» → «ЗА КУЛИСАМИ»);
+- стала нейтральной, описательной, расплывчатой или «музейной» (подпись к фото вместо заявления);
+- потеряла ключевой образ образца (ПЛЁНКА, ДОПРОС, ПРАВДА, АРХИВ, ЗВОНОК, АРЕСТ) или главный глагол-действие.
+Другие слова того же накала — это НЕ слабее («ВСКРЫЛАСЬ ПРАВДА» → «ПРАВДА ВСПЛЫЛА» — норма).
+Если слабее — перепиши наши надписи так, чтобы градус был как у образца: та же суть, тот же конфликт, тот же
+ключевой образ и та же резкость, но ДРУГИМИ словами, чем на образце (ни одна строка из двух и больше слов не
+совпадает с образцом дословно; строка из одних имён — имена в другом порядке). Язык: {язык}. Тот же регистр
+(ЗАГЛАВНЫЕ — так же), то же число строк, каждая не длиннее соответствующей строки образца больше чем на пару
+слов. Утвердительно, как случившееся на самом деле. Мат образца остаётся матом. Новых обвинений, которых нет на
+образце, не добавляй — градус ровно как у образца, не выше.
+Если не слабее — верни наши надписи как есть.
+Ответ — только JSON: {"weaker": true/false, "why": "коротко", "text": ["строка 1", …]}"""
+
+
+def strong_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
+    """Надпись не может выйти слабее образца (правило пользователя 10.12.2026: у Киркорова вместо «СДАЛА КИРКОРОВА /
+    ВСКРЫЛАСЬ ПРАВДА» вышло «ГОЛОСА ЭПОХИ», у Долиной — «В ОБЪЕКТИВЕ / ЗА КУЛИСАМИ»): нейросеть сверяет градус
+    с образцом и, если надпись смягчена, возвращает ей резкость другими словами. Не вышло — надпись как была."""
+    if not text or not original:
+        return text
+    user = ("Надписи образца (JSON): " + json.dumps(original, ensure_ascii=False)
+            + "\nНадписи нашей обложки (JSON): " + json.dumps(text, ensure_ascii=False))
+    system = _STRONG.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU
+    for _ in range(2):
+        try:
+            data = _ask_text(llm, "cover_strength", system, user)
+        except Exception as exc:
+            log(f"Обложка: сверить градус надписи с образцом не вышло ({str(exc)[:100]})")
+            return text
+        if not data.get("weaker"):
+            return text
+        new = _lines(data.get("text"))
+        problems = []
+        if not new:
+            problems.append("пустой ответ")
+        if hedging.found(new):
+            problems.append("слова-оговорки: " + ", ".join(hedging.found(new)))
+        if copied_lines(new, original):
+            problems.append("дословно как у образца: " + ", ".join(copied_lines(new, original)))
+        if not problems:
+            why = " ".join(str(data.get("why") or "").split())[:120]
+            log(f"Обложка: надпись слабее образца ({why or 'смягчена'}) — стала: {' / '.join(new)}")
+            return new
+        user += "\nТвой прошлый ответ не годится (" + "; ".join(problems) + "). Перепиши."
+    log("Обложка: резкую надпись получить не вышло — оставляю как было")
     return text
 
 
@@ -447,6 +498,7 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     text = _lines(data.get("text"))
     original = _lines(data.get("original_text"))
     clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language)
+    clean = strong_text(llm, clean, original, language)
     prompt = _apply_text(prompt, text, clean)
     people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
     background = [b for b in _background(data.get("background_changes")) if not hedging.fiction(b)]

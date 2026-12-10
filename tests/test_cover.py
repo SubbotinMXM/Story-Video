@@ -339,6 +339,29 @@ class MakeCoverTest(unittest.TestCase):
         with mock.patch.object(cv, "_ask_text", lambda *a: self.fail("не совпадает — не спрашиваем")):
             self.assertEqual(cv.fresh_text(("k",), ["ДОПРОС СЛИЛИ"], ["ДОПРОС УТЁК"], "ru"), ["ДОПРОС СЛИЛИ"])
 
+    def test_softened_text_gets_sharp_again(self) -> None:
+        """10.12.2026: «СДАЛА КИРКОРОВА / ВСКРЫЛАСЬ ПРАВДА» превратилось в «ГОЛОСА ЭПОХИ» — возвращаем градус."""
+        original = ["СРОЧНО", "ВСКРЫЛАСЬ ПРАВДА", "СДАЛА КИРКОРОВА", "ПЛЕНКА СОСЕДОВА"]
+        soft = ["СЕЙЧАС", "ГОЛОСА ЭПОХИ", "ПУГАЧЁВА И КИРКОРОВ", "АРХИВ СОСЕДОВА"]
+        sharp = ["ЭКСТРЕННО", "ПРАВДА ВСПЛЫЛА", "ПОДСТАВИЛА КИРКОРОВА", "ЗАПИСЬ СОСЕДОВА"]
+        asked = []
+
+        def ask(llm, label, system, user):
+            asked.append(label)
+            if len(asked) == 1:  # сначала скопировала образец и вставила оговорку — не годится
+                return {"weaker": True, "text": ["СРОЧНО", "ВСКРЫЛАСЬ ПРАВДА", "ЯКОБЫ СДАЛА", "ПЛЕНКА"]}
+            return {"weaker": True, "why": "пропал конфликт", "text": sharp}
+
+        with mock.patch.object(cv, "_ask_text", ask):
+            self.assertEqual(cv.strong_text(("k",), soft, original, "ru"), sharp)
+        self.assertEqual(asked, ["cover_strength"] * 2)
+        with mock.patch.object(cv, "_ask_text", lambda *a: {"weaker": False, "text": ["ДРУГОЕ"]}):
+            self.assertEqual(cv.strong_text(("k",), sharp, original, "ru"), sharp, "не слабее — не трогаем")
+        with mock.patch.object(cv, "_ask_text", lambda *a: self.fail("без образца не спрашиваем")):
+            self.assertEqual(cv.strong_text(("k",), soft, [], "ru"), soft)
+        with mock.patch.object(cv, "_ask_text", side_effect=RuntimeError("down")):
+            self.assertEqual(cv.strong_text(("k",), soft, original, "ru"), soft, "сбой — надпись как была")
+
     def test_background_changes_go_to_generator(self) -> None:
         """10.12: фон «Бунта на Первом» (оператор, студия) скопирован один в один — генератору список конкретных
         отличий фона; нейросеть не назвала их — общие."""
