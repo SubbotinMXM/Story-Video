@@ -700,6 +700,9 @@ def _fixvideo_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         raise ValueError("Нет ключа AdsPower (Настройки → AdsPower)")
     cover = params.get("cover") if isinstance(params.get("cover"), dict) else None
     want_playlist = bool(params.get("playlist"))
+    new_title = " ".join(str(params.get("title") or "").split())
+    if not (cover or want_playlist or new_title):
+        raise ValueError("Нечего доделывать: нужна обложка, плейлист или новое название")
     settings = _cover_settings(cfg) if cover and not cover.get("file") else None
     adspower = (_s(cfg, "adspower_api_key"), _s(cfg, "adspower_url"))
     t = targets[0]
@@ -726,11 +729,12 @@ def _fixvideo_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         playlists = t.channel.upload_playlists() if want_playlist else None
         create = t.channel.new_playlist() if want_playlist else ""  # плейлистов нет — создать «Для вас»
         lines += run_fix_video(key, url, adspower, thumbnail=thumb, playlists=playlists, create_playlist=create,
-                               only_missing=bool(cover and cover.get("only_missing")), cancel=cancel,
+                               only_missing=bool(cover and cover.get("only_missing")), title=new_title, cancel=cancel,
                                progress=lambda p, m: progress(0.4 + 0.6 * p, m))
         return {"summary": f"Ролик доделан: {t.label()} — {url}", "lines": lines}
 
-    what = " и ".join(x for x in ("обложка" if cover else "", "плейлист" if want_playlist else "") if x)
+    what = " и ".join(x for x in ("обложка" if cover else "", "плейлист" if want_playlist else "",
+                                  "название" if new_title else "") if x)
     return f"Доделать ролик ({what}): {t.channel.name} — {url}", run
 
 

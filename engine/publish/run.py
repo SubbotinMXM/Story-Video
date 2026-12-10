@@ -970,7 +970,7 @@ def _remember_created_playlist(t, notes: list[str]) -> None:
 
 def run_fix_video(key: str, url: str, adspower: tuple[str, str], *, thumbnail: Path | None = None,
                   playlists: list[str] | None = None, create_playlist: str = "", only_missing: bool = False,
-                  cancel: CancelToken | None = None,
+                  title: str = "", cancel: CancelToken | None = None,
                   progress: ProgressCb | None = None) -> list[str]:
     """«Доделать ролик»: на уже выложенный ролик поставить обложку и/или плейлист (профиль AdsPower канала)."""
     targets = registry.resolve([key])
@@ -990,7 +990,7 @@ def run_fix_video(key: str, url: str, adspower: tuple[str, str], *, thumbnail: P
                         progress(0.5, f"Studio: {t.label()} — ролик {url}")
                     notes = youtube.fix_video(session.cdp_url, t.channel, url, thumbnail=thumbnail,
                                               playlists=playlists, create_playlist=create_playlist,
-                                              only_missing=only_missing, cancel=cancel)
+                                              only_missing=only_missing, title=title, cancel=cancel)
                     _remember_created_playlist(t, notes)
                     return notes
                 except Exception as exc:

@@ -1986,6 +1986,37 @@ class FixVideoTest(unittest.TestCase):
         with self.assertRaises(youtube.StudioError):
             self._run("Выберите плейлист", "Выберите плейлист")
 
+    def test_title_changed_and_verified(self) -> None:
+        """10.12: названия уже выложенных роликов переписываются по новым правилам — доделка ставит и сверяет."""
+        page, save, box, cm = mock.MagicMock(), mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
+        page.locator.return_value.first.inner_text.return_value = "истории"
+        save.get_attribute.return_value = None
+        state = {"title": "Старое название"}
+        box.inner_text.side_effect = lambda timeout=0: state["title"]
+        cm.__enter__.return_value = page
+        typed = []
+
+        def type_into(pg, loc, text, cancel):
+            typed.append(text)
+            state["title"] = text
+
+        with mock.patch.object(youtube, "studio_page", return_value=cm), \
+             mock.patch.object(youtube, "switch_to", lambda *a, **k: None), \
+             mock.patch.object(youtube, "goto", lambda *a, **k: None), \
+             mock.patch.object(youtube, "_act", lambda c=None: None), \
+             mock.patch.object(youtube, "_thumb_srcs", lambda p: set()), \
+             mock.patch.object(youtube, "_wait_saved", lambda *a, **k: None), \
+             mock.patch.object(youtube, "_type_into", type_into), \
+             mock.patch.object(youtube.human, "click", lambda *a, **k: None), \
+             mock.patch("engine.publish.studio_kit.el", lambda p, key, **kw: box if key == "edit_title" else save):
+            notes = youtube.fix_video("ws://x", registry.Channel(id="UC1", name="К", handle="@k"),
+                                      "https://youtu.be/abcdefghijk", title="  Новое   название! ")
+            again = youtube.fix_video("ws://x", registry.Channel(id="UC1", name="К", handle="@k"),
+                                      "https://youtu.be/abcdefghijk", title="Новое название!")
+        self.assertEqual(typed, ["Новое название!"])
+        self.assertIn("название сменено: «Новое название!»", notes[0])
+        self.assertIn("название уже такое", again[0])
+
     def test_cover_set_and_checked_by_new_image(self) -> None:
         f = Path(tempfile.mkdtemp()) / "обложка.jpg"
         f.write_bytes(b"x")

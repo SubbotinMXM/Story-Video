@@ -1906,10 +1906,11 @@ def _wait_saved(page, timeout: float = 45.0) -> None:
 
 
 def fix_video(cdp_url: str, channel, url: str, *, thumbnail: Path | None = None, playlists: list[str] | None = None,
-              create_playlist: str = "", only_missing: bool = False, cancel: CancelToken | None = None,
+              create_playlist: str = "", only_missing: bool = False, title: str = "", cancel: CancelToken | None = None,
               _round: int = 1) -> list[str]:
-    """Доделать уже выложенный ролик: поставить обложку и/или плейлист на странице ролика в Studio, сохранить и
-    проверить, что встало (перечитать страницу). → строки для итогов. Ролик не удаляется и не перезаливается."""
+    """Доделать уже выложенный ролик: поставить обложку, плейлист и/или новое название на странице ролика в Studio,
+    сохранить и проверить, что встало (перечитать страницу). → строки для итогов. Ролик не удаляется и не
+    перезаливается."""
     from engine.publish.studio_kit import el, set_channel, step
 
     vid = _video_id(url)
@@ -1943,12 +1944,26 @@ def fix_video(cdp_url: str, channel, url: str, *, thumbnail: Path | None = None,
         except Exception:  # noqa: BLE001
             return ""
 
+    def shown_title() -> str:
+        try:
+            return " ".join(el(page, "edit_title", timeout=8000).inner_text(timeout=8000).split())
+        except Exception:  # noqa: BLE001
+            return ""
+
     with studio_page(cdp_url) as page:
         with step(page, "доделка: переключение на канал"):
             switch_to(page, channel, cancel=cancel)
         with step(page, "доделка: страница ролика"):
             open_edit()
         changed = False
+        title = " ".join(str(title or "").split())[:TITLE_MAX]
+        if title and shown_title() == title:
+            notes.append(f"название уже такое — не трогал ({url})")
+            title = ""
+        if title:
+            with step(page, "доделка: название"):
+                _type_into(page, el(page, "edit_title"), title, cancel)
+                changed = True
         before = _thumb_srcs(page)
         if thumbnail is not None and only_missing and _wait_custom_thumb(page, timeout=15):
             notes.append(f"своя обложка на ролике уже стоит — не трогал ({url})")
@@ -2008,6 +2023,11 @@ def fix_video(cdp_url: str, channel, url: str, *, thumbnail: Path | None = None,
                 else:
                     notes.append(f"обложку выбрал и сохранил, но по странице не видно, что она сменилась — глянь "
                                  f"ролик в Studio ({url})")
+            if title and not again:
+                got = shown_title()
+                if got != title:
+                    raise StudioError(f"название после сохранения не то: «{got[:100]}» вместо «{title[:100]}»")
+                notes.append(f"название сменено: «{title}» ({url})")
             if want_pl and not again:
                 if names[0].casefold() in shown_playlist().casefold():
                     notes.append(f"плейлист «{names[0]}» поставлен ({url})")
@@ -2015,7 +2035,8 @@ def fix_video(cdp_url: str, channel, url: str, *, thumbnail: Path | None = None,
                     raise StudioError(f"плейлист «{names[0]}» после сохранения не стоит")
     if again:  # окно Studio закрыто — второй заход начинает с чистого листа
         return fix_video(cdp_url, channel, url, thumbnail=thumbnail, playlists=playlists,
-                         create_playlist=create_playlist, only_missing=only_missing, cancel=cancel, _round=_round + 1)
+                         create_playlist=create_playlist, only_missing=only_missing, title=title, cancel=cancel,
+                         _round=_round + 1)
     return notes
 
 

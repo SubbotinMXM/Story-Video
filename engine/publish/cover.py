@@ -483,8 +483,8 @@ DEFAULT_TITLE_VARIANTS = 3
 
 def rewrite_title(llm, title: str, language: str, *, story: str = "", variants: int = DEFAULT_TITLE_VARIANTS,
                   prompts: dict | None = None, notes: list[str] | None = None) -> str:
-    """Название оригинала → наше: несколько вариантов (похоже на оригинал, кликбейт, SEO; ключи — из текста
-    ролика), нейросеть выбирает лучший. notes — сюда строки для итогов (варианты и почему выбран)."""
+    """Название оригинала → наше: несколько вариантов (та же суть и градус, но другими словами — не больше двух
+    слов донора подряд; кликбейт, SEO), нейросеть выбирает лучший. notes — сюда строки для итогов."""
     # только название донора: текст рерайта перетягивает тему на детали («мотоциклы»), а формула донора
     # уже сработала — её и обыгрываем (наш ролик — переписанный донор, суть та же)
     user = f"Название ролика-донора (оно уже сработало — переделываем его): {title}"
@@ -509,6 +509,7 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
     if not found:
         return ""
     found = _no_hedge_titles(llm, found, role, user, language, n, prompts)
+    found = _fresh_titles(llm, found, role, user, language, n, prompts, original)
     best, why = 0, ""
     if len(found) > 1:
         best, why = _pick_title(llm, found, original=original, story=story, language=language, prompts=prompts)
@@ -519,6 +520,69 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
         notes.append(f"Название — лучшее из {len(found)}" + (f" ({why})" if why else "") + ". Другие варианты: "
                      + " | ".join(t for k, (t, _) in enumerate(found) if k != best))
     return title
+
+
+TITLE_MAX_RUN = 2  # больше стольких слов донора подряд (имена не в счёт) — копия, а не переделка
+
+
+def _title_words(title: str) -> list[tuple[str, bool]]:
+    """Слова названия → [(слово в нижнем регистре, это имя?)]. Имя — с заглавной не в начале фразы
+    (в названии КАПСЛОКОМ имён не различить — тогда все слова обычные)."""
+    out: list[tuple[str, bool]] = []
+    start = True
+    for m in re.finditer(r"\w+|[.!?:;—–-]", title):
+        w = m.group()
+        if not w[0].isalnum():
+            start = start or w in ".!?:;—–-"
+            continue
+        name = not start and w[0].isupper() and not (w.isupper() and len(w) > 1)
+        out.append((w.lower().replace("ё", "е"), name))
+        start = False
+    return out
+
+
+def copied_run(title: str, donor: str) -> str:
+    """Самый длинный кусок донора, перенесённый в название подряд, — считая только не-имена. → этот кусок
+    (если в нём больше TITLE_MAX_RUN обычных слов), иначе пустая строка."""
+    a, b = _title_words(donor), _title_words(title)
+    best, piece = 0, ""
+    for i in range(len(a)):
+        for j in range(len(b)):
+            k = n = 0
+            while i + k < len(a) and j + k < len(b) and a[i + k][0] == b[j + k][0]:
+                n += 0 if a[i + k][1] else 1
+                k += 1
+            if n > best:
+                best, piece = n, " ".join(w for w, _ in a[i:i + k])
+    return piece if best > TITLE_MAX_RUN else ""
+
+
+def _fresh_titles(llm, found: list[tuple[str, list[str]]], role: str, user: str, language: str, n: int,
+                  prompts: dict | None, original: str) -> list[tuple[str, list[str]]]:
+    """Варианты названия — не копия донора: с куском донора подряд отбрасываются; все такие — один повторный
+    запрос с этими кусками; снова все — лучше уж наименее похожий (правило пользователя 10.12.2026)."""
+    if not original:
+        return found
+    good = [v for v in found if not copied_run(v[0], original)]
+    if good:
+        if len(good) < len(found):
+            log(f"Название: {len(found) - len(good)} вариант(а/ов) почти дословно как у донора — отброшено")
+        return good
+    pieces = sorted({copied_run(t, original) for t, _ in found})
+    log(f"Название: все варианты повторяют донора дословно ({' | '.join(pieces)}) — прошу переписать")
+    try:
+        data = _ask_text(llm, "cover_title", _P(prompts, role, язык=lang_label(language), вариантов=str(n)),
+                         user + "\n\nВ прошлых вариантах дословно повторялись куски донора: " + " | ".join(pieces)
+                         + ". Перепиши ДРУГИМИ словами и другим построением: не больше двух слов донора подряд "
+                           "(имена не в счёт), смысл и градус те же.")
+        again = [v for v in _title_variants(data) if not hedging.found(v[0])]
+        fresh = [v for v in again if not copied_run(v[0], original)]
+        if fresh:
+            return fresh
+        found = again or found
+    except Exception as exc:
+        log(f"Название: повторный запрос не вышел ({str(exc)[:100]})")
+    return sorted(found, key=lambda v: len(copied_run(v[0], original).split()))
 
 
 def _no_hedge_titles(llm, found: list[tuple[str, list[str]]], role: str, user: str, language: str, n: int,

@@ -59,6 +59,9 @@ SELECTORS: dict[str, list[str]] = {
     "collab_link_close": ["ytcp-video-collaborator-invite-link-dialog #close-button:visible"],
     "collab_save": ["#collaborators-dialog #save-button:visible"],
     "video_save": ["ytcp-button#save"],
+    # поле названия на странице уже выложенного ролика (не в окне загрузки)
+    "edit_title": ["ytcp-video-metadata-editor-basics #title-textarea #textbox", "#title-textarea #textbox",
+                   "ytcp-social-suggestions-textbox#title-textarea [contenteditable=true]"],
     "accept_confirm": ["ytcp-collaboration-acceptance-dialog #confirm-button"],
     # страница ролика на youtube.com: комментарий от имени канала и закрепление
     "comment_box": ["#simplebox-placeholder", "ytd-comment-simplebox-renderer #placeholder-area"],

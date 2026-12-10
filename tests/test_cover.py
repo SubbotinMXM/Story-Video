@@ -916,8 +916,41 @@ class TitleTest(unittest.TestCase):
         from engine.publish import cover_prompts as cp
 
         text = cp.render(None, "title", язык="русский (ru)", вариантов="3")
-        self.assertIn("ОБЫГРАТЬ ЭТО ЖЕ НАЗВАНИЕ", text, "основа — название донора")
-        self.assertIn("главный ключ донора — в начале", text, "SEO")
+        self.assertIn("ЗАМЕТНО отличалось от донора", text, "основа — донор, но другими словами")
+        self.assertIn("в первых 40–50 символах", text, "SEO")
+        for role in ("title", "title_pick"):
+            self.assertIn("НАЗВАНИЕ ОБЯЗАТЕЛЬНО ДРУГИМИ СЛОВАМИ", cp.render({role: "своё {язык}"}, role, язык="ru"),
+                          "правило дописывается и к своему промпту")
+        self.assertNotIn("ДРУГИМИ СЛОВАМИ", cp.render(None, "title_story", язык="ru"))
+
+    def test_copied_run_ignores_names(self) -> None:
+        donor = "Бунт звезд добил Первый канал! Меньшова и Хабенский прижали Эрнста к стенке, чп шоу бизнес"
+        self.assertTrue(cv.copied_run("Первый канал ДОБИТ бунтом звёзд! Меньшова и Хабенский прижали Эрнста к "
+                                      "стенке — ЧП шоу-бизнеса", donor))
+        self.assertTrue(cv.copied_run("Бунт звёзд добил Первый канал! Меньшова и Хабенский прижали Эрнста", donor))
+        self.assertEqual(cv.copied_run("Хабенский и Меньшова взяли Эрнста за горло! Восстание звёзд обрушило "
+                                       "Первый канал", donor), "")
+        self.assertEqual(cv.copied_run("Эрнст под ударом: Меньшова и Хабенский против всех", donor), "",
+                         "имена подряд — не копия")
+
+    def test_copied_titles_dropped_then_reasked(self) -> None:
+        donor = "Бунт звезд добил Первый канал! Меньшова и Хабенский прижали Эрнста к стенке, чп шоу бизнес"
+        copy = "Бунт звёзд добил Первый канал! Меньшова и Хабенский прижали Эрнста к стенке"
+        fresh = "Хабенский и Меньшова взяли Эрнста за горло! Восстание звёзд обрушило Первый канал"
+        asked = []
+
+        def ask(llm, label, system, user):
+            asked.append(user)
+            return {"titles": [copy]} if len(asked) == 1 else {"titles": [fresh, copy]}
+
+        with mock.patch.object(cv, "_ask_text", ask):
+            self.assertEqual(cv.rewrite_title(("k", "u", "m"), donor, "ru", variants=1), fresh)
+        self.assertEqual(len(asked), 2)
+        self.assertIn("дословно повторялись куски донора", asked[1])
+
+        with mock.patch.object(cv, "_ask_text", lambda *a: {"titles": [copy, fresh]}):
+            self.assertEqual(cv.rewrite_title(("k", "u", "m"), donor, "ru", variants=2), fresh,
+                             "копия отброшена до выбора лучшего")
 
 
 class PromptPruneTest(unittest.TestCase):
