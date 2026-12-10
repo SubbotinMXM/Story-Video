@@ -49,7 +49,8 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("Анна обняла сына и заплакала.", res.text)
         self.assertNotIn("Мария", res.text)
         self.assertEqual((res.fixed, res.hook), (1, False))
-        self.assertEqual(len(FakeClient.calls), 1, "одна проверка, без повторов")
+        self.assertEqual([c[0] for c in FakeClient.calls], ["rewrite_review", "rewrite_hook"],
+                         "текст и хук — по одному запросу (текст короче части), без повторов")
 
     def test_misquoted_fix_skipped(self) -> None:
         res = self.run_review({"fixes": [{"find": "Этого нет в тексте вообще", "replace": "x"}], "hook_score": 9})
@@ -103,7 +104,7 @@ class ReviewTests(unittest.TestCase):
 
         task, rewrite = split_steps(pick_prompt([], {}, "slides")["text"])
         self.run_review({"fixes": [], "hook_score": 9}, section="slides")
-        _label, system, _user = FakeClient.calls[0]
+        _label, system, _user = FakeClient.calls[-1]  # хук проверяется отдельным запросом
         self.assertIn("Выпиши все крючки вступления исходника", task)
         self.assertIn("первые двадцать–тридцать секунд", task)
         self.assertIn(SLIDES_HOOK_RULE, rewrite)
@@ -174,10 +175,54 @@ class ReviewOrderTests(unittest.TestCase):
         with mock.patch.object(en, "run_sub", fake_sub):
             out = rv_mod.review_story(self.STORY, section="broll", llm=None,
                                       subs=[("claude_code", "opus"), ("codex", "gpt-6.1-sol")])
-        self.assertEqual([a[:2] for a in asked], [("claude_code", "opus"), ("codex", "gpt-6.1-sol")])
-        self.assertGreater(asked[0][2], len(self.STORY), "весь текст одним запросом")
+        # без ключа встроенной: и текст, и хук — подписками по порядку
+        self.assertEqual([a[:2] for a in asked], [("claude_code", "opus"), ("codex", "gpt-6.1-sol")] * 2)
+        self.assertGreater(asked[0][2], len(self.STORY), "текст короче части — одним запросом")
         self.assertEqual(out.hook_score, 9)
-        self.assertEqual([(g["from"], g["to"]) for g in got], [("Claude", "Codex (ChatGPT)")])
+        self.assertEqual([(g["from"], g["to"]) for g in got], [("Claude", "Codex (ChatGPT)")] * 2)
+
+    def test_hook_by_subscription_text_by_builtin(self) -> None:
+        """10.12 (решение владельца): хук — Claude → Codex → встроенная; сам текст — всегда встроенная, если есть ключ."""
+        from engine.rewrite import review as rv_mod
+
+        asked, builtin = [], []
+
+        def fake_sub(engine, prompt, *, model="", cancel=None, timeout=None):
+            asked.append(engine)
+            if engine == "claude_code":
+                self.assertIn("НАЧАЛО ИСХОДНИКА", prompt)
+                self.assertNotIn("ЧАСТЬ", prompt, "хуку весь текст не отдаём — запрос короткий")
+                return '{"hook_score": 9, "hook": ""}'
+            raise AssertionError("до Codex не дошло бы")
+
+        class Client:
+            busy_wait = 0
+
+            def __init__(self, *a):
+                pass
+
+            def complete(self, *, label, system, user, model=None):
+                builtin.append(label)
+                return '{"fixes": []}'
+
+            def close(self):
+                pass
+
+        with mock.patch.object(en, "run_sub", fake_sub), mock.patch("engine.slides.llm_client.LLMClient", Client):
+            out = rv_mod.review_story(self.STORY, section="slides", llm=("k", "https://x/v1", ""), source="Донор. " * 50,
+                                      subs=[], hook_subs=[("claude_code", "opus"), ("codex", "")])
+        self.assertEqual(asked, ["claude_code"])
+        self.assertEqual(builtin, ["rewrite_review"])
+        self.assertEqual(out.hook_score, 9)
+
+    def test_long_text_checked_in_parts(self) -> None:
+        from engine.rewrite import review as rv_mod
+
+        para = " ".join(["слово"] * 500)
+        story = "\n\n".join([para] * 9)  # 4500 слов → 2 части по ~2000 и хвост к последней
+        parts = rv_mod._parts(story)
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(sum(len(p.split()) for p in parts), 4500)
 
     def test_builtin_last(self) -> None:
         from engine.rewrite import review as rv_mod

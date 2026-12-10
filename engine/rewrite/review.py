@@ -26,8 +26,9 @@ REVIEW_BUSY_WAIT = 3 * 60  # сервис перегружен — ждём не
 REVIEW_SUB_TIMEOUT = 10 * 60  # Claude/Codex на проверку (ответ — короткий список правок)
 
 _COMMON = """Ты — выпускающий редактор. Перед тобой текст для озвучки, его написала нейросеть по частям.
-Задача — БЫСТРО найти только явные ошибки и дать минимальные точечные правки. Стиль не улучшай,
-текст не сокращай и не переписывай, мелочи не трогай. Нет явных ошибок — пустой список.
+Задача — ДОТОШНО, фразу за фразой, найти ошибки по списку ниже и дать минимальные точечные правки. Пройди
+текст целиком, не останавливайся на первых находках. Стиль не улучшай, текст не сокращай и не переписывай.
+Нет ошибок — пустой список.
 
 Что считать ошибкой:
 {checks}
@@ -43,17 +44,29 @@ _COMMON = """Ты — выпускающий редактор. Перед тоб
 Призывы подписаться/лайкнуть/написать комментарий не трогай и не добавляй.
 Острые, резкие, дерзкие формулировки не смягчай: правка не должна делать текст мягче, вежливее или нейтральнее.
 
-{hook_style}
+{hook_task}
+Ответь только JSON:
+{{"fixes": [{{"find": "точная цитата из текста, 5–30 слов, скопирована символ в символ",
+             "replace": "исправленный фрагмент", "why": "очень коротко"}}]{hook_fields}}}
+Правок — не больше {maxfix}, только самые важные."""
+
+# оценка и замена начала: внутри общей проверки или отдельным запросом подписки (решение владельца 10.12.2026:
+# хук — Claude → Codex → встроенная, сам текст — встроенная средняя модель)
+_HOOK_TASK = """{hook_style}
 Оцени текущее начало по 10-балльной шкале. Если оценка ниже {good} — напиши новое начало ({hmin}–{hmax} слов)
 на языке текста, с теми же именами и фактами; оно заменит показанный фрагмент НАЧАЛО и должно гладко перейти
 в текст после него.
+"""
+_HOOK_FIELDS = ',\n "hook_score": число 1–10,\n "hook": "новое начало или пустая строка"'
+_NO_HOOK = "НАЧАЛО текста (первые абзацы) не оценивай и не переписывай: его проверяют отдельно.\n"
 
-Ответь только JSON:
-{{"fixes": [{{"find": "точная цитата из текста, 5–30 слов, скопирована символ в символ",
-             "replace": "исправленный фрагмент", "why": "очень коротко"}}],
- "hook_score": число 1–10,
- "hook": "новое начало или пустая строка"}}
-Правок — не больше {maxfix}, только самые важные."""
+_HOOK_ONLY = """Ты — редактор YouTube-роликов, отвечаешь за удержание в первые полминуты.
+Перед тобой НАЧАЛО ИСХОДНИКА (ролик-донор, который уже набрал просмотры), НАЧАЛО РЕРАЙТА и абзац после него.
+Острые, резкие, дерзкие формулировки не смягчай. Призывы подписаться не добавляй.
+
+""" + _HOOK_TASK + """
+Ответь только JSON: {{"hook_score": число 1–10, "hook": "новое начало или пустая строка"}}"""
+HOOK_SOURCE_WORDS = 450  # начало донора для сравнения: первые ~3 минуты, с запасом на все его крючки
 
 _HOOK_STYLE = {
     "broll": """ХУК. Начало (первые 15–30 секунд, ~{hmin}–{hmax} слов) должно мощно цеплять: самый острый момент,
@@ -257,6 +270,28 @@ def _hook_ok(hook: str, hmin: int = HOOK_MIN_WORDS, hmax: int = HOOK_MAX_WORDS) 
     return not removed
 
 
+REVIEW_PART_WORDS = 2000  # текст проверяется частями: по одной части модель читает внимательнее (10.12.2026)
+
+
+def _parts(story: str, size: int = REVIEW_PART_WORDS) -> list[str]:
+    """Текст → части по абзацам примерно по size слов (абзац не режем)."""
+    parts: list[str] = []
+    cur: list[str] = []
+    n = 0
+    for para in story.split("\n\n"):
+        cur.append(para)
+        n += len(para.split())
+        if n >= size:
+            parts.append("\n\n".join(cur))
+            cur, n = [], 0
+    if cur:
+        if parts and n < size // 3:  # короткий хвост — к последней части
+            parts[-1] += "\n\n" + "\n\n".join(cur)
+        else:
+            parts.append("\n\n".join(cur))
+    return parts
+
+
 def review_story(
     story: str,
     *,
@@ -266,51 +301,91 @@ def review_story(
     cast: list[str] | None = None,
     cancel: CancelToken | None = None,
     subs: list[tuple[str, str]] | None = None,
+    hook_subs: list[tuple[str, str]] | None = None,
 ) -> Review:
-    """Одна проверка: точечные правки + при слабом начале новый хук. Без ключа или при сбое — текст как был.
-    subs — подписки по приоритету [(claude_code|codex, модель)]: проверяют они (весь текст одним запросом, как
-    сам рерайт); не смогли — следующая, последней — встроенная нейросеть. Каждая смена — уведомление."""
+    """Две проверки (решение владельца 10.12.2026):
+    1) текст — встроенной нейросетью, частями по REVIEW_PART_WORDS слов, с полными размышлениями: имена, факты,
+       повторы, ударения и оговорки (последние два списка находит программа и отдаёт ей);
+    2) хук — отдельным коротким запросом: подписки hook_subs по порядку (Claude → Codex), не смогли — встроенная.
+    subs — подписки для текста, только если ключа встроенной нет. Без ключа и подписок или при сбое — текст как был."""
     has_llm = bool(llm and llm[0])
-    if (not has_llm and not subs) or len(story.split()) < 200:
+    hook_chain = subs if hook_subs is None else hook_subs
+    if (not has_llm and not subs and not hook_chain) or len(story.split()) < 200:
         return Review(story)
+    rv = Review(story)
+    text = story
+    if has_llm or subs:
+        text = _review_text(story, rv, section=section, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []),
+                            source=source, cast=cast, cancel=cancel)
+    text = _review_hook(text, rv, section=section, llm=llm if has_llm else None, subs=hook_chain or [],
+                        source=source, cancel=cancel)
+    rv.text = text.strip()
+    log(rv.summary() + (f" ({'; '.join(n for n in rv.notes if n)})" if rv.notes else ""))
+    return rv
 
-    hmin, hmax, head_words, good = HOOK_PARAMS.get(section, HOOK_PARAMS["broll"])
-    head = opening(story, head_words)[0]
-    style = _HOOK_STYLE.get(section, _HOOK_STYLE["broll"]).format(hmin=hmin, hmax=hmax, good=good)
-    system = _COMMON.format(checks=_CHECKS.get(section, _CHECKS["broll"]), hmin=hmin, hmax=hmax,
-                            good=good, maxfix=MAX_FIXES, hook_style=style)
-    user = ""
-    if cast:
-        user += "ГЕРОИ ПО ПЛАНУ (имена должны совпадать везде):\n" + "\n".join(f"- {c}" for c in cast[:20]) + "\n\n"
-    if section == "slides" and source.strip():
-        src = " ".join(source.split()[:SOURCE_WORDS])
-        user += f"ИСХОДНИК (факты сверяй с ним):\n{src}\n\n"
+
+def _review_text(story: str, rv: Review, *, section: str, llm, subs, source: str, cast, cancel) -> str:
+    """Точечные правки по частям текста. Начало здесь не оценивается — у него своя проверка."""
     from engine.rewrite.pronunciation import find_risky
 
-    hedges = find_hedges(story, source)
-    if hedges:
-        user += ("ОГОВОРКИ О ДОСТОВЕРНОСТИ (нашла программа; в тексте их быть не должно — убери КАЖДУЮ, остальное во фразе "
-                 "не меняй, факты подавай утвердительно):\n" + "\n".join(f"- {h}" for h in hedges) + "\n\n")
-    risky = find_risky(story)
-    if risky:
-        user += ("ПОДОЗРИТЕЛЬНЫЕ ПО УДАРЕНИЮ МЕСТА (нашла программа; в каждом реши, прочтётся ли слово однозначно, "
-                 "и если нет — исправь):\n" + "\n".join(f"- {r}" for r in risky) + "\n\n")
-    user += f"НАЧАЛО (текущий хук):\n{head}\n\nТЕКСТ ЦЕЛИКОМ:\n{story}"
-    raw = _ask(system, user, llm if has_llm else None, subs or [], cancel)
-    if raw is None:
-        return Review(story, notes=["проверка пропущена"])
-    data = _parse(raw)
+    system = _COMMON.format(checks=_CHECKS.get(section, _CHECKS["broll"]), maxfix=MAX_FIXES, hook_task=_NO_HOOK,
+                            hook_fields="")
+    common = ""
+    if cast:
+        common += "ГЕРОИ ПО ПЛАНУ (имена должны совпадать везде):\n" + "\n".join(f"- {c}" for c in cast[:20]) + "\n\n"
+    if section == "slides" and source.strip():
+        src = " ".join(source.split()[:SOURCE_WORDS])
+        common += f"ИСХОДНИК (факты сверяй с ним):\n{src}\n\n"
     text = story
-    rv = Review(story)
-    for fx in (data.get("fixes") or [])[:MAX_FIXES]:
-        if not isinstance(fx, dict):
+    parts = _parts(story)
+    asked = 0
+    for i, part in enumerate(parts, 1):
+        user = common
+        hedges = find_hedges(part, source)
+        if hedges:
+            user += ("ОГОВОРКИ О ДОСТОВЕРНОСТИ (нашла программа; в тексте их быть не должно — убери КАЖДУЮ, остальное "
+                     "во фразе не меняй, факты подавай утвердительно):\n" + "\n".join(f"- {h}" for h in hedges) + "\n\n")
+        risky = find_risky(part)
+        if risky:
+            user += ("ПОДОЗРИТЕЛЬНЫЕ ПО УДАРЕНИЮ МЕСТА (нашла программа; в каждом реши, прочтётся ли слово однозначно, "
+                     "и если нет — исправь):\n" + "\n".join(f"- {r}" for r in risky) + "\n\n")
+        where = f"ЧАСТЬ {i} ИЗ {len(parts)}" if len(parts) > 1 else "ТЕКСТ ЦЕЛИКОМ"
+        user += (f"{where} (проверь её медленно, фразу за фразой; правки — только цитатами из этой части):\n{part}")
+        raw = _ask(system, user, llm, subs, cancel)
+        if raw is None:
             continue
-        new = apply_fix(text, str(fx.get("find") or ""), str(fx.get("replace") or ""))
-        if new is None:
-            continue
-        text = new
-        rv.fixed += 1
-        rv.notes.append(str(fx.get("why") or "").strip()[:120])
+        asked += 1
+        for fx in (_parse(raw).get("fixes") or [])[:MAX_FIXES]:
+            if not isinstance(fx, dict):
+                continue
+            new = apply_fix(text, str(fx.get("find") or ""), str(fx.get("replace") or ""))
+            if new is None:
+                continue
+            text = new
+            rv.fixed += 1
+            rv.notes.append(str(fx.get("why") or "").strip()[:120])
+    if not asked:
+        rv.notes.append("проверка пропущена")
+    return text
+
+
+def _review_hook(text: str, rv: Review, *, section: str, llm, subs, source: str, cancel) -> str:
+    """Начало против начала донора: оценка и, если слабее нужного, новое начало."""
+    if not llm and not subs:
+        return text
+    hmin, hmax, head_words, good = HOOK_PARAMS.get(section, HOOK_PARAMS["broll"])
+    head, rest = opening(text, head_words)
+    style = _HOOK_STYLE.get(section, _HOOK_STYLE["broll"]).format(hmin=hmin, hmax=hmax, good=good)
+    system = _HOOK_ONLY.format(hook_style=style, good=good, hmin=hmin, hmax=hmax)
+    nxt = rest.split("\n\n")[0] if rest else ""
+    user = ""
+    if source.strip():
+        user += f"НАЧАЛО ИСХОДНИКА:\n{' '.join(source.split()[:HOOK_SOURCE_WORDS])}\n\n"
+    user += f"НАЧАЛО (текущий хук рерайта):\n{head}\n\nАБЗАЦ ПОСЛЕ НАЧАЛА:\n{nxt}"
+    raw = _ask(system, user, llm, subs, cancel, label="rewrite_hook", what="проверка хука")
+    if raw is None:
+        return text
+    data = _parse(raw)
     try:
         rv.hook_score = int(float(data.get("hook_score") or 0))
     except (TypeError, ValueError):
@@ -318,14 +393,13 @@ def review_story(
     hook = _norm(str(data.get("hook") or ""))
     if hook and rv.hook_score < good and _hook_ok(hook, hmin, hmax):
         # хук — отдельным абзацем, сразу после вступления канала (если оно есть)
-        text = f"{hook}\n\n{opening(text, head_words)[1]}"
         rv.hook = True
-    rv.text = text.strip()
-    log(rv.summary() + (f" ({'; '.join(n for n in rv.notes if n)})" if rv.notes else ""))
-    return rv
+        return f"{hook}\n\n{rest}"
+    return text
 
 
-def _ask(system: str, user: str, llm, subs: list[tuple[str, str]], cancel: CancelToken | None) -> str | None:
+def _ask(system: str, user: str, llm, subs: list[tuple[str, str]], cancel: CancelToken | None, *,
+         label: str = "rewrite_review", what: str = "проверка рерайта") -> str | None:
     """Подписки по порядку, потом встроенная нейросеть. → ответ; None — никто не смог (текст остаётся как был)."""
     from engine.core import switches
 
@@ -337,19 +411,19 @@ def _ask(system: str, user: str, llm, subs: list[tuple[str, str]], cancel: Cance
                   "без пояснений и без markdown-обёртки.")
         for engine, model in subs:
             if prev:
-                switches.report("проверка рерайта", prev, engine, why)
+                switches.report(what, prev, engine, why)
             try:
                 return run_sub(engine, prompt, model=model, cancel=cancel, timeout=REVIEW_SUB_TIMEOUT)
             except RewriteError as exc:
                 if cancel is not None:
                     cancel.check()
                 prev, why = engine, str(exc).splitlines()[0][:160]
-                log(f"Проверка рерайта: {switches.name(engine)} не смог ({why})")
+                log(f"{what.capitalize()}: {switches.name(engine)} не смог ({why})")
     if not llm:
-        log("Проверка рерайта не получилась — текст оставляю как есть")
+        log(f"{what.capitalize()} не получилась — текст оставляю как есть")
         return None
     if prev:
-        switches.report("проверка рерайта", prev, "llm", why)
+        switches.report(what, prev, "llm", why)
     from engine.slides.llm_client import LLMClient
 
     key, base, model = llm
@@ -358,11 +432,11 @@ def _ask(system: str, user: str, llm, subs: list[tuple[str, str]], cancel: Cance
     if cancel is not None:
         cancel.register(client)
     try:
-        return client.complete(label="rewrite_review", system=system, user=user)
+        return client.complete(label=label, system=system, user=user)
     except Exception as exc:
         if cancel is not None:
             cancel.check()
-        log(f"Проверка рерайта не получилась ({str(exc)[:160]}) — текст оставляю как есть")
+        log(f"{what.capitalize()} не получилась ({str(exc)[:160]}) — текст оставляю как есть")
         return None
     finally:
         client.close()

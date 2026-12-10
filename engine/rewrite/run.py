@@ -170,7 +170,7 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
 
     step(0.96, "Проверяю рерайт: имена, смысл, хук…")
     rv = review_story(res.story, section=req.section, llm=req.llm, source=src.text, cast=_cast(folder), cancel=cancel,
-                      subs=_review_subs(req))
+                      subs=_review_subs(req), hook_subs=_hook_subs(req))
     res.story = rv.text
     from engine.rewrite.review import fix_foreign
 
@@ -230,6 +230,17 @@ def _review_subs(req: RewriteRequest) -> list[tuple[str, str]]:
     chain = switches.order_from(req.engine) if req.fallback else [req.engine]
     return [(e, _model_for(req, e)) for e in chain
             if claude_blocked_until(e) <= time.time() and (e == req.engine or _sub_ready(e))]
+
+
+def _hook_subs(req: RewriteRequest) -> list[tuple[str, str]]:
+    """Кто проверяет хук (решение владельца 10.12.2026): Claude, потом Codex — всегда в этом порядке, без тех, у кого
+    лимит или нет входа (быстрая проверка, без запроса к модели); не смогли — встроенная нейросеть."""
+    import time
+
+    from engine.core import switches
+
+    return [(e, _model_for(req, e)) for e in switches.SUB_ORDER
+            if claude_blocked_until(e) <= time.time() and _sub_ready(e)]
 
 
 def _cast(folder: Path) -> list[str]:
