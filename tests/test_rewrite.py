@@ -50,7 +50,7 @@ class PromptTests(unittest.TestCase):
         from engine.rewrite import analysis
 
         task, rewrite = analysis.split_steps(pr.DEFAULT_PROMPTS[1]["text"])
-        for need in ("вступление, развитие интриги и финал", "явные фактические ошибки", "Ошибки автоматической расшифровки",
+        for need in ("вступление, развитие интриги и финал", "Проверь факты", "Сомнения в достоверности в текст ролика не переносятся", "Ошибки автоматической расшифровки",
                      "Выпиши все крючки вступления исходника"):
             self.assertIn(need, task)
         for need in ("Обещание вступления должно раскрываться", "Не добавляй выдуманные факты и цитаты",
@@ -69,16 +69,36 @@ class PromptTests(unittest.TestCase):
         from engine.rewrite import analysis, review
 
         _task, rewrite = analysis.split_steps(pr.DEFAULT_PROMPTS[1]["text"])
-        for need in ("Сохрани все крючки вступления исходника", "два-четыре конкретных крючка",
-                     "Главную разгадку во вступлении не отдавай", "Никаких оговорок о достоверности",
-                     "не добавляй оговорок о достоверности"):
+        for need in ("Сохрани все крючки вступления исходника", "два-четыре конкретных крючка", "СИЛЬНЕЕ",
+                     "провокационнее", "Главную разгадку во вступлении не отдавай", "Никаких оговорок о достоверности",
+                     "КАТЕГОРИЧЕСКИ НЕЛЬЗЯ писать, что рассказ — слух"):
             self.assertIn(need, rewrite)
         self.assertNotIn("неподтверждённые цитаты", pr.DEFAULT_PROMPTS[1]["text"])
         self.assertNotIn("Не перечисляй несколько интриг", pr.SLIDES_HOOK_RULE)
-        self.assertIn("Хук не слабее вступления исходника", pr.DEFAULT_PROMPTS[0]["text"])
-        self.assertIn("Достоверность самой истории и её источники не оценивай", analysis._FORMAT)
+        self.assertIn("Хук сильнее и провокационнее вступления исходника", pr.DEFAULT_PROMPTS[0]["text"])
+        # факты проверяем, но сомнения в текст не переносим
+        self.assertIn("Факты проверяй", analysis._FORMAT)
+        self.assertIn("в текст ролика не", analysis._FORMAT)
         self.assertIn("крючки вступления исходника", analysis._FORMAT)
         self.assertIn("оговорки о достоверности", review._CHECKS["slides"])
+
+    def test_hedges_found_in_story_but_not_if_source_says_so(self) -> None:
+        from engine.rewrite.review import find_hedges
+
+        story = ("Всё известно в пересказе людей и официально никем не подтверждено. Николаев, как рассказывают, "
+                 "упал. По словам знакомых, он молчал. Я не стану придумывать имя. Он слушал музыку на слух.")
+        found = " ".join(find_hedges(story))
+        for need in ("в пересказе", "официально никем не подтверждено", "как рассказывают", "По словам знакомых",
+                     "не стану придумывать"):
+            self.assertIn(need, found)
+        self.assertNotIn("«на слух»", found)
+        self.assertEqual(find_hedges("Он, как рассказывают, упал.", "Как рассказывают, он упал."), [])
+
+    def test_grafe_is_risky(self) -> None:
+        from engine.rewrite.pronunciation import find_risky
+
+        text = "В графе конечного распорядителя значилась чужая фамилия. " * 20
+        self.assertTrue(any("«графе»" in r for r in find_risky(text)))
 
     def test_default_prompts_use_variables(self) -> None:
         for p in pr.DEFAULT_PROMPTS:
