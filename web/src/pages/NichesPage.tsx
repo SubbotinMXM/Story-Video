@@ -16,7 +16,7 @@ type Run = {
   id: string; niche: string; keywords?: string[]; subniches?: string[]; queries: string[]; at: number;
   filters?: { max_subs?: number; language?: string; languages?: string[] };
   notes?: string[];
-  similar?: { id: string; title: string; url: string; subs: number; topic: string; language: string; languages?: string[]; all_languages?: boolean };
+  similar?: { id: string; title: string; url: string; subs: number; topic: string; language: string; languages?: string[]; all_languages?: boolean; focus?: string };
   stats: { videos: number; channels: number; checked?: number; passed: number; dropped?: Record<string, number>; quota?: number; cached_searches?: number };
   channels: Channel[];
 };
@@ -82,6 +82,7 @@ function LangChips({ value, onChange, options, exclusive }: { value: string[]; o
 
 const joinLangs = (codes: string[]) => codes.map((c) => LANGS.find((l) => l.value === c)?.label ?? c).join(", ");
 const URL_KEY = "niches-similar-url";
+const FOCUS_KEY = "niches-similar-focus";
 const MODE_KEY = "niches-mode";
 const VIEW_KEY = "niches-view";
 
@@ -237,6 +238,22 @@ export function NichesPage({ active }: { active: boolean }) {
       return "";
     }
   });
+  // уточнение своими словами («звёзды чукотского происхождения») — необязательно
+  const [simFocus, setSimFocusState] = useState(() => {
+    try {
+      return localStorage.getItem(FOCUS_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const setSimFocus = (v: string) => {
+    setSimFocusState(v);
+    try {
+      localStorage.setItem(FOCUS_KEY, v);
+    } catch {
+      /* без запоминания */
+    }
+  };
   const setSimUrl = (v: string) => {
     setSimUrlState(v);
     try {
@@ -352,6 +369,7 @@ export function NichesPage({ active }: { active: boolean }) {
             kind: "niches",
             params: {
               similar_url: simUrl.trim(),
+              ...(simFocus.trim() ? { focus: simFocus.trim() } : {}),
               filters: simAuto || simAny ? { language: simAuto ? "auto" : "any", max_subs: maxSubs } : { language: simLangs[0], languages: simLangs, max_subs: maxSubs },
             },
           }
@@ -497,6 +515,14 @@ export function NichesPage({ active }: { active: boolean }) {
                   </div>
                 </div>
               )}
+              {mode === "similar" && (
+                <Field
+                  label="Уточнение (необязательно)"
+                  hint="Своими словами, какой именно контент ищем. Каналы без этого акцента в выдачу не попадут"
+                >
+                  <TextInput value={simFocus} onChange={setSimFocus} placeholder="например: звёзды чукотского происхождения" />
+                </Field>
+              )}
               {mode === "niche" && <>
               <div className="niche-words-row">
                 <Field label="Ключевые слова" hint="Enter или запятая — добавить; мало слов — нейросеть добавит похожие">
@@ -635,6 +661,7 @@ export function NichesPage({ active }: { active: boolean }) {
               </a>
               {res.similar.subs ? ` · ${num(res.similar.subs)} подп.` : ""}
               {res.similar.topic ? ` · тема: ${res.similar.topic}` : ""}
+              {res.similar.focus ? ` · уточнение: ${res.similar.focus}` : ""}
               {res.similar.all_languages
                 ? " · язык поиска: любой (у каждого канала подписан его язык)"
                 : res.similar.language

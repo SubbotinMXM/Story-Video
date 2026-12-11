@@ -790,7 +790,8 @@ class SimilarTests(unittest.TestCase):
                              json.dumps({"topic": "судьбы актрис", "language": "ru", "queries": ["судьба актрисы", "актрисы СССР"]},
                                         ensure_ascii=False))
         with mock.patch("engine.rewrite.channels._Api", lambda keys: api), mock.patch("engine.publish.polls.ask", ask):
-            res = niches.find_similar(url, niches.Filters.of(kw.pop("flt", {})), ["key"], None, **kw)
+            llm = kw.pop("llm", None)
+            res = niches.find_similar(url, niches.Filters.of(kw.pop("flt", {})), ["key"], llm, **kw)
         return res, ask
 
     def test_same_criteria_and_source_excluded(self) -> None:
@@ -813,6 +814,25 @@ class SimilarTests(unittest.TestCase):
         self.assertTrue(all(q.startswith("Ролик ") for q in res["queries"][2:]), "названия лучших роликов образца")
         self.assertLessEqual(len(res["queries"]), niches.MAX_QUERIES)
         self.assertIn("судьбы звёзд", ask.call_args_list[0].args[1], "ключевые слова канала уходят нейросети")
+
+    def test_focus_steers_queries_and_topic_check(self) -> None:
+        """Уточнение своими словами: запросы — вокруг него, проверка темы — только с этим акцентом, всё — в историю."""
+        focus = "звёзды чукотского происхождения"
+        res, ask = self._similar(SourceApi(), focus=focus, llm=("k", "u", "m"))
+        first = ask.call_args_list[0]
+        self.assertIn("ОБЯЗАТЕЛЬНОЕ УТОЧНЕНИЕ", first.args[1])
+        self.assertIn(focus, first.args[1])
+        checks = [c for c in ask.call_args_list if c.args[4] == "niche_verify"]
+        self.assertTrue(checks and all(f"ОБЯЗАТЕЛЬНОЕ УТОЧНЕНИЕ: {focus}" in c.args[0] for c in checks))
+        self.assertEqual(len([q for q in res["queries"] if q.startswith("Ролик ")]), 1,
+                         "названия роликов образца уводят в общую тему — с уточнением одно")
+        self.assertEqual(res["similar"]["focus"], focus)
+        self.assertEqual(res["niche"], f"Похожие на «Образец» · {focus}")
+        self.assertTrue(any(focus in n and "шире" in n for n in res.get("notes") or []), "мало каналов — сказали")
+        self.assertEqual(niches.runs()[0]["similar"]["focus"], focus)
+        plain, ask2 = self._similar(SourceApi())
+        self.assertNotIn("УТОЧНЕНИЕ", ask2.call_args_list[0].args[1], "без уточнения — как раньше")
+        self.assertNotIn("focus", plain["similar"])
 
     def test_language_from_source_unless_chosen(self) -> None:
         answer = json.dumps({"topic": "t", "language": "es", "queries": ["historias"]})
@@ -882,7 +902,7 @@ class SimilarTests(unittest.TestCase):
         seen = {}
 
         def fake(url, f, keys, llm, **kw):
-            seen.update(url=url, lang=f.language, max_subs=f.max_subs, auto=kw["auto_language"])
+            seen.update(url=url, lang=f.language, max_subs=f.max_subs, auto=kw["auto_language"], focus=kw.get("focus"))
             return {"channels": [], "stats": {"videos": 1, "channels": 1, "checked": 0, "passed": 0},
                     "similar": {"title": "Образец"}}
 
@@ -900,6 +920,11 @@ class SimilarTests(unittest.TestCase):
             _t, run4 = runners._niches_job(cfg, {"similar_url": "u", "filters": {"language": "auto", "languages": ["pl", "en"]}}, {})
             run4(None, lambda *a: None, CancelToken())
             self.assertEqual((seen["auto"], seen["lang"]), (False, "pl"), "несколько языков — авто выключено, первый главный")
+            _t, run5 = runners._niches_job(cfg, {"similar_url": "u", "focus": "  чукотские   звёзды ",
+                                                 "filters": {"language": "auto"}}, {})
+            run5(None, lambda *a: None, CancelToken())
+            self.assertEqual(seen["focus"], "чукотские звёзды")
+            self.assertIn("(чукотские звёзды)", _t)
         with mock.patch.object(niches, "find_similar", side_effect=niches.SimilarError("Канал не найден: u")):
             _t, run3 = runners._niches_job(cfg, {"similar_url": "u"}, {})
             with self.assertRaisesRegex(ValueError, "Канал не найден"):

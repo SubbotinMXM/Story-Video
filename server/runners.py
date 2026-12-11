@@ -896,11 +896,12 @@ def _similar_job(cfg: dict, params: dict, url: str) -> tuple[str, Any]:
     auto, every = mode == "auto", mode == "any"  # «как у канала» / «любой язык» — не язык, а режим
     f = niches.Filters.of({k: v for k, v in raw.items() if not (k == "language" and (auto or every))})
     llm = _llm_opt(cfg)
+    focus = " ".join(str(params.get("focus") or "").split())[:niches.FOCUS_MAX]  # уточнение своими словами
 
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
         try:
-            res = niches.find_similar(url, f, keys, llm, auto_language=auto, all_languages=every, cancel=cancel,
-                                      progress=progress)
+            res = niches.find_similar(url, f, keys, llm, auto_language=auto, all_languages=every, focus=focus,
+                                      cancel=cancel, progress=progress)
         except niches.SimilarError as exc:
             raise ValueError(str(exc)) from None
         st, src = res["stats"], res["similar"]
@@ -909,7 +910,7 @@ def _similar_job(cfg: dict, params: dict, url: str) -> tuple[str, Any]:
         return {"summary": f"Похожие на «{src['title']}»: каналов {len(res['channels'])} (роликов {st['videos']}, "
                            f"каналов {st['channels']}, разобрано {st['checked']}, подошли {st['passed']})", "lines": lines}
 
-    return f"Поиск ниш: похожие на {url[:60]}", run
+    return f"Поиск ниш: похожие на {url[:60]}" + (f" ({focus[:60]})" if focus else ""), run
 
 
 def _footage_dir(cfg: dict) -> Path:

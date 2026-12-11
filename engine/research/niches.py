@@ -747,6 +747,8 @@ _VERIFY = """Ты отбираешь каналы YouTube для конкуре�
   соседние подниши допустимы (образец — судьбы звёзд, канал — личная жизнь и тайны звёзд: подходит). Канал про
   другую область (игры, новости, политика, обучение, спорт, музыка, обзоры товаров и т.п.) — false, даже если
   один-два ролика случайно пересекаются с темой образца.
+  Если в образце есть «ОБЯЗАТЕЛЬНОЕ УТОЧНЕНИЕ» — канал подходит, только если большая часть его роликов именно про
+  это уточнение; канал на общую тему образца без этого акцента — false.
 Ответ — только JSON: {"channels": [{"n": 1, "lang": "pl", "on_topic": true}]}"""
 
 
@@ -880,6 +882,10 @@ def _search_and_rank(label: str, keywords: list[str], by_lang: dict[str, list[st
     dropped = {k: n for k, n in dropped.items() if n}
     log(f"Ниши: роликов {len(videos)}, каналов {len(channels)}, разобрано {len(deep)}, подошли {len(good)}, "
         f"в выдаче {len(top)}, отсеяно {dropped}")
+    focus = ((extra or {}).get("similar") or {}).get("focus") or ""
+    if focus and len(top) < f.results:  # узкое уточнение — каналов меньше, общими не добиваем
+        notes.append(f"С уточнением «{focus}» подошло каналов: {len(top)} из {f.results} — каналы без этого "
+                     "акцента отсеяны. Нужно больше — сформулируй уточнение шире.")
     out_extra = {**(extra or {}), **({"notes": notes} if notes else {})}
     result = {"id": f"{time.time():.6f}", "niche": label, "keywords": list(keywords), "queries": queries,
               "filters": asdict(f), "at": time.time(), **out_extra,
@@ -977,8 +983,20 @@ class SimilarLanguageError(SimilarError):
     """Язык поиска задан, а запросы на нём составить нечем (нет нейросети) — искать по чужим словам бессмысленно."""
 
 
+FOCUS_MAX = 300  # символов уточнения
+
+
+def focus_block(focus: str) -> str:
+    """Уточнение человека («звёзды чукотского происхождения») — в вопрос нейросети о запросах."""
+    focus = " ".join(str(focus or "").split())[:FOCUS_MAX]
+    if not focus:
+        return ""
+    return ("\n\nОБЯЗАТЕЛЬНОЕ УТОЧНЕНИЕ человека (главнее общей темы образца): " + focus
+            + "\nВсе запросы строй вокруг этого уточнения: ищем каналы именно с таким акцентом, а не на общую тему.")
+
+
 def similar_queries(channel: dict, videos: list[dict], language: str, llm, cancel,
-                    forced: str = "", limit: int = MAX_QUERIES) -> tuple[list[str], str, str]:
+                    forced: str = "", limit: int = MAX_QUERIES, focus: str = "") -> tuple[list[str], str, str]:
     """→ (запросы, тема, язык аудитории образца; пусто — не определён). Нейросеть выводит тему/язык и пишет запросы; плюс названия лучших
     роликов образца — по ним YouTube сам находит ролики на то же. Нейросети нет — только названия и ключевые слова.
     forced — язык поиска, который выбрал человек: запросы и названия-образцы только на нём (а не на языке образца)."""
@@ -997,7 +1015,7 @@ def similar_queries(channel: dict, videos: list[dict], language: str, llm, cance
                       f"Канал: {sn.get('title') or ''}\nОписание: {(sn.get('description') or '')[:600]}\n"
                       f"Ключевые слова канала: {keywords[:300]}\nЗаписанный язык канала: {sn.get('defaultLanguage') or '—'}\n"
                       + (f"Язык поиска (ЗАДАН): {forced}\n" if forced else "")
-                      + "Названия роликов:\n" + "\n".join(marked), llm, cancel, "niche_similar")
+                      + "Названия роликов:\n" + "\n".join(marked) + focus_block(focus), llm, cancel, "niche_similar")
             data = json_dict(raw)
             topic = str(data.get("topic") or "").strip()[:160]
             lang = str(data.get("language") or "").strip().lower()[:2]
@@ -1024,6 +1042,8 @@ def similar_queries(channel: dict, videos: list[dict], language: str, llm, cance
     # язык поиска другой — берём их перевод (оригиналы дали бы выдачу на языке образца)
     if foreign:
         by_title = translated
+    if focus.strip() and queries:  # с уточнением названия образца уводят в общую тему — оставляем одно
+        by_title = by_title[:1]
     room = max(0, limit - len(by_title))
     # язык образца: нейросеть → по названиям его роликов (без нейросети тоже) → язык, который указал автор канала
     lang = lang or title_language(" . ".join(titles)) or own
@@ -1039,12 +1059,12 @@ _SIMILAR_MULTI = """Ты аналитик YouTube. Дан канал-образ�
 
 
 def multi_queries(channel: dict, videos: list[dict], langs: list[str], llm, cancel,
-                  limit: int = ANY_QUERIES) -> dict[str, list[str]]:
+                  limit: int = ANY_QUERIES, focus: str = "") -> dict[str, list[str]]:
     """Запросы на всех языках из langs одним вопросом нейросети → {язык: [запросы]}."""
     from engine.research.competition import _sample_text
 
     names = ", ".join(f"{c} ({LANG_NAMES.get(c, c)})" for c in langs)
-    raw = cached_ask(_SIMILAR_MULTI.replace("{n}", str(limit)), f"{_sample_text(channel, videos)}\nЯзыки: {names}",
+    raw = cached_ask(_SIMILAR_MULTI.replace("{n}", str(limit)), f"{_sample_text(channel, videos)}\nЯзыки: {names}" + focus_block(focus),
               llm, cancel, "niche_similar")
     qmap = json_dict(raw).get("queries")
     qmap = qmap if isinstance(qmap, dict) else {}
@@ -1057,9 +1077,11 @@ def multi_queries(channel: dict, videos: list[dict], langs: list[str], llm, canc
 
 
 def find_similar(url: str, f: Filters, keys: list[str], llm: tuple[str, str, str] | None, *,
-                 auto_language: bool = True, all_languages: bool = False,
+                 auto_language: bool = True, all_languages: bool = False, focus: str = "",
                  cancel: CancelToken | None = None, progress=None) -> dict[str, Any]:
     """Каналы, похожие на образец по ссылке, с теми же критериями, что у поиска по нише.
+    focus — уточнение своими словами («звёзды чукотского происхождения»): запросы строятся вокруг него, а каналы
+    без этого акцента отсеиваются проверкой темы.
     auto_language — язык аудитории берём у образца (нейросеть выводит его по названиям), иначе — из Filters
     (один язык или несколько: запросы пишутся на каждом, в выдаче — каналы только на выбранных).
     all_languages — «любой язык»: свой язык образца и все остальные из списка поиска; у каждого канала в выдаче
@@ -1084,11 +1106,12 @@ def find_similar(url: str, f: Filters, keys: list[str], llm: tuple[str, str, str
     notes: list[str] = []
     topic = ""
     if all_languages:
-        queries, topic, lang = similar_queries(channel, videos, f.language, llm, cancel, limit=ANY_OWN_QUERIES)
+        queries, topic, lang = similar_queries(channel, videos, f.language, llm, cancel, limit=ANY_OWN_QUERIES, focus=focus)
         own = lang if lang in LANG_REGION else ""
         by_lang = {own: queries}
         try:
-            by_lang.update(multi_queries(channel, videos, [c for c in LANG_REGION if c != own], llm, cancel))
+            by_lang.update(multi_queries(channel, videos, [c for c in LANG_REGION if c != own], llm, cancel,
+                                        focus=focus))
         except Exception as exc:
             if cancel is not None:
                 cancel.check()
@@ -1098,7 +1121,7 @@ def find_similar(url: str, f: Filters, keys: list[str], llm: tuple[str, str, str
         codes = [c for c in by_lang if c]
         f = replace(f, language=own or (codes[0] if codes else ""), languages=codes, region="")
     elif auto_language:
-        queries, topic, lang = similar_queries(channel, videos, f.language, llm, cancel)
+        queries, topic, lang = similar_queries(channel, videos, f.language, llm, cancel, focus=focus)
         if lang in LANG_REGION:
             f = Filters.of({**asdict(f), "language": lang, "languages": [lang], "region": ""})
         else:  # язык не определился или не из наших — каналы на нём не проверить, ищем без проверки языка
@@ -1112,7 +1135,7 @@ def find_similar(url: str, f: Filters, keys: list[str], llm: tuple[str, str, str
         for code in langs:
             try:
                 q, tp, _lang = similar_queries(channel, videos, code, llm, cancel, forced=code,
-                                               limit=per_language_limit(len(langs)))
+                                               limit=per_language_limit(len(langs)), focus=focus)
             except SimilarLanguageError as exc:
                 errors.append(exc)
                 continue
@@ -1130,11 +1153,15 @@ def find_similar(url: str, f: Filters, keys: list[str], llm: tuple[str, str, str
     title = sn.get("title") or channel["id"]
     source = {"id": channel["id"], "title": title, "url": f"https://www.youtube.com/channel/{channel['id']}",
               "subs": 0 if st.get("hiddenSubscriberCount") else _int(st.get("subscriberCount")), "topic": topic,
-              "language": f.language, "languages": f.langs, **({"all_languages": True} if all_languages else {})}
+              "language": f.language, "languages": f.langs, **({"all_languages": True} if all_languages else {}),
+              **({"focus": focus} if focus else {})}
     log(f"Ниши: образец «{title}» — {topic or 'тема не определена'}, язык {', '.join(f.langs) or '—'}")
     best = [v["title"] for v in sorted(videos, key=lambda v: -v["views"])[:6] if v["title"]]
     about = f"канал «{title}»: {topic or 'тема не определена'}. Его ролики: " + "; ".join(best)
-    return _search_and_rank(f"Похожие на «{title}»", [], by_lang, f, keys, exclude=frozenset({channel["id"]}),
+    if focus:
+        log(f"Ниши: уточнение — {focus}")
+        about += f". ОБЯЗАТЕЛЬНОЕ УТОЧНЕНИЕ: {focus}"
+    return _search_and_rank(f"Похожие на «{title}»" + (f" · {focus[:60]}" if focus else ""), [], by_lang, f, keys, exclude=frozenset({channel["id"]}),
                             extra={"similar": source, **({"notes": notes} if notes else {})}, topic=about, llm=llm,
                             spread=all_languages, cancel=cancel, progress=progress)
 
@@ -1176,7 +1203,8 @@ def add_favorite(run: str, channel_id: str) -> bool:
         ch = next((c for c in (hit or {}).get("channels") or [] if c.get("id") == channel_id), None)
         if hit is None or ch is None:
             return False
-        label = (hit.get("similar") or {}).get("title") and f"похожие на «{hit['similar']['title']}»" \
+        label = (hit.get("similar") or {}).get("title") and f"похожие на «{hit['similar']['title']}»" + (
+            f" · {hit['similar']['focus'][:60]}" if hit["similar"].get("focus") else "") \
             or hit.get("niche") or (hit.get("subniches") or [""])[0]
         lang = (hit.get("similar") or {}).get("language") or (hit.get("filters") or {}).get("language") or ""
         items = favorites()
