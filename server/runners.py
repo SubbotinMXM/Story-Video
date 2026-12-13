@@ -183,15 +183,14 @@ def _ai(cfg: dict):
         return None
     from engine.slides.source_mix import clean_mix
 
-    try:
-        budget = round(float(cfg["ai_budget_usd"]) * 100) if cfg.get("ai_budget_usd") is not None else AI_BUDGET_DEFAULT_CENTS
-    except (TypeError, ValueError):
-        budget = AI_BUDGET_DEFAULT_CENTS
-    # потолок 50 центов AiConfig держит сам (и для шаблонов со старым $1)
+    # модели и бюджет ролика — жёстко в коде (ai_gen.AI_IMAGE_MODEL / AI_VIDEO_MODEL, $0.40): ai_image_model,
+    # ai_video_model и ai_budget_usd из настроек, шаблонов и старых задач очереди не действуют
+    from engine.slides.ai_gen import AI_IMAGE_MODEL, AI_VIDEO_MODEL
+
     mix = clean_mix(cfg.get("source_mix"))
     share = mix["ai"] / 100 if mix else None
-    ai = AiConfig(api_key=_s(cfg, "royaltechno_api_key"), image_model=_s(cfg, "ai_image_model"), video_model=_s(cfg, "ai_video_model"),
-                  budget_cents=budget)
+    ai = AiConfig(api_key=_s(cfg, "royaltechno_api_key"), image_model=AI_IMAGE_MODEL, video_model=AI_VIDEO_MODEL,
+                  budget_cents=AI_BUDGET_DEFAULT_CENTS)
     if share is not None:
         # своя доля AI: цель — она, ради кусков с цифрами — на 3 пункта больше
         ai.share, ai.share_max = share, share + 0.03
@@ -764,9 +763,11 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
     res = cv.make_cover(settings, folder / COVER_DIR, reference=image, language=lang, story=story, title=title,
                         cancel=cancel, progress=progress)
     if not res.acceptable:
-        # редактор и после повторного разбора считает лучший вариант слабее образца — такую на ролик не ставим
-        raise RuntimeError(f"обложка вышла слабее образца донора ({'; '.join(res.notes)[:300]}) — варианты в папке "
-                           f"«{(folder / COVER_DIR)}», ролик не тронут; «Продолжить» сгенерирует заново")
+        # и после одного повторного разбора лучший слабее образца. Раньше тут была ошибка → очередь повторяла
+        # задачу → каждый повтор генерировал обложку заново (до 12 платных картинок за заход). Теперь ставим
+        # лучший из сделанных вариантов и пишем замечание в журнал.
+        log(f"Обложка: лучший из вариантов с замечаниями ({'; '.join(res.notes)[:300]}) — ставлю его, "
+            f"варианты в папке «{folder / COVER_DIR}»")
     return Path(res.path)
 
 
@@ -988,7 +989,7 @@ def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
     """Сколько RoyalTechno может понадобиться на эти задачи (центы, по прайсу) и на что: AI-кадры стоков
     (бюджет ролика) и обложки (варианты × цена модели; переводы надписей — по одной на язык)."""
     from engine.publish.cover import DEFAULT_MODEL, DEFAULT_VARIANTS
-    from engine.slides.ai_gen import entry, price_of
+    from engine.slides.ai_gen import AI_BUDGET_DEFAULT_CENTS, entry, price_of
 
     def section_of(j) -> str:
         if j.kind == "rewrite":
@@ -1004,17 +1005,14 @@ def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
         if not sec:
             continue
         if sec == "slides" and c.get("ai_gen_enabled"):
-            try:
-                ai_cents += min(50, round(float(c.get("ai_budget_usd") or 0.4) * 100))
-            except (TypeError, ValueError):
-                ai_cents += 40
+            ai_cents += AI_BUDGET_DEFAULT_CENTS
             n_ai += 1
         covers = (sec == "slides" and c.get("slides_publish") and c.get("slides_publish_cover", True)) or \
                  (sec == "broll" and c.get("broll_publish") and str(c.get("broll_publish_materials") or "") == "competitor")
         if covers:
-            e = entry(str(c.get("cover_model") or DEFAULT_MODEL))
-            price = price_of(e) if e else 4
-            variants = _int(c.get("cover_variants"), DEFAULT_VARIANTS, 1, 6)
+            e = entry(DEFAULT_MODEL)
+            price = price_of(e) if e else 2
+            variants = DEFAULT_VARIANTS
             cover_cents += price * variants
             n_cover += 1
     parts = []
@@ -1062,14 +1060,12 @@ def _cover_settings(cfg: dict, *, need_generator: bool = True):
 
     if need_generator and not _s(cfg, "royaltechno_api_key"):
         raise ValueError("Для обложек нужен ключ RoyalTechno (Настройки → AI-кадры)")
-    try:
-        variants = int(cfg.get("cover_variants") or DEFAULT_VARIANTS)
-    except (TypeError, ValueError):
-        variants = DEFAULT_VARIANTS
     from engine.publish.cover_prompts import active
 
-    return CoverSettings(api_key=_s(cfg, "royaltechno_api_key"), model=_s(cfg, "cover_model") or DEFAULT_MODEL,
-                         variants=variants, llm=_llm(cfg), prompts=active(cfg),
+    # модель и число вариантов — жёстко в коде (cover.COVER_MODEL, 2 варианта): cover_model / cover_variants
+    # из настроек, шаблонов и старых задач очереди не действуют
+    return CoverSettings(api_key=_s(cfg, "royaltechno_api_key"), model=DEFAULT_MODEL,
+                         variants=DEFAULT_VARIANTS, llm=_llm(cfg), prompts=active(cfg),
                          title_variants=_int(cfg.get("slides_publish_title_variants"), 3, 1, 8))
 
 
@@ -1409,11 +1405,7 @@ def _cover_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         raise ValueError(f"Нет файла образца: {image}")
     if image is None and not url:
         raise ValueError("Дай образец: картинку или ссылку на ролик YouTube")
-    cs = _cover_settings(cfg)
-    try:
-        cs.variants = max(1, min(6, int(params.get("variants") or cs.variants)))
-    except (TypeError, ValueError):
-        pass
+    cs = _cover_settings(cfg)  # 2 варианта жёстко: params["variants"] из старых задач не действует
     language = str(params.get("language") or "").strip()
     translations = [str(x) for x in params.get("translations") or [] if str(x).strip()]
 

@@ -4,9 +4,12 @@
 1. Обложка-образец (оригинал конкурента или своя картинка) уходит нейросети с «глазами»: она пишет промпт
    для генератора — та же композиция, ракурс, эмоции, обстановка, приёмы кликбейта, но ДРУГИЕ люди и лица,
    немного другая расстановка и текст с тем же смыслом (на языке ролика), цветокоррекция и фигуры героев — как на образце.
-2. Генератор (RoyalTechno: Nano Banana Pro и др.) делает N вариантов; образец идёт ему как картинка-референс.
-3. Нейросеть смотрит на образец и все варианты одним листом и выбирает лучший: цепляет, текст читается
-   и без ошибок, нет уродливых рук и одинаковых лиц. Все плохие — ещё один круг (MAX_ROUNDS).
+2. Генератор (RoyalTechno: Nano Banana 2.1, жёстко в коде) делает 2 варианта; образец идёт ему как картинка-референс.
+3. Нейросеть смотрит на образец и оба варианта одним листом и выбирает лучший: цепляет, текст читается
+   и без ошибок, нет уродливых рук и одинаковых лиц. Второго круга нет (MAX_ROUNDS = 1). Лучший слабее
+   образца — ОДИН повторный разбор образца с замечаниями редактора и ещё 1 вариант, потом лучший из трёх:
+   на обложку не больше 3 платных картинок (цель — 2). Бесплатно повторяются только задачи, которые генератор отклонил или уронил
+   (за них RoyalTechno деньги возвращает).
 4. Перевод: та же картинка, меняется только текст (генератор правит готовую обложку).
 
 Всё сохраняется в папку работы: образец, варианты, промпт, выбор (cover.json) — можно посмотреть и заменить.
@@ -23,7 +26,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -38,13 +41,17 @@ from engine.publish.cover_prompts import render as _P
 
 ProgressCb = Callable[[float, str], None]
 
-DEFAULT_MODEL = "nano-banana-pro-2k"
-DEFAULT_VARIANTS = 3
-MAX_VARIANTS = 6
+# Жёстко в коде (13.12.2026): одна модель и 2 варианта на обложку на всех компьютерах — настройки и шаблоны
+# этого не меняют. Раньше модель/число вариантов брались из настроек, и у другого клиента стояла Pro 2K × 3.
+COVER_MODEL = "nano-banana-2"  # Nano Banana 2.1, 2 цента за картинку
+DEFAULT_MODEL = COVER_MODEL
+DEFAULT_VARIANTS = 2
+MAX_VARIANTS = 2  # вариантов за первый заход
+REDO_VARIANTS = 1  # первый заход слабее образца — ещё столько; всего на обложку не больше 3 платных картинок
 FILTER_TRIES = 3  # спокойный вариант обложки — только после стольких отказов фильтра генератора
 CALM_TAG = "-спокойно"
 _FILTER_WORDS = ("content filter", "content policy", "moderat", "safety")
-MAX_ROUNDS = 2  # все варианты плохие — ещё один круг генерации, дальше берём лучший из того, что есть
+MAX_ROUNDS = 1  # один круг: из готовых вариантов берём лучший, второй круг не генерируем (деньги)
 WAIT_SEC = 15 * 60
 POLL_SEC = 5.0
 JOBS_FILE = "cover_jobs.json"
@@ -1504,20 +1511,36 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
         notes.append(f"{model_label(cs.model)} не принимает образец картинкой — обложка сделана по текстовому "
                      "описанию образца (сходство ниже)")
     if not ok and ref and not _redo and not calmed:
-        # лучший вариант слабее образца — разбираем образец заново (с замечаниями редактора) и генерируем ещё раз
-        log(f"Обложка: лучший вариант слабее образца ({why[:160]}) — разбираю образец заново")
+        # лучший вариант слабее образца — ОДИН раз разбираем образец заново (с замечаниями редактора) и делаем
+        # ещё ОДИН вариант; потом лучший из всех. На обложку не больше 3 платных картинок (REDO_VARIANTS)
+        log(f"Обложка: лучший вариант слабее образца ({why[:160]}) — разбираю образец заново, ещё {REDO_VARIANTS} вариант")
         before = dict(info)
         keep(prompt="", text=[], calm_prompt="")
         try:
-            again = make_cover(cs, work, reference=reference, language=language, story=story, title=title,
-                               cancel=cancel, progress=progress, _redo=why or "не похожа на образец")
+            again = make_cover(replace(cs, variants=REDO_VARIANTS), work, reference=reference, language=language,
+                               story=story, title=title, cancel=cancel, progress=progress,
+                               _redo=why or "не похожа на образец")
         except CoverError as exc:
             # вторая попытка не вышла совсем — оставляем лучший вариант первой
             keep(**before)
             notes.append(f"повторный разбор образца не получился ({str(exc)[:120]}) — взял вариант первой попытки")
         else:
-            again.notes[:0] = [f"первая попытка слабее образца ({why[:120]}) — образец разобран заново", *notes]
-            return again
+            if again.acceptable:
+                again.notes[:0] = [f"первая попытка слабее образца ({why[:120]}) — образец разобран заново", *notes]
+                again.variants = [*variants, *again.variants]
+                return again
+            # и новый вариант с замечаниями — редактор выбирает лучший из всех сделанных
+            pool = [variants[best], *again.variants]
+            k, ok2, why2 = pick_best(cs.llm, ref, pool, again.text, language, prompts=cs.prompts)
+            if k == 0:
+                keep(**{**before, "chosen": variants[best].name})
+                notes.append(f"повторный вариант не лучше первого ({why2[:120]}) — взял вариант первой попытки")
+            else:
+                again.notes[:0] = [f"первая попытка слабее образца ({why[:120]}) — образец разобран заново", *notes]
+                again.path = save_for_youtube(pool[k], work / "обложка.jpg")
+                again.variants = [*variants, *again.variants]
+                again.acceptable = bool(ok2)
+                return again
     chosen = save_for_youtube(variants[best], work / "обложка.jpg")
     keep(chosen=variants[best].name, reason=why, acceptable=ok, calm=calmed, model=cs.model, model_label=model_label(cs.model),
          generated=time.strftime("%d.%m.%Y %H:%M"))

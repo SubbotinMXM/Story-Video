@@ -109,9 +109,6 @@ function defs(section: TemplateSection): Def[] {
     out.push(
       { key: "media_mode", step: "video", label: "Подбор кадров", fmt: (v, c) => c.modeTitle(String(v)) },
       { key: "ai_gen_enabled", step: "video", label: "AI-кадры", fmt: onOff },
-      { key: "ai_image_model", step: "video", label: "Модель AI-картинок", fmt: (v) => String(v || "") || "по умолчанию" },
-      { key: "ai_video_model", step: "video", label: "Модель AI-видео", fmt: (v) => String(v || "") || "по умолчанию" },
-      { key: "ai_budget_usd", step: "video", label: "Бюджет AI на ролик, $", fmt: num },
       {
         key: "source_mix",
         step: "video",
@@ -169,10 +166,6 @@ function defs(section: TemplateSection): Def[] {
       { key: "slides_publish_desc_cta", step: "look", label: "Призыв в описании", fmt: text },
     );
   }
-  out.push(
-    { key: "cover_model", step: "look", label: "Модель обложек", fmt: (v) => String(v || "") || "по умолчанию" },
-    { key: "cover_variants", step: "look", label: "Вариантов обложки", fmt: num },
-  );
   return out;
 }
 

@@ -227,7 +227,7 @@ class FillTests(Base):
         cfg = AiConfig(api_key="k", image_model="nano-banana-pro", video_model="")
         out = fill_slots(slots, PLAN, cfg, pool=self.dir / "pool")
         ai = [i for i, s in enumerate(out) if s.get("provider") == "ai"]
-        self.assertEqual(len(ai), 6, "12% от 50 кадров")
+        self.assertEqual(len(ai), 5, "10% от 50 кадров")
         self.assertIn(7, ai, "дыра — первой")
         self.assertIn(3, ai, "самый слабый")
         self.assertTrue(all(out[i]["kind"] == "image" for i in ai), "видео-модель не выбрана — фото")
@@ -279,6 +279,7 @@ class FillTests(Base):
         images[5]["score"] = 0.3
         videos = [{"path": f"pool/v{i}.mp4", "score": 0.8, "duration": 6} for i in range(10)]
         cfg = AiConfig(api_key="k", image_model="nano-banana-pro", video_model="seedance-fast")
+        cfg.share, cfg.share_max = 0.12, 0.15  # своя доля AI (как в «Долях источников»)
         new_v, new_i = fill_pool(videos, images, PLAN, cfg, pool=self.dir / "pool", image_target=80, video_target=12)
         ai_i = [x for x in new_i if x.get("provider") == "ai"]
         ai_v = [x for x in new_v if x.get("provider") == "ai"]
@@ -292,10 +293,11 @@ class FillTests(Base):
         self.assertIsNone(_ai({"ai_gen_enabled": False}))
         with self.assertRaisesRegex(ValueError, "ключа"):
             _ai({"ai_gen_enabled": True, "ai_image_model": "nano-banana-pro"})
-        with self.assertRaisesRegex(ValueError, "модель"):
-            _ai({"ai_gen_enabled": True, "royaltechno_api_key": "k"})
-        ai = _ai({"ai_gen_enabled": True, "royaltechno_api_key": "k", "ai_video_model": "veo-3.1-lite"})
+        # модели и бюджет закреплены в коде: настройки (в т.ч. старые шаблоны) их не меняют
+        ai = _ai({"ai_gen_enabled": True, "royaltechno_api_key": "k", "ai_image_model": "nano-banana-pro-4k",
+                  "ai_video_model": "seedance-fast", "ai_budget_usd": 0.5})
         self.assertTrue(ai.active)
+        self.assertEqual((ai.image_model, ai.video_model, ai.budget_cents), ("nano-banana-2", "veo-3.1-lite", 40))
 
 
 class DataBeatTests(Base):
@@ -366,10 +368,10 @@ class DataBeatTests(Base):
 
     def test_data_raises_cap_to_15_percent(self) -> None:
         slots = [{"kind": "image", "path": f"pool/i{i}.jpg", "fit": 8, "start": 200 + i * 4} for i in range(40)]
-        for i in range(0, 40, 5):  # 8 кусков с цифрами при обычном лимите 12% = 4
+        for i in range(0, 40, 5):  # 8 кусков с цифрами при обычном лимите 10% = 4
             slots[i]["data"] = "chart"
         out = fill_slots(slots, PLAN, AiConfig(api_key="k", image_model="nano-banana-pro"), pool=self.dir / "pool")
-        self.assertEqual(sum(1 for s in out if s.get("provider") == "ai"), 6, "15% от 40")
+        self.assertEqual(sum(1 for s in out if s.get("provider") == "ai"), 5, "13% от 40")
 
 
 class ReportTests(Base):

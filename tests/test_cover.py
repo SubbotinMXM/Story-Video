@@ -192,15 +192,16 @@ class CoverGenerateTest(unittest.TestCase):
             res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
             paid = len(sent)
             cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
-        full, calm = sent[:3], sent[3:6]
+        n, f = self.cs.variants, cv.FILTER_TRIES  # отказы фильтра добираются до FILTER_TRIES (они бесплатные)
+        full, calm = sent[:f], sent[f:f + n]
         self.assertTrue(all("deep cleavage" in i["prompt"] and i["reference_image_urls"] for i in full))
         for i in calm:
             self.assertIn('"НУ И СУКА" / "ОН ЕЁ БРОСИЛ"', i["prompt"])
             self.assertNotIn("deep cleavage", i["prompt"])
             self.assertNotIn("reference_image_urls", i)
-        self.assertEqual((paid, picked[0], res.acceptable), (6, True, True))
+        self.assertEqual((paid, picked[0], res.acceptable), (f + n, True, True))
         self.assertTrue(any("спокойном" in n for n in res.notes), res.notes)
-        self.assertEqual(len(sent), 9, "повтор: снова три настроенных, готовый спокойный второй раз не заказываем")
+        self.assertEqual(len(sent), 2 * f + n, "повтор: снова три настроенных, готовый спокойный второй раз не заказываем")
 
     def test_no_money_is_not_retried(self) -> None:
         calls = []
@@ -456,7 +457,7 @@ class MakeCoverTest(unittest.TestCase):
         first = cv.generate
 
         def gen(cs, prompt, refs, work, tag, count, **kw):
-            if not tag.endswith("1"):
+            if cs.variants == cv.REDO_VARIANTS:  # повторный заход после «слабее образца»
                 raise cv.NothingMade("все отклонены", tries=4, reason="content filter")
             return first(cs, prompt, refs, work, tag, count, **kw)
 
@@ -483,13 +484,22 @@ class MakeCoverTest(unittest.TestCase):
         self.assertIn("ЗАБРАКОВАНА", seen[1])
         self.assertIn("героини слабее образца", seen[1])
 
-    def test_bad_round_generates_again(self) -> None:
-        answers = iter([(0, False, "кривой текст"), (2, True, "ок")])
+    def test_weak_cover_gets_one_extra_variant_only(self) -> None:
+        """Слабее образца: второго круга нет — один повторный разбор и ОДИН вариант; всего ≤ 3 платных картинок."""
+        answers = iter([(0, False, "кривой текст"), (0, False, "всё ещё слабее"), (1, True, "новый лучше")])
         with mock.patch.object(cv, "pick_best", lambda *a, **k: next(answers)):
             res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
-        self.assertEqual(self.rounds, 2)
-        self.assertEqual(len(res.variants), 4)
-        self.assertTrue(any("круг 1" in n for n in res.notes))
+        self.assertEqual(self.rounds, 2, "первый заход + один повтор")
+        self.assertEqual(len(res.variants), 3, "2 + 1")
+        self.assertTrue(res.acceptable)
+        self.assertTrue(res.path.is_file())
+
+    def test_settings_cannot_raise_variants(self) -> None:
+        self.assertEqual(cv.CoverSettings(api_key="k", variants=6).variants, 2)
+        from server.runners import _cover_settings
+
+        cs = _cover_settings({"royaltechno_api_key": "k", "llm_api_key": "k", "cover_model": "nano-banana-pro-2k", "cover_variants": 6})
+        self.assertEqual((cs.model, cs.variants), ("nano-banana-2", 2))
 
     def test_never_good_takes_best_with_note(self) -> None:
         with mock.patch.object(cv, "pick_best", lambda *a, **k: (0, False, "так себе")):
@@ -681,7 +691,7 @@ class SlidesMaterialsTest(unittest.TestCase):
         with mock.patch.object(cv, "youtube_original", lambda url: ("Вьетнам", b"img", "ru")):
             mat = sm.prepare(folder=self.folder, files=self.files[:1], source_url="https://youtu.be/x", language="ru",
                              story="s", cover=self.cs, desc_cta="CTA")
-        self.assertTrue(any("Nano Banana Pro" in x for x in mat["lines"]), mat["lines"])
+        self.assertTrue(any("Nano Banana 2.1" in x for x in mat["lines"]), mat["lines"])
 
     def test_description_limit_and_brackets(self) -> None:
         d = sm.description("CTA <b>", "\n".join(f"{i}:00 глава номер {i}" for i in range(2000)))
@@ -1158,7 +1168,8 @@ class CoverFailsTest(unittest.TestCase):
         no_net.start()
         self.addCleanup(no_net.stop)
         need, parts = runners.royal_need(cfg, jobs)
-        self.assertEqual(need, 2 * 40 + 2 * 3 * 4)
+        # модель (2 цента) и 2 варианта закреплены в коде — cover_model / cover_variants из настроек не действуют
+        self.assertEqual(need, 2 * 40 + 2 * 2 * 2)
         with mock.patch("engine.slides.ai_gen.balance_cents", lambda key: 83):
             self.assertIn("$0.83", runners.royal_warning(cfg, jobs))
         with mock.patch("engine.slides.ai_gen.balance_cents", lambda key: 500):
@@ -1259,7 +1270,7 @@ class CoverTextCheckTest(unittest.TestCase):
                 mock.patch.object(cv, "analyze_full", lambda llm, ref, lang, **k: {
                     "prompt": "P" * 100, "text": self.EXP, "original_text": ["X"], "people": []}):
             res = cv.make_cover(cs, tmp, reference=png_bytes(800, 450, noise=False), language="ru")
-        self.assertEqual(picked[0], ["вариант1_2.png", "вариант1_3.png"], "вариант с ошибкой в выбор не попадает")
+        self.assertEqual(picked[0], ["вариант1_2.png"], "вариант с ошибкой в выбор не попадает")
         self.assertFalse(any("ошибка" in n for n in res.notes))
 
 

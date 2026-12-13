@@ -125,13 +125,15 @@ DEFAULTS: dict[str, Any] = {
     # первым абзацем описания (дальше — главы с тайм-кодами); переводится на язык ролика
     "slides_publish_desc_cta": "🔔 ПОДПИШИТЕСЬ НА КАНАЛ И ВКЛЮЧИТЕ КОЛОКОЛЬЧИК — новые истории выходят каждый день!",
     # обложки по образцу (раздел «Обложки» и выкладка слайдов): модель RoyalTechno и число вариантов
-    "cover_model": "nano-banana-pro-2k",
-    "cover_variants": 3,
+    # больше не действуют: модель (Nano Banana 2.1) и 2 варианта — жёстко в коде (engine/publish/cover.py)
+    "cover_model": "nano-banana-2",
+    "cover_variants": 2,
     "cover_prompts": [],  # свои промпты обложек [{id, name, role, text}]; пусто — стандартные
     "cover_prompt": {},  # выбранный промпт роли {роль: id}
     "ai_gen_enabled": False,
-    "ai_image_model": "",
-    "ai_video_model": "",
+    # больше не действуют: модели AI-кадров и бюджет $0.40 — жёстко в коде (engine/slides/ai_gen.py)
+    "ai_image_model": "nano-banana-2",
+    "ai_video_model": "veo-3.1-lite",
     # потолок трат на AI-кадры одного ролика, $ (вместе с повторными генерациями)
     "ai_budget_usd": 0.4,  # не больше 0.5 (engine/slides/ai_gen.AI_BUDGET_MAX_CENTS)
     # свои доли источников, % {ai, stocks, youtube, google, wikimedia, archive}; пусто — по умолчанию

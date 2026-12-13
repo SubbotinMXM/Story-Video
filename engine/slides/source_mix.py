@@ -50,7 +50,10 @@ _STOCK_PROVIDERS = {"pexels", "pixabay", "unsplash"}
 # (_VIDEO_WEIGHTS/_IMAGE_WEIGHTS «other», видео и фото примерно поровну, AI — AI_SHARE).
 # Пока пользователь их не менял, доли сами сдвигаются под тему ролика (человек, место, природа…);
 # свои цифры (настройка source_mix) применяются как есть ко всем роликам.
-DEFAULT_MIX = {"ai": 12, "stocks": 30, "youtube": 22, "google": 15, "wikimedia": 6, "archive": 12, "tmdb": 3}
+# AI — около 10%, остальные источники поровну (13.12.2026).
+DEFAULT_MIX = {"ai": 10, "stocks": 15, "youtube": 15, "google": 15, "wikimedia": 15, "archive": 15, "tmdb": 15}
+# прежние доли по умолчанию (до 13.12.2026): сохранённые как есть — это «не менял», а не свои цифры
+_OLD_DEFAULT_MIX = {"ai": 12, "stocks": 30, "youtube": 22, "google": 15, "wikimedia": 6, "archive": 12, "tmdb": 3}
 MIX_KEYS = tuple(DEFAULT_MIX)
 _VIDEO_GROUPS = ("youtube", "stocks", "archive")
 _IMAGE_GROUPS = ("google", "stocks", "wikimedia", "archive", "tmdb")
@@ -66,7 +69,7 @@ def clean_mix(raw: object) -> dict[str, int] | None:
             out[k] = max(0, min(100, int(round(float(raw.get(k, DEFAULT_MIX[k]))))))
         except (TypeError, ValueError):
             out[k] = DEFAULT_MIX[k]
-    if out == DEFAULT_MIX or not any(out[k] for k in MIX_KEYS if k != "ai"):
+    if out in (DEFAULT_MIX, _OLD_DEFAULT_MIX) or not any(out[k] for k in MIX_KEYS if k != "ai"):
         return None
     return out
 

@@ -202,9 +202,9 @@ class Job:
         # текст и снимок настроек задачи — не для интерфейса (большие)
         safe = {k: v for k, v in self.params.items() if k not in ("text", "_settings")}
         if self.kind == "cover":  # какой моделью делалась обложка (из снимка настроек задачи)
-            from engine.publish.cover import model_label
+            from engine.publish.cover import COVER_MODEL, model_label
 
-            safe["model"] = model_label(str((self.params.get("_settings") or {}).get("cover_model") or ""))
+            safe["model"] = model_label(COVER_MODEL)  # модель обложек жёстко в коде
         if self.params.get("text"):
             safe["chars"] = len(str(self.params["text"]))
         targets, after = self._targets()
