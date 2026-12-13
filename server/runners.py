@@ -760,8 +760,14 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
         if image is None:  # обложку только перерисовываем с донора — по тексту не придумываем; повтор позже
             raise RuntimeError(f"обложка ролика-донора временно не скачивается ({source}) — повторю позже")
     lang = str(cover.get("language") or "ru")
-    res = cv.make_cover(settings, folder / COVER_DIR, reference=image, language=lang, story=story, title=title,
-                        cancel=cancel, progress=progress)
+    try:
+        res = cv.make_cover(settings, folder / COVER_DIR, reference=image, language=lang, story=story, title=title,
+                            cancel=cancel, progress=progress)
+    except cv.UnsafeOnly as exc:
+        # картинки уже оплачены и все забракованы — автоповтор только жёг бы деньги (11 повторов 13.12):
+        # ValueError очередь сама не повторяет, «Продолжить» запустит заново по решению человека
+        raise ValueError(f"обложка: {exc} — сам не повторяю (каждый повтор — новые платные картинки). Варианты в "
+                         f"папке «{folder / COVER_DIR}»; поставь обложку сам или нажми «Продолжить»") from None
     if not res.acceptable:
         # и после одного повторного разбора лучший слабее образца. Раньше тут была ошибка → очередь повторяла
         # задачу → каждый повтор генерировал обложку заново (до 12 платных картинок за заход). Теперь ставим

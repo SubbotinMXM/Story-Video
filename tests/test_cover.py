@@ -446,11 +446,24 @@ class MakeCoverTest(unittest.TestCase):
         self.assertTrue(any("недопустимые" in n for n in res.notes), res.notes)
 
     def test_all_unsafe_means_no_cover(self) -> None:
-        with mock.patch.object(cv, "_ask_image", lambda llm, label, *a: {"banned": [1, 2]}):
-            with self.assertRaises(cv.NothingMade):
+        with mock.patch.object(cv, "_ask_image", lambda llm, label, *a: {"banned": [1, 2]}), \
+                mock.patch.object(cv, "calm_prompt", lambda llm, prompt: "calm " + prompt):
+            with self.assertRaises(cv.UnsafeOnly):
                 cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
-        self.assertEqual(self.rounds, cv.MAX_ROUNDS)
+        self.assertEqual(self.rounds, 2, "2 варианта + один спокойный — и всё")
         self.assertFalse((self.tmp / "обложка.jpg").exists())
+
+    def test_unsafe_only_is_not_auto_retried(self) -> None:
+        """Все картинки (оплаченные) забракованы — задача доделки не повторяется сама: ValueError."""
+        from server import runners
+
+        folder = self.tmp / "ролик"
+        folder.mkdir()
+        with mock.patch.object(cv, "youtube_original", lambda url: ("Т", b"img", "ru")), \
+                mock.patch.object(cv, "make_cover", side_effect=cv.UnsafeOnly("все забракованы", tries=3, reason="x")):
+            with self.assertRaisesRegex(ValueError, "сам не повторяю"):
+                runners._fix_cover(self.cs, {"folder": str(folder), "source_url": "https://youtu.be/x"}, None,
+                                   lambda p, m: None)
 
     def test_failed_second_round_keeps_first_variants(self) -> None:
         """Первый круг забракован редактором, второй генератор отклонил целиком — берём из первого."""

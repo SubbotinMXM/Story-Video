@@ -73,6 +73,11 @@ class NothingMade(CoverError):
         self.filtered = filtered  # сколько попыток отклонил фильтр содержимого
 
 
+class UnsafeOnly(NothingMade):
+    """Генератор сделал картинки (за них заплачено), но проверка забраковала все, и спокойный вариант тоже.
+    Автоматически не повторяем: каждый повтор — снова платные картинки; решает человек."""
+
+
 @dataclass
 class CoverSettings:
     api_key: str  # RoyalTechno
@@ -1470,12 +1475,25 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
             notes.append("фильтр генератора не пропустил обложку как у образца — сделана в спокойном виде "
                          "(надписи те же)")
         got = drop_unsafe(cs.llm, got, notes)
+        if not got and not variants and not calmed and not _redo:
+            # все варианты забракованы проверкой безопасности — ОДИН спокойный вариант (всего ≤ 3 картинок)
+            log(f"Обложка: все варианты забракованы проверкой — пробую {REDO_VARIANTS} спокойный вариант")
+            calmed = True
+            full, refs = calm_request()
+            notes.append("варианты как у образца забракованы проверкой (нагота / похожи на несовершеннолетних) — "
+                         "сделан спокойный вариант (надписи те же)")
+            try:
+                got = generate(replace(cs, variants=REDO_VARIANTS), full, refs, work, f"вариант{rnd}{CALM_TAG}",
+                               REDO_VARIANTS, cancel=cancel, edit_only=False)
+            except CoverError:
+                got = []
+            got = drop_unsafe(cs.llm, got, notes)
         variants += got
         if not variants:
             if rnd < MAX_ROUNDS:
                 continue
             why = "все варианты забракованы проверкой: люди похожи на несовершеннолетних или есть нагота"
-            raise NothingMade(why, tries=cs.variants * MAX_ROUNDS, reason=why)
+            raise UnsafeOnly(why, tries=cs.variants + REDO_VARIANTS, reason=why)
         # надписи: строгая проверка буква в буквку — вариант с ошибкой лучшим быть не может
         for v in got:
             copied[v] = copied_faces(v, ref_faces)
