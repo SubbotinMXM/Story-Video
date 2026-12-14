@@ -38,6 +38,7 @@ from engine.core.spread import spread
 from engine.core.threads import ThreadPoolExecutor
 from engine.slides import checkpoint as cp
 from engine.slides.ffprobe_util import probe_duration
+from engine.slides.hook import head_rank
 from engine.slides.media_pipeline import MediaError, MediaRequest, MediaStageResult, _build_clients
 from engine.slides.paths import AUDIO_NAME, SCRIPT_NAME, TIMELINE_NAME, TIMINGS_NAME
 from engine.slides.story_context import StoryContext
@@ -49,6 +50,12 @@ IMAGE_HOLD = 4.5  # секунд на фото (если снимков мног
 IMAGE_HOLD_TARGET = 6.0  # на сколько секунд фото рассчитан запас при подборе
 IMAGE_HOLD_MAX = 8.0  # снимков мало — держим дольше, но не больше
 VIDEO_MAX = 6.0
+# начало ролика цепляет динамикой: первые OPEN_SEC — подряд видео (5–8 штук), если хорошие есть;
+# нет — самые качественные фото. Видео для начала: атмосферные стоковые без лиц, а если ролик начинается
+# с главы героя — ещё его собственные видео. Чужих героев в начало не берём: главы героев не трогаем.
+OPEN_SEC = 60.0
+OPEN_VIDEOS = 8
+OPEN_VIDEOS_MIN = 3  # меньше — видео идут вразбивку, начало — лучшие фото
 BROLL_BUDGET_SEC = 240  # на атмосферные видео — не дольше (долгие загрузки не должны держать ролик)
 MAX_CHAPTERS_TOTAL = 12  # блоков вместе со вступлением и заключением
 EDGE_MIN_SEC = 15.0  # вступление/заключение короче — присоединяются к соседнему блоку
@@ -782,10 +789,17 @@ def build_slots(
     # атмосферные видео — поровну по времени между блоками (длинным больше), каждое — один раз
     alloc: dict[int, list[dict]] = {}
     pool_b = list(broll or [])
-    longs = [k for k, (t0, t1, _i) in enumerate(parts) if t1 - t0 >= 40]
+    first = min(range(len(parts)), key=lambda k: parts[k][0]) if parts else -1
+    open_b: list[dict] = []  # атмосферные видео на начало ролика — в первую очередь
+    if first >= 0:
+        room = min(OPEN_SEC, parts[first][1] - parts[first][0])
+        while pool_b and len(open_b) < OPEN_VIDEOS and sum(_vid_len(v) for v in open_b) < room - 1.0:
+            open_b.append(pool_b.pop(0))
+    longs = [k for k, (t0, t1, _i) in enumerate(parts) if t1 - t0 >= 40 and k != first]
     total = sum(parts[k][1] - parts[k][0] for k in longs) or 1.0
+    rest_b = len(pool_b)  # после начала ролика
     for k in sorted(longs, key=lambda j: -(parts[j][1] - parts[j][0])):
-        take = max(1, round(len(broll or []) * (parts[k][1] - parts[k][0]) / total))
+        take = max(1, round(rest_b * (parts[k][1] - parts[k][0]) / total))
         alloc[k], pool_b = pool_b[:take], pool_b[take:]
     for k, extra_b in zip(longs, pool_b):  # остаток — по одному в блоки по очереди
         alloc.setdefault(k, []).append(extra_b)
@@ -802,10 +816,44 @@ def build_slots(
         out = [it for sid in (ids or tuple(media)) for it in media.get(sid, [])]
         return out or list(neutral or [])
 
+    def _open_part(k: int, t0: float, t1: float, ids: tuple[int, ...]) -> float:
+        """Первые OPEN_SEC начала — подряд видео: свои видео героя (если начало — его глава) вперемешку
+        с атмосферными. Видео меньше OPEN_VIDEOS_MIN — не выдумываем, начало соберётся из лучших фото.
+        Возвращает, откуда продолжать блок."""
+        own: list[dict] = []
+        for sid in ids:
+            own += [it for it in media.get(sid, []) if it.get("kind") == "video" and it["path"] not in used]
+        vids = _round_robin([own, open_b])
+        if len(vids) < OPEN_VIDEOS_MIN:
+            alloc.setdefault(k, []).extend(open_b)  # мало — пусть идут вразбивку по блоку, как раньше
+            return t0
+        room = min(OPEN_SEC, t1 - t0)
+        seq: list[dict] = []
+        spent = 0.0
+        for v in vids:
+            if len(seq) >= OPEN_VIDEOS or spent + _vid_len(v) > room + 0.01:
+                continue
+            seq.append(v)
+            spent += _vid_len(v)
+        while seq and 0.05 < t1 - (t0 + spent) < 1.5:  # не оставлять огрызок блока меньше полутора секунд
+            spent -= _vid_len(seq.pop())
+        alloc.setdefault(k, []).extend(v for v in open_b if v not in seq)
+        end = t0 + spent
+        lay = _lay(seq, t0, end, IMAGE_HOLD, names, rng, [])
+        for sl in lay:
+            used.add(sl["path"])
+        slots_by_part[k] = lay
+        log(f"Люди: начало ролика — {len(lay)} видео подряд ({spent:.0f}с)")
+        return lay[-1]["end"] if lay else t0
+
     # сначала блоки героев (в порядке ролика), потом вступление/заключение из остатка
     order = sorted(range(len(parts)), key=lambda k: (not parts[k][2], k))
     for k in order:
         t0, t1, ids = parts[k]
+        if k == first:
+            t0 = _open_part(k, t0, t1, ids)
+            if t1 - t0 < 0.05:
+                continue
         seconds = t1 - t0
         if ids:
             lists = [unused(sid) for sid in ids]
@@ -818,11 +866,13 @@ def build_slots(
             lists = [unused(s.id) for s in stars if media.get(s.id)]
             photos = _round_robin([p for p, _v in lists])
             videos = _round_robin([v for _p, v in lists])
+        if k == first:
+            photos = sorted(photos, key=lambda it: -head_rank(it))  # начало — лучшие по качеству фото
         seq, hold = _block_plan(photos, [*videos, *alloc.get(k, [])], seconds)
         lay = _lay(seq, t0, t1, hold, names, rng, recycle_pool(ids))
         for sl in lay:
             used.add(sl["path"])
-        slots_by_part[k] = lay
+        slots_by_part.setdefault(k, []).extend(lay)
     return [sl for k in range(len(parts)) for sl in slots_by_part.get(k, [])]
 
 
@@ -984,7 +1034,8 @@ def collect_people_timeline(
         hero_words = [w.lower() for s in stars for w in (s.name.split()[-1:] or [])]
         themed = [q for q in plan.video_queries if not any(w in q.lower() for w in hero_words)][:10]
         bg = ThreadPoolExecutor(max_workers=1)
-        broll_fut = bg.submit(broll_videos, http, clients, run_dir, min(len(times) + 4, want_videos + 2),
+        broll_fut = bg.submit(broll_videos, http, clients, run_dir,
+                              max(OPEN_VIDEOS + 2, min(len(times) + 4, want_videos + 2)),
                               cancel=cancel, queries=themed, stop=stop_broll)
 
         def work(s: Star) -> tuple[list[dict], list[dict]]:
@@ -1080,7 +1131,9 @@ def collect_people_timeline(
             broll = []
         finally:
             _stop_broll(bg, stop_broll)
-        keep_b = max(0, want_videos - own_videos + 2)  # своих видео хватает — лишние атмосферные не нужны
+        # своих видео хватает — лишние атмосферные не нужны. Первые OPEN_VIDEOS — сверх того, на начало
+        # ролика: главам достаётся столько же атмосферных видео, сколько и раньше
+        keep_b = OPEN_VIDEOS + max(0, want_videos - own_videos + 2)
         for extra_b in broll[keep_b:]:
             (run_dir / extra_b["path"]).unlink(missing_ok=True)
         broll = broll[:keep_b]

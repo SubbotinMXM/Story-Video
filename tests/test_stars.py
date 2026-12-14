@@ -196,7 +196,8 @@ class SlotsTests(unittest.TestCase):
         self.assertTrue(all(x["path"].startswith("pool/neutral/") for x in slots), "чужое лицо вместо героя — нельзя")
 
     def test_broll_spread_between_blocks_each_once(self) -> None:
-        broll = [{"path": f"pool/broll/b{k}.mp4", "kind": "video", "duration": 7.0, "star": 0} for k in range(3)]
+        # первые 8 — на начало ролика подряд, остальные — по блокам
+        broll = [{"path": f"pool/broll/b{k}.mp4", "kind": "video", "duration": 7.0, "star": 0} for k in range(12)]
         parts = [(0.0, 100.0, (1,)), (100.0, 200.0, (2,)), (200.0, 300.0, (1,))]
         slots = st.build_slots(parts, self.media, self.stars, rng=random.Random(1), broll=broll)
         opened = [s["path"] for s in slots if "/broll/" in s["path"]]
@@ -204,6 +205,39 @@ class SlotsTests(unittest.TestCase):
         blocks = {0 if s["start"] < 100 else 1 if s["start"] < 200 else 2 for s in slots if "/broll/" in s["path"]}
         self.assertEqual(blocks, {0, 1, 2}, "по блокам, а не все в один")
         self.assertEqual(st.foreign_slots(slots, parts, self.stars), [], "атмосферные видео — не «чужой герой»")
+
+    def test_opening_is_videos_in_a_row(self) -> None:
+        broll = [{"path": f"pool/broll/b{k}.mp4", "kind": "video", "duration": 7.0, "star": 0} for k in range(10)]
+        parts = [(0.0, 90.0, ()), (90.0, 210.0, (1,)), (210.0, 330.0, (2,))]
+        slots = st.build_slots(parts, self.media, self.stars, rng=random.Random(1), broll=broll)
+        head = [s for s in slots if s["start"] < 45.0]
+        self.assertTrue(head and all(s["kind"] == "video" for s in head), "первые ~45 с — подряд видео")
+        self.assertEqual(sum(1 for s in slots if s["start"] < st.OPEN_SEC and s["kind"] == "video"), st.OPEN_VIDEOS)
+        for a, b in zip(slots, slots[1:]):
+            self.assertAlmostEqual(a["end"], b["start"], places=2, msg="без дыр")
+        self.assertEqual(slots[-1]["end"], 330.0)
+        paths = [s["path"] for s in slots]
+        self.assertEqual(len(paths), len(set(paths)), "без повторов")
+        self.assertEqual(st.foreign_slots(slots, parts, self.stars), [])
+
+    def test_hero_opening_starts_with_own_videos(self) -> None:
+        media = {1: [*self.media[1], *({"path": f"pool/s01/w{k}.mp4", "kind": "video", "star": 1, "duration": 5.0}
+                                      for k in range(3))]}
+        slots = st.build_slots([(0.0, 200.0, (1,))], media, self.stars, rng=random.Random(1))
+        self.assertEqual([s["kind"] for s in slots[:5]], ["video"] * 5, "своих видео героя 5 — все в начало")
+        self.assertTrue(all("/s01/" in s["path"] for s in slots))
+
+    def test_no_videos_opening_gets_best_photos(self) -> None:
+        media = {1: [{"path": f"pool/s01/p{k}.jpg", "kind": "image", "star": 1, "quality": k % 10} for k in range(40)]}
+        slots = st.build_slots([(0.0, 120.0, (1,))], media, self.stars, rng=random.Random(1))
+        self.assertEqual({media[1][int(s["path"].split("/p")[1][:-4])]["quality"] for s in slots[:3]}, {9})
+
+    def test_intro_never_takes_hero_videos(self) -> None:
+        slots = st.build_slots(self.parts, self.media, self.stars, rng=random.Random(1))
+        intro_v = [s["path"] for s in slots if s["start"] < 30.0 and s["kind"] == "video"]
+        self.assertEqual(intro_v, [], "видео героев — только в их главах")
+        hero_v = {s["path"] for s in slots if 30.0 <= s["start"] < 270.0 and s["kind"] == "video"}
+        self.assertEqual(hero_v, {"pool/s01/v0.mp4", "pool/s01/v1.mp4", "pool/s02/v0.mp4"})
 
     def test_foreign_slots_detected(self) -> None:
         slots = [{"start": 10.0, "star": "Миронов"}, {"start": 20.0, "star": "Никулин"}, {"start": 30.0, "star": ""}]
