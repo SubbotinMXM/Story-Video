@@ -111,5 +111,26 @@ class KitTests(unittest.TestCase):
         self.assertEqual(kit._short(exc), "не дождался элемента #next-button (таймаут)")
 
 
+class CollabListedTest(unittest.TestCase):
+    """Соавтор, с которым соавторство уже было, Studio ставит сразу «Active collaborator» — без ссылки."""
+
+    def test_listed_only_outside_search_results(self) -> None:
+        from types import SimpleNamespace
+
+        from engine.publish import youtube
+
+        class Page:
+            def __init__(self, text):
+                self.text = text
+
+            def evaluate(self, js):
+                return self.text
+
+        ch = SimpleNamespace(name="Звезды без грима")
+        self.assertTrue(youtube._collab_listed(Page("Invite a collaborator\nЗвезды без грима\nActive collaborator\nCancel"), ch))
+        self.assertFalse(youtube._collab_listed(Page("Invite a collaborator\nЗвезды Без Купюр\nActive collaborator"), ch))
+        self.assertFalse(youtube._collab_listed(Page(""), ch))
+
+
 if __name__ == "__main__":
     unittest.main()

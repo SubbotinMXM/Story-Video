@@ -2440,7 +2440,7 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
     goto(page, f"{STUDIO}/video/{vid}/edit")
     page.wait_for_selector("#toggle-button", timeout=60000)
     page.wait_for_timeout(3000)
-    from engine.publish.studio_kit import LayoutError, el
+    from engine.publish.studio_kit import SELECTORS, LayoutError, el
 
     _act(cancel)
     human.click(page, page.locator("#toggle-button").first)  # «Show more»: там раздел Collaboration
@@ -2465,8 +2465,14 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
             if attempt == 2:
                 raise StudioError("не открылось окно «Invite a collaborator»") from None
     links: dict[str, str] = {}
+    changed = False
     for co in coauthors:
         handle = co.channel.handle
+        if _collab_listed(page, co.channel):
+            # уже в списке соавторов ролика (активный или ждущий) — второй раз не зовём
+            log(f"Соавтор {handle} уже стоит в ролике — пропускаю")
+            links[co.key] = ""
+            continue
         _type_into(page, search, handle, cancel)
         page.wait_for_timeout(4000)
         item = page.locator("#collaborators-dialog #channel-results-container tp-yt-paper-item:visible").filter(
@@ -2477,7 +2483,24 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
             raise StudioError(f"соавтор {handle} не нашёлся в поиске (или исчерпан лимит приглашений)") from None
         _act(cancel)
         human.click(page, item)
-        create = el(page, "collab_create_link")
+        # канал, с которым соавторство уже было принято раньше, Studio сразу ставит «Active collaborator» —
+        # без окна со ссылкой (15.12: так падало «нет элемента collab_create_link» на звёздных каналах)
+        create = None
+        for _ in range(20):
+            loc = page.locator(", ".join(SELECTORS["collab_create_link"])).first
+            if loc.count() and loc.is_visible():
+                create = el(page, "collab_create_link")
+                break
+            if _collab_listed(page, co.channel):
+                break
+            page.wait_for_timeout(1000)
+        if create is None:
+            if not _collab_listed(page, co.channel):
+                raise StudioError(f"после выбора {handle} не появилось ни окна со ссылкой, ни соавтора в списке")
+            log(f"Соавтор {handle} добавлен сразу (соавторство с каналом уже было) — ссылка не нужна")
+            links[co.key] = ""
+            changed = True
+            continue
         _act(cancel)
         human.click(page, create)
         page.wait_for_timeout(4000)
@@ -2487,17 +2510,55 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
         if not link:
             raise StudioError(f"не получил ссылку-приглашение для {handle}")
         links[co.key] = link
+        changed = True
         _act(cancel)
         human.click(page, el(page, "collab_link_close"))
         page.wait_for_timeout(1500)
     _act(cancel)
-    human.click(page, el(page, "collab_save"))
-    page.wait_for_timeout(2500)
+    save = page.locator(", ".join(SELECTORS["collab_save"])).first
+    if changed and save.count() and _enabled(save):
+        human.click(page, el(page, "collab_save"))
+        page.wait_for_timeout(2500)
+    else:  # Studio уже сохранила сама (или нечего сохранять) — закрываем окно
+        _close_collab_dialog(page)
     _act(cancel)
-    human.click(page, el(page, "video_save"))  # сохранить видео — ссылки становятся рабочими
-    page.wait_for_timeout(6000)
+    video_save = page.locator(", ".join(SELECTORS["video_save"])).first
+    if changed and video_save.count() and _enabled(video_save):
+        human.click(page, el(page, "video_save"))  # сохранить видео — ссылки становятся рабочими
+        page.wait_for_timeout(6000)
     log(f"Соавторы приглашены: {', '.join(co.channel.handle for co in coauthors)}")
     return links
+
+
+def _enabled(loc) -> bool:
+    try:
+        return loc.get_attribute("aria-disabled") != "true" and loc.get_attribute("disabled") is None
+    except Exception:
+        return False
+
+
+_COLLAB_ROWS_JS = """() => { const d = document.querySelector('#collaborators-dialog'); if (!d) return '';
+    const r = d.querySelector('#channel-results-container'); let t = d.innerText || '';
+    if (r && r.innerText) t = t.replace(r.innerText, ''); return t; }"""
+
+
+def _collab_listed(page, channel) -> bool:
+    """Канал уже стоит в списке соавторов окна «Invite a collaborator» (не в результатах поиска)."""
+    try:
+        lines = [x.strip() for x in (page.evaluate(_COLLAB_ROWS_JS) or "").splitlines()]
+    except Exception:
+        return False
+    return bool(channel.name) and channel.name.strip() in lines
+
+
+def _close_collab_dialog(page) -> None:
+    btn = page.locator("#collaborators-dialog #cancel-button:visible").first
+    try:
+        if btn.count():
+            human.click(page, btn)
+            page.wait_for_timeout(1500)
+    except Exception:
+        pass
 
 
 VERIFY_RE = re.compile(r"verify it.?s you|подтвердите,? что это (вы|ты)|confirm it.?s really you", re.I)

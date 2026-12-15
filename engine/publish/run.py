@@ -332,7 +332,10 @@ def run_publish(req: PublishRequest, state: dict[str, Any], save: Callable[..., 
                         # приглашение создано — оно обязано быть принято, даже если дальше всё упадёт (см. collabs.py)
                         collabs.record_invites(t.key, t.label(), rec["invites"], title=job.title, url=up.url)
                         for co in job.coauthors:  # приглашение не создалось — соавтора доделывать руками
-                            if co.key not in rec["invites"]:
+                            if co.key in rec["invites"] and not rec["invites"][co.key]:
+                                # соавторство с каналом уже было — Studio поставила его сразу, принимать нечего
+                                rec.setdefault("coauthors_ok", []).append(co.key)
+                            elif co.key not in rec["invites"]:
                                 _coauthor_failed(rec, co, next((n for n in up.notes if "соавтор" in n),
                                                                "приглашение не создалось"))
                         live.set(t, pct=100)
