@@ -42,7 +42,8 @@ MP4 = _real_mp4()
 
 class FakeRoyal:
     def __init__(self, *, fail_kind: str = "", status_on_post: int = 201, polls_until_done: int = 2,
-                 fail_code: str = "", never_done: bool = False) -> None:
+                 fail_code: str = "", never_done: bool = False, broke_kind: str = "") -> None:
+        self.broke_kind = broke_kind  # на этот вид (video) — 402: подписка покрывает только картинки
         self.fail_code = fail_code  # failed с error.code (timeout — перегрузка сервиса)
         self.never_done = never_done  # задачи висят в processing
         self.canceled: list[str] = []
@@ -66,6 +67,8 @@ class FakeRoyal:
             if self.status_on_post != 201:
                 return httpx.Response(self.status_on_post, json={"error": {"code": "insufficient_balance", "message": "no money"}})
             body = json.loads(req.content)
+            if self.broke_kind == ("video" if body["model"] in ("veo-3.1", "seedance-2.0-fast") else "image"):
+                return httpx.Response(402, json={"detail": "Balance $0.00 is below required $0.02 for this generation."})
             self.posts.append(body)
             self.idem.append(req.headers.get("Idempotency-Key", ""))
             jid = f"job_{len(self.jobs)}"
@@ -209,6 +212,17 @@ class GenerateTests(Base):
         self._use(fake)
         tasks = self.gen(self._tasks(4))
         self.assertTrue(all(t.result is None and "402" in t.error for t in tasks))
+
+    def test_no_money_for_video_keeps_images(self) -> None:
+        """Подписка на картинки, баланс $0: видео не принимают (402) — картинки всё равно генерируются."""
+        fake = FakeRoyal(broke_kind="video")
+        self._use(fake)
+        tasks = self.gen(self._tasks(6))
+        images = [t for t in tasks if t.kind == "image"]
+        videos = [t for t in tasks if t.kind == "video"]
+        self.assertTrue(all(t.result for t in images), [t.error for t in images])
+        self.assertTrue(all(t.result is None and " 402" in t.error for t in videos))
+        self.assertEqual(len(fake.posts), 3, "после первого отказа видео больше не отправляем")
 
 
 PLAN = ThemePlan(summary="Mongolia documentary", context=StoryContext(era="modern day", place="Mongolia", subject="place"),

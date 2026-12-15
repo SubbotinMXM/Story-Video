@@ -570,11 +570,17 @@ def generate(
                         break
                     t.error = str(exc)
                     log(f"AI-кадры: задача не принята — {exc}")
-                    if any(s in str(exc) for s in (" 401", " 402", " 403")):
-                        # ключ/баланс/бан — дальше отправлять бессмысленно
+                    if any(s in str(exc) for s in (" 401", " 403")):
+                        # ключ/бан — дальше отправлять бессмысленно
                         for rest in todo:
                             rest.error = t.error
                         todo.clear()
+                    elif " 402" in str(exc):
+                        # нет денег / кончился лимит — только для этого вида: картинки идут по подписке,
+                        # видео — с баланса; нет денег на видео — картинки всё равно генерируем
+                        for rest in [r for r in todo if r.kind == t.kind]:
+                            rest.error = t.error
+                            todo.remove(rest)
                     continue
                 state[t.key]["job_id"] = job["id"]
                 save()
