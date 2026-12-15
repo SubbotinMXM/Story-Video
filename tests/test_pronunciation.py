@@ -25,6 +25,18 @@ class PronunciationTests(unittest.TestCase):
         self.assertIn("«стрелка»", joined)
         self.assertIn("«дома»", joined)
 
+    def test_hard_words_flagged_with_keep_note(self):
+        """15.12: «варежку» не омограф, но диктор ошибся. Проверяющий видит слово; ключевой предмет сюжета — не меняет."""
+        found = find_risky(RU + "Она вынимает из ведёрка серую варежку и протягивает девочке.")
+        hit = [f for f in found if f.startswith("«варежку»")]
+        self.assertTrue(hit)
+        self.assertIn("НЕ меняй", hit[0])
+
+    def test_rules_name_hard_words(self):
+        from engine.rewrite.pronunciation import RULES
+
+        self.assertIn("варежка", RULES)
+
     def test_non_russian_text_is_skipped(self):
         self.assertEqual(find_risky("The arrow was in the castle at home. " * 40), [])
 

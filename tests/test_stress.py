@@ -72,6 +72,25 @@ class StressTests(unittest.TestCase):
             self.assertIn(need, out)
         self.assertIn("Граф и графе.", out, "без предлога не трогаем")
 
+    def test_hard_words_get_stress(self) -> None:
+        """15.12: «варежку» диктор прочёл с ударением не на тот слог. Однозначные «трудные» слова — со знаком."""
+        text = ("Она вынимает серую варежку. Варежек больше нет. ВАРЕЖКА лежит. Каталог и договоры, кухонный стол. "
+                "Он звонит, они звонят. ") + BODY
+        out = self.mark(text)
+        for need in (f"ва{A}режку", f"Ва{A}режек", f"ВА{A}РЕЖКА", f"Катало{A}г", f"догово{A}ры", f"ку{A}хонный",
+                     f"звони{A}т", f"звоня{A}т"):
+            self.assertIn(need, out)
+        self.assertEqual(out.replace(A, ""), text, "кроме знаков ударения текст не меняется")
+
+    def test_hard_words_only_whole_words(self) -> None:
+        out = self.mark("Варежковый узор, тортик, кранчик. " + BODY)
+        self.assertNotIn(A, out, "другие слова с той же основой не трогаем")
+
+    def test_hard_words_dictionary_is_sane(self) -> None:
+        for stem, _end in stress.HARD_WORDS:
+            self.assertEqual(stem.count(A), 1, stem)
+            self.assertIn(stem[stem.index(A) - 1].lower(), stress.VOWELS.lower(), f"знак после гласной: {stem}")
+
     def test_not_russian_untouched(self) -> None:
         text = "Konstantin Khabensky came home. " * 20
         self.assertEqual(self.mark(text), text)
