@@ -378,6 +378,20 @@ def update_cancel() -> dict[str, Any]:
     return _update_out(updater.status())
 
 
+# ---------- подписка RoyalTechno ----------
+
+
+@app.get("/api/royal")
+def royal_status(fresh: bool = False) -> dict[str, Any]:
+    """Остаток генераций по подписке RoyalTechno (на сегодня / на период) — для значка в боковой панели."""
+    from engine.slides import royal_plan
+
+    key = str(load_config().get("royaltechno_api_key") or "").strip()
+    if not key:
+        return {"ok": False, "error": "нет ключа", "level": "none", "image": None, "text": "", "warnings": []}
+    return royal_plan.status(key, fresh=fresh).to_dict()
+
+
 # ---------- проверки ключей ----------
 
 

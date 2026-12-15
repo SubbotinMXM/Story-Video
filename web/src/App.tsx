@@ -24,6 +24,7 @@ import {
 import { JobsPanel } from "./components/JobsPanel";
 import { WhatsNewDialog } from "./components/WhatsNew";
 import { UpdateButton } from "./components/UpdateButton";
+import { RoyalBadge } from "./components/RoyalBadge";
 import { ReportHost } from "./components/ReportDialog";
 import { NetBanner } from "./components/NetBanner";
 import { NexLevBanner } from "./components/NexLevBanner";
@@ -317,6 +318,7 @@ export default function App() {
           ))}
           <SaveIndicator />
           <ReportHost />
+          <RoyalBadge />
           <UpdateButton />
           {news?.version && (
             <button

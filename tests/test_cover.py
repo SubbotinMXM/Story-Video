@@ -1183,12 +1183,27 @@ class CoverFailsTest(unittest.TestCase):
         need, parts = runners.royal_need(cfg, jobs)
         # модель (2 цента) и 2 варианта закреплены в коде — cover_model / cover_variants из настроек не действуют
         self.assertEqual(need, 2 * 40 + 2 * 2 * 2)
-        with mock.patch("engine.slides.ai_gen.balance_cents", lambda key: 83):
+        from engine.slides import royal_plan as rp
+
+        def acc(bal: int, daily: list | None = None):
+            return lambda key, fresh=False: rp.parse({"balance_usd_cents": bal, "daily": daily or []})
+
+        with mock.patch.object(rp, "status", acc(83)):
             self.assertIn("$0.83", runners.royal_warning(cfg, jobs))
-        with mock.patch("engine.slides.ai_gen.balance_cents", lambda key: 500):
+        with mock.patch.object(rp, "status", acc(500)):
             self.assertEqual(runners.royal_warning(cfg, jobs), "")
-        with mock.patch("engine.slides.ai_gen.balance_cents", lambda key: None):
+        with mock.patch.object(rp, "status", lambda key, fresh=False: rp.PlanStatus(error="нет связи")):
             self.assertIn("Не смог проверить", runners.royal_warning(cfg, jobs))
+        # подписка на картинки: деньги на них не считаем, сверяем число картинок с остатком на сегодня
+        day = lambda rem: [{"kind": "nano_banana", "label": "Nano Banana 3 / 2.1", "limit": 500,  # noqa: E731
+                            "used_today": 500 - rem, "remaining_today": rem, "reset_at": "2026-12-15T22:00:00Z"}]
+        self.assertEqual(runners.royal_images(cfg, jobs), 2 * 20 + 2 * 3)
+        with mock.patch.object(rp, "status", acc(0, day(500))):
+            self.assertEqual(runners.royal_warning(cfg, jobs), "", "баланс $0, но подписка покрывает")
+        with mock.patch.object(rp, "status", acc(0, day(30))):
+            self.assertIn("осталось 30 из 500", runners.royal_warning(cfg, jobs))
+        with mock.patch.object(rp, "status", acc(0, day(0))):
+            self.assertIn("исчерпан: 500 из 500", runners.royal_warning(cfg, jobs))
         self.assertEqual(runners.royal_need(cfg, [mock.Mock(kind="copies", params={})])[0], 0)
         broll = {"royaltechno_api_key": "r", "broll_publish": True, "broll_publish_materials": "files"}
         self.assertEqual(runners.royal_need(broll, [mock.Mock(kind="broll", params={})])[0], 0, "обложки с компа")

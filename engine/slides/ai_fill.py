@@ -28,6 +28,8 @@ CTA_MARK = "CTA|"
 def reason_of(error: str) -> str:
     """Причина неудачи по-человечески — для оповещения в карточке ролика."""
     e = (error or "").lower()
+    if "лимит подписки" in e:
+        return "кончился лимит подписки RoyalTechno"
     if " 402" in e or "balance" in e or "денег" in e:
         return "на балансе RoyalTechno не хватает денег"
     if " 401" in e or "ключ royaltechno неверный" in e:

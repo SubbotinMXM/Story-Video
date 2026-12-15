@@ -231,6 +231,8 @@ class RoyalClient:
                 return resp  # POST не повторяем: ждём свои задачи
             if code == "model_unavailable":
                 return resp
+            if re.search(r"daily|quota|allowance|plan|exhaust", code or ""):
+                return resp  # кончился лимит подписки — ожидание не поможет (разбор в submit)
             wait = max(float(resp.headers.get("Retry-After") or 0), min(60.0, 2.0**attempt))
             wait *= random.uniform(0.8, 1.2)
             log(f"AI-кадры: {resp.status_code} {code or ''} — жду {wait:.0f} с")
@@ -245,11 +247,26 @@ class RoyalClient:
 
     def submit(self, model: str, inp: dict, idempotency: str) -> dict:
         resp = self._call("POST", "/v1/jobs", idempotency=idempotency, body={"model": model, "input": inp})
+        if resp.status_code in (402, 429) and (note := self._limit_note(resp)):
+            # кончился лимит подписки: дальше слать бессмысленно — « 402» останавливает отправку
+            raise AiGenError(f"{note} (RoyalTechno 402)")
         if resp.status_code == 429:
             raise AiGenError("queue_full")
         if resp.status_code >= 400:
             raise AiGenError(_explain(resp))
         return resp.json()
+
+    def _limit_note(self, resp: httpx.Response) -> str:
+        """Генерацию не приняли (402/429): не кончился ли лимит подписки? Пусто — дело не в нём."""
+        if resp.status_code == 429 and _error_code(resp) in ("queue_full", "rate_limited", "concurrency_limit"):
+            return ""
+        from engine.slides import royal_plan
+
+        try:
+            st = royal_plan.parse(self.account())
+        except Exception:  # noqa: BLE001 — не узнали — обычная ошибка
+            return ""
+        return royal_plan.limit_error(st)
 
     def poll(self, job_id: str) -> dict:
         headers = {"If-None-Match": self._etags[job_id]} if job_id in self._etags else {}
@@ -358,7 +375,12 @@ def ping(api_key: str) -> str:
         acc = client.account()
     finally:
         client.close()
+    from engine.slides import royal_plan
+
     bal = acc.get("balance_usd") or _usd(int(acc.get("balance_usd_cents") or 0))
+    st = royal_plan.parse(acc)
+    if st.quota():
+        return f"ok, {royal_plan.summary(st)}, баланс {bal}"
     plans = ", ".join(p.get("name", "") for p in acc.get("plans") or [] if p.get("name"))
     return f"ok, баланс {bal}" + (f", тарифы: {plans}" if plans else "")
 

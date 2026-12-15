@@ -2095,6 +2095,32 @@ a.an-channel:hover { text-decoration: underline; }
   border-radius: 50%;
   background: var(--accent);
 }
+.royal-badge span:not(.dot) {
+  white-space: nowrap;
+}
+.royal-badge b {
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.royal-badge.lvl-low,
+.royal-badge.lvl-low b {
+  color: var(--warn);
+}
+.royal-badge.lvl-low .dot {
+  background: var(--warn);
+}
+.royal-badge.lvl-out,
+.royal-badge.lvl-out b {
+  color: var(--bad);
+}
+.royal-badge.lvl-out .dot {
+  background: var(--bad);
+}
+.royal-badge:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 .wn-backdrop {
   position: fixed;
   inset: 0;

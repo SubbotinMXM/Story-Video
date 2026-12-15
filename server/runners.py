@@ -995,11 +995,8 @@ def _publish_opts(cfg: dict, section: str = "broll") -> dict | None:
     return opts
 
 
-def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
-    """Сколько RoyalTechno может понадобиться на эти задачи (центы, по прайсу) и на что: AI-кадры стоков
-    (бюджет ролика) и обложки (варианты × цена модели; переводы надписей — по одной на язык)."""
-    from engine.publish.cover import DEFAULT_MODEL, DEFAULT_VARIANTS
-    from engine.slides.ai_gen import AI_BUDGET_DEFAULT_CENTS, entry, price_of
+def _royal_counts(cfg: dict, jobs: list) -> tuple[int, int]:
+    """Сколько роликов из задач делают AI-кадры и сколько — обложки генератором."""
 
     def section_of(j) -> str:
         if j.kind == "rewrite":
@@ -1007,7 +1004,6 @@ def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
         return "slides" if j.kind == "slides_full" else "broll" if j.kind == "broll" else ""
 
     snap = lambda j: j.params.get(SETTINGS_KEY) or cfg  # noqa: E731 — настройки на момент постановки
-    ai_cents = cover_cents = 0
     n_ai = n_cover = 0
     for j in jobs:
         c = snap(j)
@@ -1015,16 +1011,24 @@ def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
         if not sec:
             continue
         if sec == "slides" and c.get("ai_gen_enabled"):
-            ai_cents += AI_BUDGET_DEFAULT_CENTS
             n_ai += 1
         covers = (sec == "slides" and c.get("slides_publish") and c.get("slides_publish_cover", True)) or \
                  (sec == "broll" and c.get("broll_publish") and str(c.get("broll_publish_materials") or "") == "competitor")
         if covers:
-            e = entry(DEFAULT_MODEL)
-            price = price_of(e) if e else 2
-            variants = DEFAULT_VARIANTS
-            cover_cents += price * variants
             n_cover += 1
+    return n_ai, n_cover
+
+
+def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
+    """Сколько RoyalTechno может понадобиться на эти задачи (центы, по прайсу) и на что: AI-кадры стоков
+    (бюджет ролика) и обложки (варианты × цена модели; переводы надписей — по одной на язык)."""
+    from engine.publish.cover import DEFAULT_MODEL, DEFAULT_VARIANTS
+    from engine.slides.ai_gen import AI_BUDGET_DEFAULT_CENTS, entry, price_of
+
+    n_ai, n_cover = _royal_counts(cfg, jobs)
+    e = entry(DEFAULT_MODEL)
+    ai_cents = n_ai * AI_BUDGET_DEFAULT_CENTS
+    cover_cents = n_cover * (price_of(e) if e else 2) * DEFAULT_VARIANTS
     parts = []
     if n_ai:
         parts.append(f"AI-кадры до ${ai_cents / 100:.2f} (роликов: {n_ai})")
@@ -1033,9 +1037,22 @@ def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
     return ai_cents + cover_cents, parts
 
 
+def royal_images(cfg: dict, jobs: list) -> int:
+    """Сколько картинок Nano Banana могут занять эти задачи (для лимита подписки): AI-кадры — сколько влезет
+    в бюджет ролика по цене картинки, обложка — до 3 (2 варианта + 1 повтор или правка надписи)."""
+    from engine.publish.cover import DEFAULT_VARIANTS, REDO_VARIANTS
+    from engine.slides.ai_gen import AI_BUDGET_DEFAULT_CENTS, AI_IMAGE_MODEL, entry, price_of
+
+    n_ai, n_cover = _royal_counts(cfg, jobs)
+    e = entry(AI_IMAGE_MODEL)
+    per_ai = AI_BUDGET_DEFAULT_CENTS // max(1, price_of(e) if e else 2)
+    return n_ai * per_ai + n_cover * (DEFAULT_VARIANTS + REDO_VARIANTS)
+
+
 def royal_warning(cfg: dict, jobs: list) -> str:
-    """Предупреждение при запуске: денег на RoyalTechno может не хватить (или баланс не узнать).
-    Не мешает запуску: без денег AI-кадры заменятся живыми, ролик выложится без обложки (с пометкой)."""
+    """Предупреждение при запуске: лимита подписки или денег на RoyalTechno может не хватить (или не узнать).
+    Не мешает запуску: без генераций AI-кадры заменятся живыми, ролик выложится без обложки (с пометкой).
+    Есть подписка на картинки — сверяем число картинок с её остатком, деньги на них не считаем."""
     need, parts = royal_need(cfg, jobs)
     key = _s(cfg, "royaltechno_api_key")
     if not need:
@@ -1043,13 +1060,28 @@ def royal_warning(cfg: dict, jobs: list) -> str:
     if not key:
         return ("Нет ключа RoyalTechno (Настройки → AI-кадры): обложки не сгенерируются — ролики выложатся "
                 "без обложки, программа предупредит и даст ссылку на оригинал.")
-    from engine.slides.ai_gen import balance_cents
+    from engine.slides import royal_plan
 
-    bal = balance_cents(key)
-    fallback = ("Без денег AI-кадры заменятся живыми кадрами, а ролик выложится без обложки — программа "
+    fallback = ("Без генераций AI-кадры заменятся живыми кадрами, а ролик выложится без обложки — программа "
                 "предупредит и даст ссылку на оригинал.")
-    if bal is None:
-        return f"Не смог проверить баланс RoyalTechno (нет связи?). На эти ролики нужно: {', '.join(parts)}. {fallback}"
+    st = royal_plan.status(key, fresh=True)
+    if not st.ok:
+        return (f"Не смог проверить баланс и лимиты RoyalTechno (нет связи?). На эти ролики нужно: "
+                f"{', '.join(parts)}. {fallback}")
+    q = st.quota()
+    if q:
+        images = royal_images(cfg, jobs)
+        when = "на сегодня" if q.period == "day" else "до конца периода"
+        reset = f" (обновится в {q.reset_local()})" if q.reset_local() else ""
+        if q.remaining <= 0:
+            return (f"Лимит подписки RoyalTechno исчерпан: {q.used} из {q.limit} {when}{reset}. Сверх лимита "
+                    f"генерации идут с баланса (${st.balance_cents / 100:.2f}). {fallback}")
+        if images > q.remaining:
+            return (f"По подписке RoyalTechno осталось {q.remaining} из {q.limit} картинок {when}{reset}, а эти "
+                    f"ролики могут занять до {images}. Когда лимит кончится, генерации пойдут с баланса "
+                    f"(${st.balance_cents / 100:.2f}). {fallback}")
+        return ""
+    bal = st.balance_cents
     if bal < need:
         return (f"На балансе RoyalTechno ${bal / 100:.2f}, а на эти ролики может понадобиться ~${need / 100:.2f} "
                 f"({', '.join(parts)}). Пополни баланс. {fallback}")

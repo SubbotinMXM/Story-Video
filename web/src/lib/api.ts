@@ -219,6 +219,29 @@ export type TokenUsage = { calls: number; in: number; cached: number; out: numbe
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
+/** Подписка RoyalTechno: остаток генераций картинок (на сегодня / на период). */
+export type RoyalQuota = {
+  kind: string;
+  label: string;
+  period: "day" | "month";
+  limit: number;
+  used: number;
+  remaining: number;
+  level: "ok" | "low" | "out";
+  reset_local: string;
+  plan?: string;
+  days_left?: number | null;
+};
+export type RoyalStatus = {
+  ok: boolean;
+  error: string;
+  balance_cents?: number;
+  level: "none" | "ok" | "low" | "out" | "error";
+  image: RoyalQuota | null;
+  text: string;
+  warnings: string[];
+};
+
 /** Обновление программы (git pull + перезапуск). */
 export type UpdateStatus = {
   ok: boolean;
@@ -434,6 +457,7 @@ export const api = {
   netStatus: () => request<NetStatus>("GET", "/api/net"),
   netCheck: () => request<NetStatus>("POST", "/api/net/check"),
   updateStatus: () => request<UpdateStatus>("GET", "/api/update"),
+  royal: (fresh = false) => request<RoyalStatus>("GET", fresh ? "/api/royal?fresh=1" : "/api/royal"),
   updateCheck: () => request<UpdateStatus>("POST", "/api/update/check"),
   updateApply: (when: "now" | "idle") => request<UpdateStatus & { started: boolean }>("POST", "/api/update/apply", { when }),
   updateCancel: () => request<UpdateStatus>("POST", "/api/update/cancel"),
