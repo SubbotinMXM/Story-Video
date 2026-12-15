@@ -155,5 +155,22 @@ class BusyProfileTest(unittest.TestCase):
         self.assertEqual(s.cdp_url, "ws://x")
         self.assertEqual([c.rsplit("/", 1)[-1] for c in calls], ["start", "stop", "start"], "освободил и открыл заново")
 
+    def test_left_open_profile_not_busy_after_work(self) -> None:
+        """Профиль был открыт тобой — после работы его не закрываем, но и отметку «занят этим процессом» не держим:
+        иначе другой процесс (скрипт, вторая копия) не откроет его до перезапуска программы."""
+        import httpx
+
+        from engine.publish import adspower
+
+        def h(req):
+            return httpx.Response(200, json={"code": 0, "data": {"ws": {"puppeteer": "ws://x"}}})
+
+        with mock.patch.object(adspower, "MIN_INTERVAL", 0), mock.patch.dict("os.environ", {"STORY_VIDEO_NO_GUARD": "1"}):
+            with adspower.AdsPower("k", transport=httpx.MockTransport(h)) as ap:
+                ap.start("k9")
+                with mock.patch("os.getpid", return_value=1):  # «другой процесс» видит, что профиль занят
+                    self.assertTrue(adspower._claimed_by_other("k9"))
+            self.assertFalse(adspower._lock_file("k9").exists(), "отметка снята, хоть профиль и не закрывали")
+
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,11 @@ class AdsPower:
 
     def close(self) -> None:
         self._end_guards()
+        # профиль, который мы открыли, но не закрыли (он был открыт тобой — его не трогаем), после работы не наш:
+        # 15.12 аналитика в 06:05 так оставила отметку «занят» на весь день, и другие процессы не могли его открыть
+        for pid in list(getattr(self, "_claimed", ())):
+            _release(pid)
+        self._claimed = set()
         self._http.close()
 
     def _end_guards(self) -> None:
@@ -202,6 +207,7 @@ class AdsPower:
         self._guard(profile_id)
         session = self._start_retrying(profile_id, headless=headless)
         _claim(profile_id)
+        self._claimed = getattr(self, "_claimed", set()) | {profile_id}
         self._watch(profile_id)
         return session
 
@@ -269,6 +275,7 @@ class AdsPower:
         self._guard(profile_id)
         self._call("POST", "/api/v2/browser-profile/stop", body={"profile_id": profile_id})
         _release(profile_id)
+        getattr(self, "_claimed", set()).discard(profile_id)
 
     def is_open(self, profile_id: str) -> bool:
         data = self._call("GET", "/api/v1/browser/active", params={"user_id": profile_id})
