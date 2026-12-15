@@ -763,6 +763,10 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
     try:
         res = cv.make_cover(settings, folder / COVER_DIR, reference=image, language=lang, story=story, title=title,
                             cancel=cancel, progress=progress)
+    except cv.TextOnFace as exc:
+        # надпись на лице во всех вариантах и после правки: ставить нельзя, автоповтор — снова платные картинки
+        raise ValueError(f"обложка: {exc}. Сам не повторяю (каждый повтор — новые платные картинки). Варианты в "
+                         f"папке «{folder / COVER_DIR}»; поставь обложку сам или нажми «Продолжить»") from None
     except cv.UnsafeOnly as exc:
         # картинки уже оплачены и все забракованы — автоповтор только жёг бы деньги (11 повторов 13.12):
         # ValueError очередь сама не повторяет, «Продолжить» запустит заново по решению человека

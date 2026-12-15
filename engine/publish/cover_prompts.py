@@ -327,7 +327,10 @@ READ_FIRST_RU = (
     'на строки — повтори так же;\n'
     '- background: что на фоне сейчас и 3–5 конкретных изменений (их же — в background_changes);\n'
     '- color: цветокоррекция и гамма — повтори как есть;\n'
-    '- text: надписи образца и наши — тот же смысл и та же сила, другими словами.'
+    '- text: надписи образца и наши — тот же смысл и та же сила, другими словами. Надпись НИКОГДА не заходит '
+    'на лицо ни одного человека (лоб, глаза, нос, рот, подбородок): укажи в промпте, в какой части кадра она '
+    'стоит и что лицо свободно; наша строка длиннее, чем у образца, — шрифт меньше или перенос на строку, но '
+    'не на лицо.'
 )
 
 
@@ -473,7 +476,17 @@ THUMB_RULES_EN = ("Thumbnail rules: one dominant subject, large, clearly lit and
                   "(rim light, contrast) — never sunk in darkness, while the overall color grading stays as in the reference; the strongest contrast and brightest "
                   "light sit on the main subject and the main text; the text is short, huge and readable at small "
                   "feed size; at most one extra attention accent (a red circle, an arrow, a zoomed detail) — no "
-                  "clutter, no extra icons or arrows; strong, expressive emotion on faces.")
+                  "clutter, no extra icons or arrows; strong, expressive emotion on faces. Text NEVER overlaps "
+                  "any face — no letter may touch a forehead, eye, nose, mouth or chin; if a headline line is "
+                  "longer than in the reference, make it smaller or break it into more lines instead of letting "
+                  "it run onto a face.")
+
+# правка готового варианта: надпись наехала на лицо — двигаем/уменьшаем только её
+TEXT_OFF_FACE_EN = ("Edit this exact thumbnail. Keep the picture itself unchanged: the same people, faces, poses, "
+                    "background, colors, lighting and the same font style and colors of the lettering. Change ONLY "
+                    "the size and position of the headline so that no letter overlaps any face (forehead, eyes, "
+                    "nose, mouth, chin): make the lines smaller and/or break them into more lines and place them on "
+                    "the free area beside the person. Text, spelled exactly, line by line: {text}. Add nothing else.")
 
 # прежние стандартные тексты (sha1, первые 12 знаков): неизменённая копия такого текста в настройках —
 # не «свой промпт», а старая версия стандартного; берём текущий стандартный

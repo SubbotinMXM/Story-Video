@@ -1287,6 +1287,128 @@ class CoverTextCheckTest(unittest.TestCase):
         self.assertFalse(any("ошибка" in n for n in res.notes))
 
 
+class TextOnFaceTest(unittest.TestCase):
+    """Надпись не должна заходить на лицо никогда (14.12: «ВРАЧ ВЫТАЩИЛ» легло на лицо героини)."""
+
+    EXP = ["ВРАЧ ВЫТАЩИЛ", "ВО ВТОРОЙ РАЗ"]
+
+    def setUp(self) -> None:
+        from engine.publish import ocr
+        from engine.slides import faces
+
+        self.ocr, self.faces = ocr, faces
+        self.tmp = Path(tempfile.mkdtemp())
+        self.img = self.tmp / "в.png"
+        self.img.write_bytes(png_bytes(1376, 768, noise=False))
+        self.made: list[str] = []
+
+    def found(self, text_right: float):
+        """Лицо как на той обложке (x 0,62–0,81), строка — от левого края до text_right."""
+        lines = [self.ocr.Line("ВРАЧ ВЫТАЩИЛ", (0.013, 0.451, text_right - 0.013, 0.143)),
+                 self.ocr.Line("во второй раз", (0.01, 0.602, 0.3, 0.198))]
+        return (mock.patch.object(self.ocr, "read", lambda image, language: lines),
+                mock.patch.object(self.faces, "face_boxes", lambda path: [(857, 117, 253, 349)]))
+
+    def test_real_case_overlap_found_touch_ignored(self) -> None:
+        a, b = self.found(0.701)
+        with a, b:
+            self.assertEqual(cv.text_on_face(self.img, "ru"), "ВРАЧ ВЫТАЩИЛ")
+        a, b = self.found(0.625)
+        with a, b:
+            self.assertEqual(cv.text_on_face(self.img, "ru"), "", "касание краем рамки — не на лице")
+
+    def test_line_just_under_chin_is_not_on_face(self) -> None:
+        """Исправленная обложка 15.12: «во второй раз» под подбородком — рамки пересекаются на 5% высоты лица."""
+        lines = [self.ocr.Line("во второй раз", (0.01, 0.602, 0.657, 0.200))]
+        with mock.patch.object(self.ocr, "read", lambda image, language: lines), \
+                mock.patch.object(self.faces, "face_boxes", lambda path: [(857, 115, 250, 356)]):
+            self.assertEqual(cv.text_on_face(self.img, "ru"), "")
+
+    def test_no_ocr_or_no_faces_is_not_a_hit(self) -> None:
+        with mock.patch.object(self.ocr, "read", lambda image, language: None):
+            self.assertEqual(cv.text_on_face(self.img, "ru"), "")
+        a, _b = self.found(0.701)
+        with a, mock.patch.object(self.faces, "face_boxes", lambda path: []):
+            self.assertEqual(cv.text_on_face(self.img, "ru"), "")
+
+    def run_cover(self, hits, *, fix_hit: bool = False, picks=None):
+        cs = cv.CoverSettings(api_key="k", variants=2, llm=("k", "u", "m"))
+
+        def gen(cs, prompt, refs, work, tag, count, **kw):
+            out = []
+            for n in range(1, count + 1):
+                p = work / f"{tag}_{n}.png"
+                p.write_bytes(png_bytes(640, 360, noise=False))
+                out.append(p)
+                self.made.append(p.name)
+            return out
+
+        def on_face(v, language=""):
+            if v.name == "обложка.jpg":
+                return "ВРАЧ ВЫТАЩИЛ" if fix_hit else ""
+            if v.name.startswith("вариант_надпись"):
+                return "ВРАЧ ВЫТАЩИЛ" if fix_hit else ""
+            return "ВРАЧ ВЫТАЩИЛ" if v.name in hits else ""
+
+        picked: list[list[str]] = []
+
+        def pick(llm, ref, variants, *a, **k):
+            picked.append([v.name for v in variants])
+            return 0, True, "ок"
+
+        with mock.patch.object(cv, "generate", gen), mock.patch.object(cv, "text_on_face", on_face), \
+                mock.patch.object(cv, "pick_best", picks or pick), mock.patch.object(cv, "_ask_image", lambda *a, **k: {}), \
+                mock.patch.object(cv, "analyze_full", lambda llm, ref, lang, **k: {
+                    "prompt": "P" * 100, "text": self.EXP, "original_text": ["X"], "people": []}):
+            res = cv.make_cover(cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        return res, picked
+
+    def test_variant_with_text_on_face_never_picked(self) -> None:
+        res, picked = self.run_cover({"вариант1_1.png"})
+        self.assertEqual(picked[0], ["вариант1_2.png"])
+        self.assertEqual(len(self.made), 2, "второй вариант чистый — лишних картинок нет")
+        self.assertTrue(res.acceptable)
+
+    def test_all_on_face_one_edit_of_best(self) -> None:
+        res, _picked = self.run_cover({"вариант1_1.png", "вариант1_2.png"})
+        self.assertEqual(self.made, ["вариант1_1.png", "вариант1_2.png", "вариант_надпись_1.png"],
+                         "третья картинка — правка надписи, повторного разбора нет: всего 3")
+        self.assertTrue(res.acceptable)
+        self.assertTrue(any("переставлена" in n for n in res.notes))
+        self.assertEqual(json.loads((self.tmp / cv.INFO_FILE).read_text(encoding="utf-8"))["chosen"],
+                         "вариант_надпись_1.png")
+
+    def test_edit_fails_no_cover_at_all(self) -> None:
+        with self.assertRaises(cv.TextOnFace):
+            self.run_cover({"вариант1_1.png", "вариант1_2.png"}, fix_hit=True)
+        self.assertEqual(len(self.made), 3, "не больше 3 картинок")
+        self.assertFalse((self.tmp / "обложка.jpg").exists(), "обложку с надписью на лице не сохраняем")
+
+    def test_weak_redo_never_takes_text_on_face(self) -> None:
+        answers = iter([(0, False, "слабее"), (0, False, "слабее"), (0, True, "один вариант")])
+        res, _ = self.run_cover({"вариант1_1_2.png"}, picks=lambda *a, **k: next(answers))
+        self.assertLessEqual(len(self.made), 3)
+        self.assertTrue(res.path.is_file())
+
+    def test_rules_in_prompts(self) -> None:
+        from engine.publish import cover_prompts as cp_
+
+        self.assertIn("NEVER overlaps", cp_.THUMB_RULES_EN)
+        self.assertIn("НИКОГДА не заходит", cp_.READ_FIRST_RU)
+
+    def test_runner_does_not_auto_retry(self) -> None:
+        from server import runners
+
+        folder = self.tmp / "ролик"
+        folder.mkdir()
+        with mock.patch.object(cv, "youtube_original", lambda url: ("t", png_bytes(800, 450, noise=False), "ru")), \
+                mock.patch.object(cv, "make_cover", side_effect=cv.TextOnFace("надпись на лице")):
+            with self.assertRaises(ValueError) as ctx:
+                runners._fix_cover(None, {"folder": str(folder), "source_url": "https://youtu.be/x"}, None,
+                                   lambda p, m: None)
+        self.assertIn("Сам не повторяю", str(ctx.exception))
+
+
 class RedrawRuleTest(unittest.TestCase):
     """Обложка — перерисованный оригинал: откровенность и сексуальность образца не смягчать (22.11)."""
 
