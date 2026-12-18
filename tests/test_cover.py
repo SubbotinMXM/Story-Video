@@ -176,6 +176,19 @@ class CoverGenerateTest(unittest.TestCase):
         self.assertEqual([(i["prompt"], i.get("reference_image_urls")) for i in sent],
                          [("prompt", [donor, face])] * 2 + [(f"{NO_DONOR_IMAGE_EN}\n\nprompt", [face])] * 2)
 
+    def test_filter_against_donor_image_stays_clickbait(self) -> None:
+        """Фильтр отклоняет только вариант с образцом донора — не спокойный, а тот же цепляющий без него и без детей."""
+        from engine.publish.cover_prompts import NO_DONOR_IMAGE_EN
+
+        donor, face = "data:image/jpeg;base64,DONOR", "data:image/jpeg;base64,FACE"
+        patch, sent = self._filtered(lambda inp: donor in (inp.get("reference_image_urls") or []))
+        with patch:
+            got = cv.generate(self.cs, "prompt", [donor, face], self.tmp, "вариант1", 2,
+                              calm=lambda: self.fail("без образца получилось — спокойный не нужен"))
+        self.assertEqual(len(got), 2)
+        self.assertEqual([(i["prompt"], i.get("reference_image_urls")) for i in sent],
+                         [("prompt", [donor, face])] * 3 + [(f"{NO_DONOR_IMAGE_EN}\n\nprompt", [face])] * 2)
+
     def test_filter_refusing_everything_stops(self) -> None:
         patch, sent = self._filtered()
         with patch, self.assertRaises(cv.NothingMade) as caught:
@@ -208,15 +221,17 @@ class CoverGenerateTest(unittest.TestCase):
             paid = len(sent)
             cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
         n, f = self.cs.variants, cv.FILTER_TRIES  # отказы фильтра добираются до FILTER_TRIES (они бесплатные)
-        full, calm = sent[:f], sent[f:f + n]
+        # с образцом — f отказов; затем та же цепляющая без образца (тоже отказ) — и только потом спокойный
+        full, bare, calm = sent[:f], sent[f:f + n], sent[f + n:f + 2 * n]
         self.assertTrue(all("deep cleavage" in i["prompt"] and i["reference_image_urls"] for i in full))
+        self.assertTrue(all("deep cleavage" in i["prompt"] and "reference_image_urls" not in i for i in bare))
         for i in calm:
             self.assertIn('"НУ И СУКА" / "ОН ЕЁ БРОСИЛ"', i["prompt"])
             self.assertNotIn("deep cleavage", i["prompt"])
             self.assertNotIn("reference_image_urls", i)
-        self.assertEqual((paid, picked[0], res.acceptable), (f + n, True, True))
+        self.assertEqual((paid, picked[0], res.acceptable), (f + 2 * n, True, True))
         self.assertTrue(any("спокойном" in n for n in res.notes), res.notes)
-        self.assertEqual(len(sent), 2 * f + n, "повтор: снова три настроенных, готовый спокойный второй раз не заказываем")
+        self.assertEqual(len(sent), 2 * (f + n) + n, "повтор: снова три настроенных, готовый спокойный второй раз не заказываем")
 
     def test_no_money_is_not_retried(self) -> None:
         calls = []

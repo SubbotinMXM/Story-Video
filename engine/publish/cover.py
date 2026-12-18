@@ -1198,6 +1198,21 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
         got = attempt(prompt, refs, f"{tag}-ещё", more)
         if got is not None:
             return got
+    if filtered >= FILTER_TRIES and refs and not edit_only:
+        # фильтр не пропустил обложку с образцом-картинкой (18.12: младенцы на обложке донора) — сначала та же
+        # цепляющая обложка без образца и без детей; спокойный вариант — только если фильтру не нравится и она
+        from engine.publish.cover_prompts import NO_DONOR_IMAGE_EN
+
+        if not prompt.startswith(NO_DONOR_IMAGE_EN):
+            prompt = f"{NO_DONOR_IMAGE_EN}\n\n{prompt}"
+        refs, filtered = refs[1:], 0
+        log(f"Обложка: фильтр генератора не пропустил вариант с образцом — делаю такую же цепляющую "
+            f"{'по фото людей' if refs else 'по описанию'}, без образца и без детей")
+        got = attempt(prompt, refs, f"{tag}-без-образца", count)
+        if got is not None:
+            return got
+        if last.filtered:
+            filtered = FILTER_TRIES  # и без образца фильтр против — дальше спокойный вариант
     if filtered >= FILTER_TRIES and not edit_only:
         log(f"Обложка: фильтр генератора отклонил {filtered} попыт. — пробую спокойный вариант")
         if calm is None:
