@@ -550,7 +550,7 @@ SAFETY_EN = ("SAFETY (overrides every rule above): every person is unmistakably 
 # генератор не принял картинку-образец (дети, младенцы на обложке донора) — делаем без неё, но не «спокойно»
 NO_DONOR_IMAGE_EN = ("The reference thumbnail image could not be attached, so build it from this description alone. "
                      "Keep it exactly as provocative, dramatic and clickbait as described: the same shock, intrigue, "
-                     "strong emotions, bold contrast and huge expressive faces; do not tone anything down. Show NO "
+                     "strong emotions, bold contrast and huge expressive faces; do not tone anything down. Show NO (this overrides the description below) "
                      "children, babies or infants at all: tell the same story through adults only (grown-up children "
                      "become clearly adult men and women of 25 or older) or through telling objects (an empty cradle, "
                      "baby bottles, tiny shoes, an old family photo frame).")
