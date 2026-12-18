@@ -147,3 +147,40 @@ class StatusTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FloorWaitsForLimitTest(unittest.TestCase):
+    """Мало кадров при исчерпанном дневном лимите картинок — ждём сброса (retry_at), а не тратим попытки."""
+
+    def _req(self, model: str = "nano-banana-2.1"):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(ai=ai_gen.AiConfig(api_key="k", image_model=model))
+
+    def _status(self, remaining: int, reset: str = "2099-01-01T22:00:00Z"):
+        st = rp.PlanStatus(ok=True)
+        st.quotas = [rp.Quota("nano_banana", "Nano Banana", "day", 500, 500 - remaining, remaining, reset)]
+        return st
+
+    def test_exhausted_limit_waits_until_reset(self) -> None:
+        from datetime import datetime
+
+        from engine.slides import media_pipeline as mp
+
+        with mock.patch.object(rp, "status", lambda *a, **k: self._status(0)):
+            with self.assertRaises(mp.MediaWait) as caught:
+                mp._wait_for_ai_limit(self._req(), mp.MediaError("Разных кадров в ролике 51 — нужно не меньше 80."))
+        reset = datetime.fromisoformat("2099-01-01T22:00:00+00:00").timestamp()
+        self.assertEqual(caught.exception.retry_at, reset + mp.LIMIT_RESET_PAD_SEC)
+        self.assertIn("Разных кадров", str(caught.exception))
+
+    def test_limit_left_or_no_ai_keeps_usual_error(self) -> None:
+        from engine.slides import media_pipeline as mp
+
+        err = mp.MediaError("мало кадров")
+        with mock.patch.object(rp, "status", lambda *a, **k: self._status(5)):
+            self.assertIsNone(mp._wait_for_ai_limit(self._req(), err))
+        with mock.patch.object(rp, "status", lambda *a, **k: self.fail("AI выключен — лимит не спрашиваем")):
+            self.assertIsNone(mp._wait_for_ai_limit(self._req(model=""), err))
+        with mock.patch.object(rp, "status", lambda *a, **k: self._status(0, "2000-01-01T00:00:00Z")):
+            self.assertIsNone(mp._wait_for_ai_limit(self._req(), err))

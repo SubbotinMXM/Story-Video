@@ -87,6 +87,41 @@ class MediaError(RuntimeError):
     pass
 
 
+class MediaWait(MediaError):
+    """Кадров мало, а дневной лимит AI-картинок исчерпан: ждём его обновления (retry_at), попытки не тратим."""
+
+    def __init__(self, message: str, retry_at: float) -> None:
+        super().__init__(message)
+        self.retry_at = retry_at
+
+
+LIMIT_RESET_PAD_SEC = 10 * 60  # после обновления лимита — с запасом: часы сервиса и наши могут разойтись
+
+
+def _wait_for_ai_limit(req: "MediaRequest", exc: MediaError) -> None:
+    """Мало кадров при исчерпанном лимите подписки RoyalTechno — до сброса лимита ролик ждёт (повтор в очереди
+    по расписанию, без счёта попыток: иначе за ~16 ч попытки кончались бы раньше, чем лимит обновится)."""
+    if req.ai is None or not (req.ai.api_key or "").strip() or not req.ai.image_model:
+        return
+    from datetime import datetime
+
+    from engine.slides import royal_plan
+
+    st = royal_plan.status(req.ai.api_key, fresh=True)
+    q = st.quota()
+    if not st.ok or q is None or q.remaining > 0:
+        return
+    try:
+        at = datetime.fromisoformat(q.reset_at.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return
+    if at <= time.time():
+        return
+    raise MediaWait(f"{exc} Лимит AI-картинок RoyalTechno на сегодня исчерпан ({q.used} из {q.limit}) — "
+                    f"подбор кадров повторю сам, когда лимит обновится (в {q.reset_local()})",
+                    at + LIMIT_RESET_PAD_SEC) from exc
+
+
 def run_media_stage(
     req: MediaRequest,
     *,
@@ -101,7 +136,11 @@ def run_media_stage(
         # последняя страховка для любого режима: мало разных кадров — ролик не собираем и не выкладываем
         from engine.slides.pool_floor import check_timeline
 
-        check_timeline(req.run_dir)
+        try:
+            check_timeline(req.run_dir)
+        except MediaError as exc:
+            _wait_for_ai_limit(req, exc)
+            raise
         return done
     finally:
         release_clip()  # модель CLIP не держим в памяти между роликами
