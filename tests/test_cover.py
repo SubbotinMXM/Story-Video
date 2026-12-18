@@ -222,16 +222,17 @@ class CoverGenerateTest(unittest.TestCase):
             cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
         n, f = self.cs.variants, cv.FILTER_TRIES  # отказы фильтра добираются до FILTER_TRIES (они бесплатные)
         # с образцом — f отказов; затем та же цепляющая без образца (тоже отказ) — и только потом спокойный
-        full, bare, calm = sent[:f], sent[f:f + n], sent[f + n:f + 2 * n]
+        b = max(n, f)  # без образца — тоже до FILTER_TRIES попыток
+        full, bare, calm = sent[:f], sent[f:f + b], sent[f + b:f + b + n]
         self.assertTrue(all("deep cleavage" in i["prompt"] and i["reference_image_urls"] for i in full))
         self.assertTrue(all("deep cleavage" in i["prompt"] and "reference_image_urls" not in i for i in bare))
         for i in calm:
             self.assertIn('"НУ И СУКА" / "ОН ЕЁ БРОСИЛ"', i["prompt"])
             self.assertNotIn("deep cleavage", i["prompt"])
             self.assertNotIn("reference_image_urls", i)
-        self.assertEqual((paid, picked[0], res.acceptable), (f + 2 * n, True, True))
+        self.assertEqual((paid, picked[0], res.acceptable), (f + b + n, True, True))
         self.assertTrue(any("спокойном" in n for n in res.notes), res.notes)
-        self.assertEqual(len(sent), 2 * (f + n) + n, "повтор: снова три настроенных, готовый спокойный второй раз не заказываем")
+        self.assertEqual(len(sent), 2 * (f + b) + n, "повтор: снова три настроенных, готовый спокойный второй раз не заказываем")
 
     def test_no_money_is_not_retried(self) -> None:
         calls = []

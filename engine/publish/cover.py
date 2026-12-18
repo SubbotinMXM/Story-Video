@@ -1211,6 +1211,11 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
         got = attempt(prompt, refs, f"{tag}-без-образца", count)
         if got is not None:
             return got
+        if filtered < FILTER_TRIES:
+            # фильтр капризен: и без образца даём столько же попыток, сколько настроенному (до FILTER_TRIES)
+            got = attempt(prompt, refs, f"{tag}-без-образца-ещё", FILTER_TRIES - filtered)
+            if got is not None:
+                return got
         if last.filtered:
             filtered = FILTER_TRIES  # и без образца фильтр против — дальше спокойный вариант
     if filtered >= FILTER_TRIES and not edit_only:
