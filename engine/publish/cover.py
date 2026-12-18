@@ -1177,8 +1177,20 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
     got = attempt(prompt, refs, tag, count)
     if got is not None:
         return got
-    if last is not None and _image_refused(last.reason) and not edit_only:
-        filtered = max(filtered, FILTER_TRIES)  # те же картинки не пройдут — повтор как есть бесполезен
+    while last is not None and _image_refused(last.reason) and refs and not edit_only:
+        # генератор не принял картинку-образец (18.12: дети на обложке донора) — та же не пройдёт. Это не отказ
+        # промпта: обложка остаётся такой же цепляющей, только без образца-картинки (он первый) и без детей
+        from engine.publish.cover_prompts import NO_DONOR_IMAGE_EN
+
+        filtered -= last.filtered  # отказ картинки — не отказ промпта: к спокойному варианту не ведёт
+        refs = refs[1:]
+        if not prompt.startswith(NO_DONOR_IMAGE_EN):
+            prompt = f"{NO_DONOR_IMAGE_EN}\n\n{prompt}"
+        log(f"Обложка: генератор не принял картинку-образец — делаю такую же цепляющую "
+            f"{'по фото людей' if refs else 'по описанию'}, без образца и без детей")
+        got = attempt(prompt, refs, f"{tag}-без-образца{len(refs)}", count)
+        if got is not None:
+            return got
     if filtered < FILTER_TRIES or edit_only:
         # фильтр отклонил меньше трёх — добираем до трёх тем же промптом; другой сбой — ещё столько же
         more = FILTER_TRIES - filtered if filtered and not edit_only else count
@@ -1194,8 +1206,6 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
             text, images = f"{SAFE_RETRY_EN}\n\n{prompt}", refs
         else:
             text, images = calm()
-        if calm is None and _image_refused(last.reason):
-            images = images[1:]  # без своей функции — хотя бы без первой картинки (образец донора)
         got = attempt(text, images, f"{tag}{CALM_TAG}", count)
         if got is not None:
             return got

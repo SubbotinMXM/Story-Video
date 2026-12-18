@@ -160,19 +160,21 @@ class CoverGenerateTest(unittest.TestCase):
             self.assertEqual([i["prompt"] for i in sent], ["prompt"] * as_set + ["calm"] * count, count)
             self.assertTrue(all(cv.CALM_TAG in v.stem for v in got))
 
-    def test_refused_donor_image_drops_it_without_same_retries(self) -> None:
+    def test_refused_donor_image_stays_clickbait_without_it(self) -> None:
         """18.12: провайдер не принял образец донора (дети) — та же картинка не пройдёт: без повторов «как есть»
-        сразу спокойный вариант, а если и он с образцом — только с фото людей."""
+        и без спокойного варианта — тот же цепляющий промпт без образца и без детей, с фото людей."""
+        from engine.publish.cover_prompts import NO_DONOR_IMAGE_EN
+
         donor, face = "data:image/jpeg;base64,DONOR", "data:image/jpeg;base64,FACE"
         msg = ("The provider refused the input image at upload. The same file will be refused again — "
                "use a different image, or re-encode it as JPEG/PNG and retry.")
         patch, sent = self._filtered(lambda inp: donor in (inp.get("reference_image_urls") or []), msg)
         with patch, mock.patch.object(cv, "TEMP_RETRY_PAUSE", 0):
             got = cv.generate(self.cs, "prompt", [donor, face], self.tmp, "вариант1", 2,
-                              calm=lambda: ("calm", [donor, face]))
+                              calm=lambda: self.fail("отказ картинки — не повод для спокойного варианта"))
         self.assertEqual(len(got), 2)
         self.assertEqual([(i["prompt"], i.get("reference_image_urls")) for i in sent],
-                         [("prompt", [donor, face])] * 2 + [("calm", [donor, face])] * 2 + [("calm", [face])] * 2)
+                         [("prompt", [donor, face])] * 2 + [(f"{NO_DONOR_IMAGE_EN}\n\nprompt", [face])] * 2)
 
     def test_filter_refusing_everything_stops(self) -> None:
         patch, sent = self._filtered()

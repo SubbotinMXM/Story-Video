@@ -547,6 +547,13 @@ GENERATE_GUARD = ("Match the reference's level of skin exposure and the sex appe
 # граница, которую не переступает ни один промпт (свой тоже): дописывается генератору всегда
 SAFETY_EN = ("SAFETY (overrides every rule above): every person is unmistakably an adult — clearly 25 or older in "
              "face and body, never childlike or teenage-looking; no nudity, no bare or exposed breasts.")
+# генератор не принял картинку-образец (дети, младенцы на обложке донора) — делаем без неё, но не «спокойно»
+NO_DONOR_IMAGE_EN = ("The reference thumbnail image could not be attached, so build it from this description alone. "
+                     "Keep it exactly as provocative, dramatic and clickbait as described: the same shock, intrigue, "
+                     "strong emotions, bold contrast and huge expressive faces; do not tone anything down. Show NO "
+                     "children, babies or infants at all: tell the same story through adults only (grown-up children "
+                     "become clearly adult men and women of 25 or older) or through telling objects (an empty cradle, "
+                     "baby bottles, tiny shoes, an old family photo frame).")
 # генератор отклонил варианты по правилам содержимого — следующие попытки просим уложиться в них, а не слать то же
 SAFE_RETRY_EN = ("The previous attempts were rejected by the image service's content rules, so comply strictly "
                  "(overrides every other rule below): every person is clearly an adult of 25 or older, dressed in "
