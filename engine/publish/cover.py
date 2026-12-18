@@ -51,6 +51,9 @@ REDO_VARIANTS = 1  # первый заход слабее образца — е�
 FILTER_TRIES = 3  # спокойный вариант обложки — только после стольких отказов фильтра генератора
 CALM_TAG = "-спокойно"
 _FILTER_WORDS = ("content filter", "content policy", "moderat", "safety")
+# провайдер не принял картинку-образец при загрузке (18.12: дети и младенцы на обложке донора) — та же картинка
+# не пройдёт и при повторе: это отказ фильтра, сразу спокойный вариант (без картинки донора, если есть фото людей)
+_IMAGE_REFUSED = ("refused the input image",)
 MAX_ROUNDS = 1  # один круг: из готовых вариантов берём лучший, второй круг не генерируем (деньги)
 WAIT_SEC = 15 * 60
 POLL_SEC = 5.0
@@ -1136,9 +1139,15 @@ TEMP_RETRIES = 2
 TEMP_RETRY_PAUSE = 10.0
 
 
+def _image_refused(msg: str) -> bool:
+    return any(w in msg.lower() for w in _IMAGE_REFUSED)
+
+
 def _temporary(err: dict, msg: str) -> bool:
     from engine.slides.ai_gen import _UPSTREAM_CODES
 
+    if _image_refused(msg):
+        return False  # «retry» в тексте отказа — не про нас: та же картинка не пройдёт
     return err.get("code") in _UPSTREAM_CODES or "temporar" in msg.lower() or "retry" in msg.lower()
 
 
@@ -1168,6 +1177,8 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
     got = attempt(prompt, refs, tag, count)
     if got is not None:
         return got
+    if last is not None and _image_refused(last.reason) and not edit_only:
+        filtered = max(filtered, FILTER_TRIES)  # те же картинки не пройдут — повтор как есть бесполезен
     if filtered < FILTER_TRIES or edit_only:
         # фильтр отклонил меньше трёх — добираем до трёх тем же промптом; другой сбой — ещё столько же
         more = FILTER_TRIES - filtered if filtered and not edit_only else count
@@ -1183,9 +1194,18 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
             text, images = f"{SAFE_RETRY_EN}\n\n{prompt}", refs
         else:
             text, images = calm()
+        if calm is None and _image_refused(last.reason):
+            images = images[1:]  # без своей функции — хотя бы без первой картинки (образец донора)
         got = attempt(text, images, f"{tag}{CALM_TAG}", count)
         if got is not None:
             return got
+        if images and _image_refused(last.reason):
+            # и спокойный не принят из-за картинки: образец донора (он первый, если ушёл) убираем, иначе — все
+            rest = images[1:] if refs and images[0] == refs[0] else []
+            log(f"Обложка: генератор не принимает картинку-образец — пробую {'только с фото людей' if rest else 'по описанию'}")
+            got = attempt(text, rest, f"{tag}{CALM_TAG}-без-образца", count)
+            if got is not None:
+                return got
     raise NothingMade(f"генератор не сделал ни одной обложки за {tries} попыток: {last.reason}",
                       tries=tries, reason=last.reason, filtered=filtered)
 
@@ -1382,7 +1402,7 @@ def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: 
             message = f"генератор не сделал ни одной обложки: {reason}"
             if refused:
                 raise CoverError(message)
-            filtered = sum(any(w in e.lower() for w in _FILTER_WORDS) for e in errors)
+            filtered = sum(any(w in e.lower() for w in _FILTER_WORDS) or _image_refused(e) for e in errors)
             raise NothingMade(message, tries=count, reason=reason, filtered=filtered)
         return sorted(out)
     finally:

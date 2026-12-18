@@ -132,7 +132,7 @@ class CoverGenerateTest(unittest.TestCase):
         self.assertEqual(len(cv.generate(self.cs, "prompt", [], self.tmp, "вариант1", 3)), 1)
         self.assertEqual(len(self.fake.submitted), 3)
 
-    def _filtered(self, reject=lambda inp: True):
+    def _filtered(self, reject=lambda inp: True, message="Your request was rejected by the content filter."):
         """Генератор с фильтром содержимого: reject(вход) — какие задачи отклонить. → (подмена, отправленное)."""
         sent: list[dict] = []
         image = self.fake.image
@@ -145,8 +145,7 @@ class CoverGenerateTest(unittest.TestCase):
                 return httpx.Response(200, content=image)
             jid = request.url.path.rsplit("/", 1)[-1]
             if reject(sent[int(jid[3:]) - 1]):
-                return httpx.Response(200, json={"id": jid, "status": "failed", "error": {
-                    "message": "Your request was rejected by the content filter."}})
+                return httpx.Response(200, json={"id": jid, "status": "failed", "error": {"message": message}})
             return httpx.Response(200, json={"id": jid, "status": "succeeded",
                                              "output": {"type": "image", "url": f"https://cdn.x/{jid}.png"}})
 
@@ -160,6 +159,20 @@ class CoverGenerateTest(unittest.TestCase):
                 got = cv.generate(self.cs, "prompt", [], tmp, "вариант1", count, calm=lambda: ("calm", []))
             self.assertEqual([i["prompt"] for i in sent], ["prompt"] * as_set + ["calm"] * count, count)
             self.assertTrue(all(cv.CALM_TAG in v.stem for v in got))
+
+    def test_refused_donor_image_drops_it_without_same_retries(self) -> None:
+        """18.12: провайдер не принял образец донора (дети) — та же картинка не пройдёт: без повторов «как есть»
+        сразу спокойный вариант, а если и он с образцом — только с фото людей."""
+        donor, face = "data:image/jpeg;base64,DONOR", "data:image/jpeg;base64,FACE"
+        msg = ("The provider refused the input image at upload. The same file will be refused again — "
+               "use a different image, or re-encode it as JPEG/PNG and retry.")
+        patch, sent = self._filtered(lambda inp: donor in (inp.get("reference_image_urls") or []), msg)
+        with patch, mock.patch.object(cv, "TEMP_RETRY_PAUSE", 0):
+            got = cv.generate(self.cs, "prompt", [donor, face], self.tmp, "вариант1", 2,
+                              calm=lambda: ("calm", [donor, face]))
+        self.assertEqual(len(got), 2)
+        self.assertEqual([(i["prompt"], i.get("reference_image_urls")) for i in sent],
+                         [("prompt", [donor, face])] * 2 + [("calm", [donor, face])] * 2 + [("calm", [face])] * 2)
 
     def test_filter_refusing_everything_stops(self) -> None:
         patch, sent = self._filtered()
