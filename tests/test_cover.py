@@ -1370,6 +1370,18 @@ class TextOnFaceTest(unittest.TestCase):
                 mock.patch.object(self.faces, "face_boxes", lambda path: [(857, 115, 250, 356)]):
             self.assertEqual(cv.text_on_face(self.img, "ru"), "")
 
+    def test_tattoo_on_face_is_not_our_text(self) -> None:
+        """20.12: распознавание прочитало татуировку на лбу («auoile») — это не наша надпись, обложка годная."""
+        lines = [self.ocr.Line("auoile", (0.63, 0.2, 0.1, 0.05)),
+                 self.ocr.Line("РВАНУЛ СРЕДИ НОЧИ", (0.02, 0.72, 0.9, 0.12))]
+        with mock.patch.object(self.ocr, "read", lambda image, language: lines), \
+                mock.patch.object(self.faces, "face_boxes", lambda path: [(857, 117, 253, 349)]):
+            self.assertEqual(cv.text_on_face(self.img, "ru", ["РВАНУЛ СРЕДИ НОЧИ", "ВСЕ ОЦЕПЕНЕЛИ"]), "")
+            self.assertEqual(cv.text_on_face(self.img, "ru"), "auoile", "надписи не знаем — как раньше")
+        a, b = self.found(0.701)
+        with a, b:  # наша строка, распознанная с ошибкой, — всё равно наша
+            self.assertEqual(cv.text_on_face(self.img, "ru", ["ВРАЧ ВЫТАЩИЛ ПУЛЮ"]), "ВРАЧ ВЫТАЩИЛ")
+
     def test_no_ocr_or_no_faces_is_not_a_hit(self) -> None:
         with mock.patch.object(self.ocr, "read", lambda image, language: None):
             self.assertEqual(cv.text_on_face(self.img, "ru"), "")
@@ -1389,7 +1401,7 @@ class TextOnFaceTest(unittest.TestCase):
                 self.made.append(p.name)
             return out
 
-        def on_face(v, language=""):
+        def on_face(v, language="", expected=None):
             if v.name == "обложка.jpg":
                 return "ВРАЧ ВЫТАЩИЛ" if fix_hit else ""
             if v.name.startswith("вариант_надпись"):

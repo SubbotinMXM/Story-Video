@@ -948,16 +948,31 @@ def check_text(llm, image: Path, expected: list[str], language: str) -> tuple[bo
     return ok, (defects or shown)[:200]
 
 
-def text_on_face(image: Path, language: str = "") -> str:
+def _our_line(read: str, expected: list[str] | None) -> bool:
+    """Распознанная строка — наша надпись (а не татуировка, вывеска, номер машины на картинке)?
+    Надписи не знаем — считаем нашей. Наша — если хоть одно её слово (≥3 букв) похоже на слово надписи."""
+    if not expected:
+        return True
+    from difflib import SequenceMatcher
+
+    def words(t: str) -> list[str]:
+        return [w for w in re.findall(r"\w+", t.lower().replace("ё", "е")) if len(w) >= 3 and not w.isdigit()]
+
+    ours = {w for line in expected for w in words(line)}
+    return any(SequenceMatcher(None, w, o).ratio() >= 0.7 for w in words(read) for o in ours)
+
+
+def text_on_face(image: Path, language: str = "", expected: list[str] | None = None) -> str:
     """Надпись заходит на крупное лицо? → какая строка («» — нет или проверить нечем). Строки с рамками —
-    распознаванием текста, лица — детектором лиц (те же, что для проверки фото героев)."""
+    распознаванием текста, лица — детектором лиц (те же, что для проверки фото героев). expected — наши
+    надписи: распознанный «текст» на самом лице (20.12: татуировка «auoile» на лбу) нашей надписью не считается."""
     try:
         from PIL import Image
 
         from engine.publish import ocr
         from engine.slides import faces
 
-        lines = ocr.read(image, language) or []
+        lines = [ln for ln in ocr.read(image, language) or [] if _our_line(ln.text, expected)]
         if not lines:
             return ""
         boxes = faces.face_boxes(image)
@@ -994,7 +1009,7 @@ def move_text_off_face(cs: "CoverSettings", image: Path, text: list[str], langua
         log(f"Обложка: убрать надпись с лица не вышло ({str(exc)[:120]})")
         return None
     for v in got:
-        hit = text_on_face(v, language)
+        hit = text_on_face(v, language, text)
         good, why = check_text(cs.llm, v, text, language)
         if not hit and good:
             log(f"Обложка: {v.name} — надпись убрана с лица")
@@ -1460,7 +1475,7 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
     """Обложка целиком (см. _make_cover) + последняя страховка: надпись на лице у готовой обложки — не ставим."""
     res = _make_cover(cs, work, reference=reference, language=language, story=story, title=title, cancel=cancel,
                       progress=progress, _redo=_redo)
-    hit = "" if _redo else text_on_face(Path(res.path), language) if res.text else ""
+    hit = "" if _redo else text_on_face(Path(res.path), language, res.text) if res.text else ""
     if hit:
         bad = Path(res.path).with_name("обложка_надпись_на_лице.jpg")
         Path(res.path).replace(bad)
@@ -1631,7 +1646,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             if copied[v]:
                 log(f"Обложка: {v.name} — лицо звезды перерисовано с кадра образца, не с другого фото — брак")
             text_ok[v] = check_text(cs.llm, v, text, language)
-            face_hit[v] = text_on_face(v, language) if text else ""
+            face_hit[v] = text_on_face(v, language, text) if text else ""
             if face_hit[v]:
                 log(f"Обложка: {v.name} — надпись «{face_hit[v]}» заходит на лицо — брак")
         clean = [v for v in variants if text_ok.get(v, (True, ""))[0] and not copied.get(v) and not face_hit.get(v)]
@@ -1700,7 +1715,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                 return again
             # и новый вариант с замечаниями — редактор выбирает лучший из всех сделанных
             # варианты, где надпись на лице, в выбор не идут вовсе
-            pool = [variants[best], *(v for v in again.variants if not text_on_face(v, language))]
+            pool = [variants[best], *(v for v in again.variants if not text_on_face(v, language, again.text))]
             k, ok2, why2 = pick_best(cs.llm, ref, pool, again.text, language, prompts=cs.prompts)
             if k == 0:
                 keep(**{**before, "chosen": variants[best].name})
@@ -1729,7 +1744,7 @@ def translate_cover(cs: CoverSettings, image: Path, text: list[str], language: s
     ref = url_of(image) or data_uri(to_jpeg(image.read_bytes(), 2048))
     got = generate(cs, prompt, [ref], work, f"перевод_{code}", min(2, cs.variants), cancel=cancel, progress=progress,
                    edit_only=True)
-    clear = [v for v in got if not text_on_face(v, code)]  # перевод длиннее — надпись могла наехать на лицо
+    clear = [v for v in got if not text_on_face(v, code, new)]  # перевод длиннее — надпись могла наехать на лицо
     if not clear:
         raise TextOnFace(f"перевод на {code}: надпись заходит на лицо во всех вариантах — такую обложку не ставлю")
     got = clear

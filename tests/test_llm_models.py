@@ -125,6 +125,22 @@ class ClientFallbackTests(unittest.TestCase):
         self.assertEqual(seen, ["gpt-6-luna", "gpt-5.6-luna"])
         self.assertEqual(out, "gpt-5.6-luna")
 
+    def test_access_denied_model_goes_to_next(self) -> None:
+        """19.12: сервис закрыл ключу одну модель (403 «Access denied») — следующая по цене, выкладка не падает."""
+        seen = []
+
+        def handler(req):
+            m = __import__("json").loads(req.content)["model"]
+            seen.append(m)
+            if m == "gpt-6-luna":
+                return httpx.Response(403, json={"error": {"message": "Access denied", "type": "invalid_request_error",
+                                                           "code": "http_403"}})
+            return self._ok(m)
+
+        out = self._client(handler).complete(label="chapters", system="s", user="u")
+        self.assertEqual(seen, ["gpt-6-luna", "gpt-5.6-luna"])
+        self.assertEqual(out, "gpt-5.6-luna")
+
     def test_vision_uses_full_model_and_skips_no_image_models(self) -> None:
         seen = []
 

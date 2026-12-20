@@ -216,6 +216,10 @@ def _model_rejected(exc: BaseException) -> bool:
     """Сервис больше не даёт эту модель (400/404 «model not supported / does not exist»)."""
     status = getattr(exc, "status_code", None)
     text = str(exc).lower()
+    if status == 403 and "access denied" in text:
+        # 19.12: dindindon закрыл ключу одну модель (qwen3.8-27b → 403 «Access denied»), остальные работают —
+        # это отказ в модели, а не в ключе: берём следующую по цене (неверный ключ — это 401)
+        return True
     return status in (400, 404) and "model" in text and any(
         k in text for k in ("not supported", "does not exist", "not found", "model_not_found", "unsupported")
     )
