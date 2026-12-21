@@ -394,6 +394,29 @@ class MakeCoverTest(unittest.TestCase):
         with mock.patch.object(cv, "_ask_text", side_effect=RuntimeError("down")):
             self.assertEqual(cv.strong_text(("k",), soft, original, "ru"), soft, "сбой — надпись как была")
 
+    def test_broken_phrase_is_fixed(self) -> None:
+        """21.12.2026: «5 МИНУТ НАЗАД» переписали в «ПЯТЬ МИНУТ ТОМУ» — оборванная фраза на обложке."""
+        self.assertEqual(cv.dangling_lines(["ПЯТЬ МИНУТ ТОМУ", "ВСЯ ПРАВДА О", "НОЧНОЙ ПОБЕГ", "ВОТ КАК",
+                                            "15 ЛЕТ ПОЗЖЕ", "В"], "ru"), ["ПЯТЬ МИНУТ ТОМУ", "ВСЯ ПРАВДА О"])
+        text = ["ПЯТЬ МИНУТ ТОМУ", "ЯКОВЛЕВА ЕЛЕНА", "РВАНУЛ СРЕДИ НОЧИ", "ВСЕ ОЦЕПЕНЕЛИ"]
+        original = ["5 МИНУТ НАЗАД", "ЕЛЕНА ЯКОВЛЕВА", "НОЧНОЙ ПОБЕГ", "ВСЕ ЗАМЕРЛИ"]
+        fixed = ["ПЯТЬ МИНУТ НАЗАД", *text[1:]]
+        asked = []
+
+        def ask(llm, label, system, user):
+            asked.append(user)
+            if len(asked) == 1:  # сначала оставила обрыв — не годится
+                return {"broken": ["ПЯТЬ МИНУТ ТОМУ"], "text": text}
+            return {"broken": ["ПЯТЬ МИНУТ ТОМУ"], "text": fixed}
+
+        with mock.patch.object(cv, "_ask_text", ask):
+            self.assertEqual(cv.whole_text(("k",), text, original, "ru"), fixed)
+        self.assertIn("точно оборваны", asked[0])
+        with mock.patch.object(cv, "_ask_text", lambda *a: {"broken": [], "text": ["ДРУГОЕ"] * 4}):
+            self.assertEqual(cv.whole_text(("k",), fixed, original, "ru"), fixed, "всё цело — не трогаем")
+        with mock.patch.object(cv, "_ask_text", side_effect=RuntimeError("down")):
+            self.assertEqual(cv.whole_text(("k",), text, original, "ru"), text, "сбой — надпись как была")
+
     def test_background_changes_go_to_generator(self) -> None:
         """10.12: фон «Бунта на Первом» (оператор, студия) скопирован один в один — генератору список конкретных
         отличий фона; нейросеть не назвала их — общие."""

@@ -293,12 +293,82 @@ def strong_text(llm, text: list[str], original: list[str], language: str) -> lis
             problems.append("слова-оговорки: " + ", ".join(hedging.found(new)))
         if copied_lines(new, original):
             problems.append("дословно как у образца: " + ", ".join(copied_lines(new, original)))
+        if dangling_lines(new, language):
+            problems.append("фраза оборвана: " + ", ".join(dangling_lines(new, language)))
         if not problems:
             why = " ".join(str(data.get("why") or "").split())[:120]
             log(f"Обложка: надпись слабее образца ({why or 'смягчена'}) — стала: {' / '.join(new)}")
             return new
         user += "\nТвой прошлый ответ не годится (" + "; ".join(problems) + "). Перепиши."
     log("Обложка: резкую надпись получить не вышло — оставляю как было")
+    return text
+
+
+_DANGLING = {  # строка не может кончаться служебным словом: фраза оборвана («ПЯТЬ МИНУТ ТОМУ» без «НАЗАД»)
+    "ru": {"И", "А", "НО", "ИЛИ", "В", "ВО", "НА", "С", "СО", "К", "КО", "ПО", "ЗА", "ИЗ", "ОТ", "ДО", "У", "О", "ОБ",
+           "ПРО", "ДЛЯ", "БЕЗ", "ПРИ", "НАД", "ПОД", "ПЕРЕД", "ЧТОБЫ", "КОГДА", "ЕСЛИ", "ЧЕМ", "НЕ", "НИ", "ТОМУ"},
+    "en": {"AND", "OR", "BUT", "THE", "A", "AN", "OF", "TO", "IN", "ON", "AT", "FOR", "WITH", "FROM", "BY", "WHEN",
+           "IF", "THAN"},
+}
+
+
+def dangling_lines(text: list[str], language: str = "ru") -> list[str]:
+    """Строки, оборванные на служебном слове (21.12.2026: «5 МИНУТ НАЗАД» переписали в «ПЯТЬ МИНУТ ТОМУ»)."""
+    words = _DANGLING.get((language or "ru")[:2].lower(), set())
+    out = []
+    for t in text:
+        tail = re.findall(r"[^\W\d_]+", t.upper().replace("Ё", "Е"))
+        if len(tail) >= 2 and tail[-1] in words:
+            out.append(t)
+    return out
+
+
+_WHOLE = """Ты — корректор надписей на YouTube-обложках. Язык надписей: {язык}.
+Проверь КАЖДУЮ строку: это законченная, грамотная и естественная фраза, которую носитель языка сразу поймёт?
+Плохо: фраза оборвана или в ней пропущено нужное слово («ПЯТЬ МИНУТ ТОМУ» вместо «ПЯТЬ МИНУТ НАЗАД», «ВСЯ ПРАВДА
+О», «ОНА ПРИЗНАЛАСЬ В»), кальки и слова из другого языка, несогласованные слова, бессмыслица.
+Хорошо: короткие рубленые заголовки без глагола («НОЧНОЙ ПОБЕГ», «СРОЧНО», «ЯКОВЛЕВА ЕЛЕНА», «15 ЛЕТ ПОЗЖЕ») —
+это норма, их не трогай.
+Плохие строки исправь: тот же смысл, тот же накал и та же провокация, тот же регистр, не длиннее строки больше
+чем на одно слово. Утвердительно, без оговорок. Мат остаётся матом. Хорошие строки верни как есть, число строк то же.
+Ответ — только JSON: {"broken": ["плохая строка", …], "text": ["строка 1", …]}"""
+
+
+def whole_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
+    """Каждая строка надписи — законченная фраза (правило пользователя 21.12.2026: на обложке Яковлевой вышло
+    «ПЯТЬ МИНУТ ТОМУ» — «это бессмыслица»). После всех переписываний нейросеть вычитывает надпись и чинит
+    оборванные строки; служебное слово в конце строки ловится и без неё. Не вышло — надпись как была."""
+    if not text:
+        return text
+    user = "Надписи обложки (JSON): " + json.dumps(text, ensure_ascii=False)
+    hang = dangling_lines(text, language)
+    if hang:
+        user += "\nЭти строки точно оборваны на служебном слове, допиши или перепиши их: " + json.dumps(hang, ensure_ascii=False)
+    system = _WHOLE.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU
+    for _ in range(2):
+        try:
+            data = _ask_text(llm, "cover_whole_text", system, user)
+        except Exception as exc:
+            log(f"Обложка: вычитать надпись не вышло ({str(exc)[:100]})")
+            return text
+        broken = _lines(data.get("broken"))
+        if not broken and not hang:
+            return text
+        new = _lines(data.get("text"))
+        problems = []
+        if len(new) != len(text):
+            problems.append(f"строк {len(new)}, а нужно {len(text)}")
+        if dangling_lines(new, language):
+            problems.append("всё ещё оборваны: " + ", ".join(dangling_lines(new, language)))
+        if hedging.found(new):
+            problems.append("слова-оговорки: " + ", ".join(hedging.found(new)))
+        if copied_lines(new, original):
+            problems.append("дословно как у образца: " + ", ".join(copied_lines(new, original)))
+        if not problems:
+            log(f"Обложка: оборванная фраза в надписи ({', '.join(broken or hang)}) — стала: {' / '.join(new)}")
+            return new
+        user += "\nТвой прошлый ответ не годится (" + "; ".join(problems) + "). Исправь."
+    log("Обложка: оборванную надпись исправить не вышло — оставляю как было")
     return text
 
 
@@ -524,7 +594,7 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     text = _lines(data.get("text"))
     original = _lines(data.get("original_text"))
     clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language)
-    clean = strong_text(llm, clean, original, language)
+    clean = whole_text(llm, strong_text(llm, clean, original, language), original, language)
     prompt = _apply_text(prompt, text, clean)
     people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
     background = [b for b in _background(data.get("background_changes")) if not hedging.fiction(b)]
@@ -1530,6 +1600,11 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             prompt, text = concept(cs.llm, story, language, prompts=cs.prompts)
             keep(prompt=prompt, text=text, language=language, source=source_key)
     prompt, text = str(info["prompt"]), list(info.get("text") or [])
+    if text and dangling_lines(text, language):  # разбор сохранён до проверки обрывов (21.12) — чиним надпись
+        fixed = whole_text(cs.llm, text, list(info.get("original_text") or []), language)
+        if fixed != text:
+            prompt, text = _apply_text(prompt, text, fixed), fixed
+            keep(prompt=prompt, text=text)
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
