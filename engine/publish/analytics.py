@@ -386,8 +386,11 @@ def sync(api_key: str, url: str, *, profile_ids: list[str] | None = None, cancel
                 env: dict = {}
                 try:
                     found = youtube.scan_channels(cdp, cancel=cancel, pulse=pulse, env=env)
+                    if getattr(pulse, "abandoned", False) is True:
+                        return  # попытку бросил сторож — список каналов прочитает новая попытка
                 except Exception as exc:  # noqa: BLE001 — каналы не перечитались: цифры по известным всё равно
-                    if youtube.browser_lost(exc) or (cancel is not None and cancel.is_cancelled()):
+                    if youtube.browser_lost(exc) or (cancel is not None and cancel.is_cancelled()) \
+                            or getattr(pulse, "abandoned", False) is True:
                         raise
                     found = None
                     notes.append(f"{p.label()}: каналы не перечитались ({str(exc).splitlines()[0][:150]}) — "
@@ -408,7 +411,7 @@ def sync(api_key: str, url: str, *, profile_ids: list[str] | None = None, cancel
                 tick(f"Аналитика: {p.label()} — каналов {len(state['channels'])}", 0.2)
             # повтор после закрывшегося браузера — только каналы, которые ещё не прочитаны
             collect(cdp, state["channels"][state["done"]:], cancel=cancel,
-                    on_channel=lambda st: (keep(st), pulse.touch()), pulse=pulse)
+                    on_channel=lambda st: None if getattr(pulse, "abandoned", False) is True else (keep(st), pulse.touch()), pulse=pulse)
 
         tick(f"Аналитика: открываю профиль {p.label()}")
         timeout = CHANNEL_TIMEOUT * max(1, len(state["channels"])) + 120 + (SCAN_TIMEOUT if rescan else 0)

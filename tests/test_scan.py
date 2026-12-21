@@ -70,6 +70,28 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(len(runs), 2, "завис — профиль перезапущен и поиск начат заново один раз")
         self.assertIn("stop", FakeAP.calls)
 
+    def test_abandoned_attempt_knows_it(self) -> None:
+        """21.12.2026: зависшая попытка доработала после перезапуска профиля и обнулила общий список каналов —
+        повтор вышел «обновлено 0 из 0». Брошенная попытка видит pulse.abandoned и общие данные не трогает."""
+        import time
+
+        shared, flags = {"channels": ["A", "B"]}, []
+
+        def work(cdp, pulse):
+            if not flags:
+                flags.append(pulse)
+                time.sleep(1.2)  # завис на переключении канала
+                if not pulse.abandoned:
+                    shared["channels"] = []
+                return None
+            return list(shared["channels"])
+
+        got = scan.in_profile("k", "u", "p1", work, stall=0.3)
+        time.sleep(1.2)
+        self.assertTrue(flags[0].abandoned)
+        self.assertEqual(got, ["A", "B"])
+        self.assertEqual(shared["channels"], ["A", "B"], "брошенная попытка список не обнулила")
+
     def test_no_progress_is_a_hang_but_steps_keep_it_alive(self) -> None:
         import time
 

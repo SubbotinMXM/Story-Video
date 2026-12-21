@@ -28,6 +28,9 @@ class Pulse:
     def __init__(self, progress=None) -> None:
         self.last = time.monotonic()
         self.progress = progress
+        # попытка брошена сторожем (завис, профиль перезапущен): её поток ещё может доработать — общие данные
+        # он трогать не должен (21.12: брошенная попытка обнулила список каналов, повтор вышел «0 из 0»)
+        self.abandoned = False
 
     def touch(self, frac: float | None = None, msg: str = "") -> None:
         self.last = time.monotonic()
@@ -154,6 +157,7 @@ def in_profile(api_key: str, url: str, profile_id: str, work, *, headless: bool 
         if hung:
             log(f"{what.capitalize()} {profile_id}: завис ({hung}) — закрываю профиль в AdsPower")
             box["abandoned"] = True
+            pulse.abandoned = True
             release(api_key, url, profile_id)
             t.join(30)
             if attempt == 1:
