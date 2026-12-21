@@ -5,6 +5,7 @@ from __future__ import annotations
 import _isolate  # noqa: F401  (до импорта engine)
 
 import os
+import time
 import unittest
 from unittest import mock
 
@@ -77,6 +78,8 @@ class ClientFallbackTests(unittest.TestCase):
         # отказавшие модели программа помнит до перезапуска — каждый тест с чистого листа
         llm_client._rejected.clear()
         self.addCleanup(llm_client._rejected.clear)
+        llm_client._busy_until.clear()
+        self.addCleanup(llm_client._busy_until.clear)
 
     def _client(self, handler, model=""):
         c = llm_client.LLMClient("k", model, "https://svc.example/v1")
@@ -168,6 +171,28 @@ class ClientFallbackTests(unittest.TestCase):
         out = self._client(handler).complete(label="beat_queries_0", system="s", user="u")
         self.assertEqual(seen, ["gpt-6-luna", "gpt-5.6-luna"])
         self.assertEqual(out, "gpt-5.6-luna")
+
+    def test_overloaded_model_skipped_for_15_minutes(self) -> None:
+        """21.12.2026: Haiku отвечала «перегружена» на каждом кадре — 15 минут её не спрашиваем."""
+        from engine.slides import llm_client as lc
+
+        seen = []
+
+        def handler(req):
+            m = __import__("json").loads(req.content)["model"]
+            seen.append(m)
+            if m == "gpt-6-luna":
+                return httpx.Response(503, json={"error": {"message": "no upstream accounts"}})
+            return self._ok(m)
+
+        client = self._client(handler)
+        client.complete(label="beat_queries_0", system="s", user="u")
+        client.complete(label="beat_queries_1", system="s", user="u")
+        self.assertEqual(seen, ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.6-luna"], "второй запрос — сразу к свободной")
+        seen.clear()
+        with mock.patch.object(lc.time, "monotonic", return_value=time.monotonic() + lc.BUSY_SKIP_SEC + 1):
+            client.complete(label="beat_queries_2", system="s", user="u")
+        self.assertEqual(seen[0], "gpt-6-luna", "через 15 минут — снова самая дешёвая")
 
     def test_cut_off_and_stream_503_are_transient(self) -> None:
         from engine.slides import llm_client as lc

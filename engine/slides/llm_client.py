@@ -140,6 +140,23 @@ _down_until = 0.0
 _down_logged = False
 _rejected: set[tuple[str, str]] = set()  # (сервис, модель), которую сервис не даёт — до перезапуска
 
+# перегруженная модель пропускается 15 минут (21.12.2026: Haiku у dindindon отказывала «перегружена» на каждом
+# кадре — 79 раз за утро, по 1–2 с на кадр и уведомление «×5»); после — снова первой, если дешевле
+BUSY_SKIP_SEC = 15 * 60
+_busy_until: dict[tuple[str, str], float] = {}
+
+
+def _mark_busy(base_url: str, model: str) -> None:
+    _busy_until[(base_url, model)] = time.monotonic() + BUSY_SKIP_SEC
+
+
+def _busy_last(base_url: str, models: list[str]) -> list[str]:
+    """Модели, недавно ответившие «перегружена», — в конец цепочки (не убираем: вдруг заняты все)."""
+    now = time.monotonic()
+    busy = {m for m in models if _busy_until.get((base_url, m), 0) > now}
+    return [m for m in models if m not in busy] + [m for m in models if m in busy]
+
+
 
 def service_down() -> bool:
     return time.monotonic() < _down_until
@@ -377,6 +394,7 @@ class LLMClient:
         busy_wait = self.busy_wait
         connect_fails = 0
         models = list(vision_models) if vision_models else self.chain(label, model, vision=vision)
+        models = _busy_last(self.base_url, models)
         # простым задачам глубокие размышления не нужны: ответ (в 5 раз дороже входа) короче, качество то же
         extra: dict = {}
         if llm_models.reasoning_for(label, vision=vision) and self._reasoning_ok:
@@ -447,6 +465,7 @@ class LLMClient:
                     raise
                 if busy and len(models) > 1:
                     # перегружена — сразу следующая по цене; прошли круг — пауза и снова с самой дешёвой
+                    _mark_busy(self.base_url, use_model)
                     idx += 1
                     if idx < len(models):
                         use_model = models[idx]
