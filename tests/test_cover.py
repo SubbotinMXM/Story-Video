@@ -394,28 +394,52 @@ class MakeCoverTest(unittest.TestCase):
         with mock.patch.object(cv, "_ask_text", side_effect=RuntimeError("down")):
             self.assertEqual(cv.strong_text(("k",), soft, original, "ru"), soft, "сбой — надпись как была")
 
-    def test_broken_phrase_is_fixed(self) -> None:
-        """21.12.2026: «5 МИНУТ НАЗАД» переписали в «ПЯТЬ МИНУТ ТОМУ» — оборванная фраза на обложке."""
-        self.assertEqual(cv.dangling_lines(["ПЯТЬ МИНУТ ТОМУ", "ВСЯ ПРАВДА О", "НОЧНОЙ ПОБЕГ", "ВОТ КАК",
-                                            "15 ЛЕТ ПОЗЖЕ", "В"], "ru"), ["ПЯТЬ МИНУТ ТОМУ", "ВСЯ ПРАВДА О"])
-        text = ["ПЯТЬ МИНУТ ТОМУ", "ЯКОВЛЕВА ЕЛЕНА", "РВАНУЛ СРЕДИ НОЧИ", "ВСЕ ОЦЕПЕНЕЛИ"]
-        original = ["5 МИНУТ НАЗАД", "ЕЛЕНА ЯКОВЛЕВА", "НОЧНОЙ ПОБЕГ", "ВСЕ ЗАМЕРЛИ"]
-        fixed = ["ПЯТЬ МИНУТ НАЗАД", *text[1:]]
-        asked = []
+    def test_unnatural_text_is_rewritten_and_read_again(self) -> None:
+        """22.12.2026: «ОНА ГОДАМИ МОЛЧАЛА / ЭТО СКРЫВАЛА ГОДАМИ! / ПОЗОРНЫЙ СЕКРЕТ / СЕКРЕТ ПЕРВОЙ ЗВЕЗДЫ» —
+        не по-русски. Исправленное читается заново, повтор слова не проходит, даже если нейросеть его одобрила."""
+        original = ["ОНА МОЛЧАЛА", "ОБ ЭТОМ ГОДАМИ!", "СТЫДНАЯ ТАЙНА", "ГЛАВНОЙ ЗВЕЗДЫ", "СССР"]
+        bad = ["ОНА ГОДАМИ МОЛЧАЛА", "ЭТО СКРЫВАЛА ГОДАМИ!", "ПОЗОРНЫЙ СЕКРЕТ", "СЕКРЕТ ПЕРВОЙ ЗВЕЗДЫ", "СССР"]
+        good = ["ОНА ГОДАМИ", "СКРЫВАЛА ЭТО!", "ПОЗОРНЫЙ СЕКРЕТ", "ПЕРВОЙ ЗВЕЗДЫ", "СССР"]
+        self.assertEqual(sorted(cv.repeated_words(bad, original)), ["ГОДАМИ", "СЕКРЕТ"])
+        self.assertEqual(cv.repeated_words(good, original), [], "перенос фразы по строкам — не ошибка")
+        self.assertEqual(cv.repeated_words(["ALL THE LIES", "MORE LIES"], ["LIES AND LIES"]), [], "приём образца")
+        asked, ok = [], {"phrases": [{"phrase": "…", "ok": True}]}
+        answers = [{**ok, "text": bad},  # одобрила повтор — всё равно переписать
+                   {**ok, "text": original},  # дословная копия образца
+                   {"phrases": [{"phrase": "…", "ok": False, "why": "повтор"}], "text": good},
+                   {**ok, "text": good}]
 
         def ask(llm, label, system, user):
             asked.append(user)
-            if len(asked) == 1:  # сначала оставила обрыв — не годится
-                return {"broken": ["ПЯТЬ МИНУТ ТОМУ"], "text": text}
-            return {"broken": ["ПЯТЬ МИНУТ ТОМУ"], "text": fixed}
+            return answers[len(asked) - 1]
 
         with mock.patch.object(cv, "_ask_text", ask):
-            self.assertEqual(cv.whole_text(("k",), text, original, "ru"), fixed)
-        self.assertIn("точно оборваны", asked[0])
-        with mock.patch.object(cv, "_ask_text", lambda *a: {"broken": [], "text": ["ДРУГОЕ"] * 4}):
-            self.assertEqual(cv.whole_text(("k",), fixed, original, "ru"), fixed, "всё цело — не трогаем")
+            self.assertEqual(cv.natural_text(("k",), bad, original, "ru"), good)
+        self.assertIn("ГОДАМИ", asked[0])
+        self.assertIn("дословно", asked[2])
+        self.assertEqual(len(asked), 4, "исправленную надпись прочли заново")
+        with mock.patch.object(cv, "_ask_text", lambda *a: {**ok, "text": ["ДРУГОЕ"] * 5}):
+            self.assertEqual(cv.natural_text(("k",), good, original, "ru"), good, "звучит хорошо — не трогаем")
         with mock.patch.object(cv, "_ask_text", side_effect=RuntimeError("down")):
-            self.assertEqual(cv.whole_text(("k",), text, original, "ru"), text, "сбой — надпись как была")
+            self.assertEqual(cv.natural_text(("k",), good, original, "ru"), good, "сбой — надпись как была")
+
+    def test_natural_check_works_for_translation(self) -> None:
+        """Перевод надписи на другой язык читает носитель этого языка."""
+        systems = []
+
+        def ask(llm, label, system, user):
+            systems.append((label, system))
+            return {"text": ["SHE HID IT", "FOR YEARS"], "phrases": [{"phrase": "SHE HID IT FOR YEARS", "ok": True}]}
+
+        with mock.patch.object(cv, "_ask_text", ask):
+            self.assertEqual(cv.translate_text(("k",), ["ОНА СКРЫВАЛА ЭТО", "ГОДАМИ"], "en"), ["SHE HID IT", "FOR YEARS"])
+        self.assertEqual(systems[-1][0], "cover_natural")
+        self.assertIn("английский", systems[-1][1])
+
+    def test_apply_text_swaps_lines_once(self) -> None:
+        """Слова переехали между строками: вставленная строка не заменяется второй раз."""
+        self.assertEqual(cv._apply_text('"СЕКРЕТ ЗВЕЗДЫ" / "СССР"', ["СЕКРЕТ ЗВЕЗДЫ", "СССР"], ["СЕКРЕТ СССР", "ЗВЕЗДЫ"]),
+                         '"СЕКРЕТ СССР" / "ЗВЕЗДЫ"')
 
     def test_background_changes_go_to_generator(self) -> None:
         """10.12: фон «Бунта на Первом» (оператор, студия) скопирован один в один — генератору список конкретных

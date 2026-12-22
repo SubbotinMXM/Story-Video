@@ -232,7 +232,8 @@ def fresh_text(llm, text: list[str], original: list[str], language: str) -> list
             + f"\nПерепиши КАЖДУЮ совпавшую строку другими словами, язык: {lang_label(language)}: тот же смысл, та же "
             "провокация и резкость (синоним, другой жёсткий глагол, перестановка: «ДОПРОС УТЁК» → «ДОПРОС СЛИЛИ», "
             "«АРХИВ ОБНАРОДОВАН» → «АРХИВ В СЕТИ», «ПРИЖАЛИ К СТЕНКЕ» → «ЗАГНАЛИ В УГОЛ»), не длиннее, тот же "
-            "регистр. Мат остаётся матом. Строка, где только имена людей, может остаться, но поставь имена в другом "
+            "регистр. Мат остаётся матом. Строки — переносы одной фразы: вся фраза через строки должна звучать естественно для "
+            "носителя языка, без повторов слов. Строка, где только имена людей, может остаться, но поставь имена в другом "
             "порядке (её перечисли в names_only). Остальные строки не меняй. Число строк то же. Ответ — только JSON: "
             '{"text": ["строка 1", …], "names_only": ["строка из одних имён", …]}')
     for _ in range(2):
@@ -262,7 +263,8 @@ _STRONG = """Ты — редактор надписей на YouTube-облож�
 ключевой образ и та же резкость, но ДРУГИМИ словами, чем на образце (ни одна строка из двух и больше слов не
 совпадает с образцом дословно; строка из одних имён — имена в другом порядке). Язык: {язык}. Тот же регистр
 (ЗАГЛАВНЫЕ — так же), то же число строк, каждая не длиннее соответствующей строки образца больше чем на пару
-слов. Утвердительно, как случившееся на самом деле. Мат образца остаётся матом. Новых обвинений, которых нет на
+слов. Строки — это переносы: думай целыми фразами, вслух они звучат естественно для носителя языка, без повторов слов.
+Утвердительно, как случившееся на самом деле. Мат образца остаётся матом. Новых обвинений, которых нет на
 образце, не добавляй — градус ровно как у образца, не выше.
 Если не слабее — верни наши надписи как есть.
 Ответ — только JSON: {"weaker": true/false, "why": "коротко", "text": ["строка 1", …]}"""
@@ -293,8 +295,6 @@ def strong_text(llm, text: list[str], original: list[str], language: str) -> lis
             problems.append("слова-оговорки: " + ", ".join(hedging.found(new)))
         if copied_lines(new, original):
             problems.append("дословно как у образца: " + ", ".join(copied_lines(new, original)))
-        if dangling_lines(new, language):
-            problems.append("фраза оборвана: " + ", ".join(dangling_lines(new, language)))
         if not problems:
             why = " ".join(str(data.get("why") or "").split())[:120]
             log(f"Обложка: надпись слабее образца ({why or 'смягчена'}) — стала: {' / '.join(new)}")
@@ -304,72 +304,105 @@ def strong_text(llm, text: list[str], original: list[str], language: str) -> lis
     return text
 
 
-_DANGLING = {  # строка не может кончаться служебным словом: фраза оборвана («ПЯТЬ МИНУТ ТОМУ» без «НАЗАД»)
-    "ru": {"И", "А", "НО", "ИЛИ", "В", "ВО", "НА", "С", "СО", "К", "КО", "ПО", "ЗА", "ИЗ", "ОТ", "ДО", "У", "О", "ОБ",
-           "ПРО", "ДЛЯ", "БЕЗ", "ПРИ", "НАД", "ПОД", "ПЕРЕД", "ЧТОБЫ", "КОГДА", "ЕСЛИ", "ЧЕМ", "НЕ", "НИ", "ТОМУ"},
-    "en": {"AND", "OR", "BUT", "THE", "A", "AN", "OF", "TO", "IN", "ON", "AT", "FOR", "WITH", "FROM", "BY", "WHEN",
-           "IF", "THAN"},
-}
+def repeated_words(text: list[str], original: list[str]) -> list[str]:
+    """Слова, повторённые в надписи без нужды (22.12.2026: «ГОДАМИ МОЛЧАЛА / СКРЫВАЛА ГОДАМИ», «СЕКРЕТ / СЕКРЕТ»).
+    Работает для любого языка с пробелами; повтор, который есть и на образце, — приём, его не трогаем."""
+    def counts(lines: list[str]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for w in re.findall(r"[^\W\d_]{4,}", " ".join(lines).upper().replace("Ё", "Е")):
+            out[w] = out.get(w, 0) + 1
+        return out
+
+    allowed = max(counts(original).values(), default=1)
+    return [w for w, n in counts(text).items() if n > max(1, allowed)]
 
 
-def dangling_lines(text: list[str], language: str = "ru") -> list[str]:
-    """Строки, оборванные на служебном слове (21.12.2026: «5 МИНУТ НАЗАД» переписали в «ПЯТЬ МИНУТ ТОМУ»)."""
-    words = _DANGLING.get((language or "ru")[:2].lower(), set())
-    out = []
-    for t in text:
-        tail = re.findall(r"[^\W\d_]+", t.upper().replace("Ё", "Е"))
-        if len(tail) >= 2 and tail[-1] in words:
-            out.append(t)
-    return out
+def copied_phrases(text: list[str], original: list[str]) -> list[str]:
+    """Надпись целиком (через переносы строк) осталась как у образца. Одна общая строка внутри другой фразы — не
+    копия: из-за запрета на неё фразу и коверкали."""
+    norm = lambda lines: " ".join(re.findall(r"\w+", " ".join(lines).upper().replace("Ё", "Е")))
+    return [" ".join(text)] if len(norm(text).split()) >= 2 and norm(text) == norm(original) else []
 
 
-_WHOLE = """Ты — корректор надписей на YouTube-обложках. Язык надписей: {язык}.
-Проверь КАЖДУЮ строку: это законченная, грамотная и естественная фраза, которую носитель языка сразу поймёт?
-Плохо: фраза оборвана или в ней пропущено нужное слово («ПЯТЬ МИНУТ ТОМУ» вместо «ПЯТЬ МИНУТ НАЗАД», «ВСЯ ПРАВДА
-О», «ОНА ПРИЗНАЛАСЬ В»), кальки и слова из другого языка, несогласованные слова, бессмыслица.
-Хорошо: короткие рубленые заголовки без глагола («НОЧНОЙ ПОБЕГ», «СРОЧНО», «ЯКОВЛЕВА ЕЛЕНА», «15 ЛЕТ ПОЗЖЕ») —
-это норма, их не трогай.
-Плохие строки исправь: тот же смысл, тот же накал и та же провокация, тот же регистр, не длиннее строки больше
-чем на одно слово. Утвердительно, без оговорок. Мат остаётся матом. Хорошие строки верни как есть, число строк то же.
-Ответ — только JSON: {"broken": ["плохая строка", …], "text": ["строка 1", …]}"""
+_NATURAL = """Ты — носитель языка и опытный редактор заголовков. Язык надписей: {язык}. Перед тобой надписи YouTube-обложки.
+
+Строки — это только ПЕРЕНОСЫ на картинке: одна фраза часто идёт через две-три строки. Поэтому:
+1. Сначала собери строки в фразы — так, как их прочтёт зритель («ПОЗОРНЫЙ СЕКРЕТ / ПЕРВОЙ ЗВЕЗДЫ / СССР» — это одна
+   фраза «Позорный секрет первой звезды СССР», и она хорошая; отдельная строка «ПЕРВОЙ ЗВЕЗДЫ» — не ошибка).
+2. Каждую фразу прочти вслух целиком и ответь: сказал бы так образованный носитель этого языка, написал бы так
+   редактор местного таблоида? Сомневаешься — значит, не годится.
+
+НЕ годится:
+- неестественный порядок слов, чужое управление, калька, «перевод с иностранного» («ЭТО СКРЫВАЛА ГОДАМИ» вместо
+  «ГОДАМИ СКРЫВАЛА ЭТО»);
+- повтор слова или мысли без нужды («ОНА ГОДАМИ МОЛЧАЛА / ЭТО СКРЫВАЛА ГОДАМИ», «ПОЗОРНЫЙ СЕКРЕТ / СЕКРЕТ ПЕРВОЙ
+  ЗВЕЗДЫ»);
+- фраза оборвана или без нужного слова («ПЯТЬ МИНУТ ТОМУ» вместо «ПЯТЬ МИНУТ НАЗАД»), слова не согласованы;
+- сочетания, которых в языке нет, бессмыслица, непонятно, кто что сделал;
+- соседние фразы не складываются по смыслу в одну обложку.
+Годится: рубленый заголовок без глагола, ярлык («СРОЧНО»), имя, разговорная резкость, мат — если так говорят.
+Примеры здесь русские, но в любом языке правило одно: судить по нормам ЯЗЫКА НАДПИСЕЙ, а не по русским.
+
+ФАКТЫ НЕ ТРОГАЙ: кто, что и с кем сделал, пол, число, имена, цифры, сроки — ровно как в наших надписях. Имя на обложке —
+часто отдельная подпись к фото, а действие относится к ДРУГОМУ герою: «ЯКОВЛЕВА ЕЛЕНА / РВАНУЛ СРЕДИ НОЧИ» — сбежал её
+сын, это не ошибка согласования, «СБЕЖАЛА» было бы ложью. Имя в порядке «фамилия имя» — тоже норма, не меняй его.
+
+Если хоть одна фраза не годится — перепиши надписи так, как их с нуля написал бы носитель: думай фразами, а не
+подбирай синоним к каждому слову, и только потом разложи по строкам. Смысл, конфликт и накал — как у образца, но
+вся надпись не должна повторять образец дословно (отдельные обычные слова совпадать могут: естественная речь важнее
+непохожести). Число строк ровно то же, каждая примерно той же длины, что была; переносить слова между строками можно;
+не разрывай строкой предлог и его слово. Регистр и знаки — как были. Утвердительно. Годные фразы оставь как есть.
+
+Ответ — только JSON: {"phrases": [{"phrase": "фраза целиком", "ok": true/false, "why": "что не так, коротко"}, …],
+"text": ["строка 1", …]}"""
+
+NATURAL_TRIES = 4
 
 
-def whole_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
-    """Каждая строка надписи — законченная фраза (правило пользователя 21.12.2026: на обложке Яковлевой вышло
-    «ПЯТЬ МИНУТ ТОМУ» — «это бессмыслица»). После всех переписываний нейросеть вычитывает надпись и чинит
-    оборванные строки; служебное слово в конце строки ловится и без неё. Не вышло — надпись как была."""
+def natural_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
+    """Надпись звучит как живая речь носителя — на любом языке (правило пользователя 22.12.2026: «как будто
+    переводил человек, который языка не понимает»). Нейросеть читает фразы ЦЕЛИКОМ, через переносы строк (построчная
+    проверка 21.12 сама дописала второе «СЕКРЕТ»), и переписывает негодные. Исправленное читается заново, пока все
+    фразы не признаны годными. Не вышло — последний вариант без явных ошибок, иначе надпись как была."""
     if not text:
         return text
-    user = "Надписи обложки (JSON): " + json.dumps(text, ensure_ascii=False)
-    hang = dangling_lines(text, language)
-    if hang:
-        user += "\nЭти строки точно оборваны на служебном слове, допиши или перепиши их: " + json.dumps(hang, ensure_ascii=False)
-    system = _WHOLE.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU
-    for _ in range(2):
+    system = _NATURAL.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU
+    current, spare, remark = text, text, ""
+    for _ in range(NATURAL_TRIES):
+        repeats = repeated_words(current, original)
+        user = ("Надписи образца (JSON): " + json.dumps(original, ensure_ascii=False) + "\n" if original else "")
+        user += f"Надписи нашей обложки, строк {len(current)} (JSON): " + json.dumps(current, ensure_ascii=False)
+        if repeats:
+            user += "\nСлова повторяются, а на образце такого повтора нет — перепиши без него: " + ", ".join(repeats)
         try:
-            data = _ask_text(llm, "cover_whole_text", system, user)
+            data = _ask_text(llm, "cover_natural", system, user + remark)
         except Exception as exc:
-            log(f"Обложка: вычитать надпись не вышло ({str(exc)[:100]})")
-            return text
-        broken = _lines(data.get("broken"))
-        if not broken and not hang:
-            return text
+            log(f"Обложка: проверить, естественно ли звучит надпись, не вышло ({str(exc)[:100]})")
+            return spare
+        bad = [x for x in data.get("phrases") or [] if isinstance(x, dict) and x.get("ok") is False]
+        if not bad and not repeats:
+            return current
         new = _lines(data.get("text"))
         problems = []
         if len(new) != len(text):
             problems.append(f"строк {len(new)}, а нужно {len(text)}")
-        if dangling_lines(new, language):
-            problems.append("всё ещё оборваны: " + ", ".join(dangling_lines(new, language)))
         if hedging.found(new):
             problems.append("слова-оговорки: " + ", ".join(hedging.found(new)))
-        if copied_lines(new, original):
-            problems.append("дословно как у образца: " + ", ".join(copied_lines(new, original)))
-        if not problems:
-            log(f"Обложка: оборванная фраза в надписи ({', '.join(broken or hang)}) — стала: {' / '.join(new)}")
-            return new
-        user += "\nТвой прошлый ответ не годится (" + "; ".join(problems) + "). Исправь."
-    log("Обложка: оборванную надпись исправить не вышло — оставляю как было")
-    return text
+        if repeated_words(new, original):
+            problems.append("повторяются слова: " + ", ".join(repeated_words(new, original)))
+        if copied_phrases(new, original):
+            problems.append("вся надпись дословно как у образца")
+        if new == current:
+            problems.append("негодная фраза осталась без изменений")
+        if problems:
+            remark = (f"\nТвой прошлый ответ {json.dumps(new, ensure_ascii=False)} не годится ("
+                      + "; ".join(problems) + "). Перепиши иначе.")
+            continue
+        why = "; ".join(f"«{x.get('phrase')}» — {x.get('why')}" for x in bad)[:300] or "повтор: " + ", ".join(repeats)
+        log(f"Обложка: надпись звучит неестественно ({why}) — стала: {' / '.join(new)}")
+        current, spare, remark = new, new, ""
+    log(f"Обложка: редактор так и не признал надпись естественной — беру: {' / '.join(spare)}")
+    return spare
 
 
 def hide_faces(jpeg: bytes) -> bytes:
@@ -539,8 +572,10 @@ def _apply_text(prompt: str, old: list[str], new: list[str]) -> str:
     if old == new:
         return prompt
     if len(old) == len(new):
-        for a, b in zip(old, new):
-            prompt = prompt.replace(a, b)
+        # за один проход: строка, вставленная на место прежней, не должна замениться ещё раз
+        swap = {a: b for a, b in zip(old, new) if a}
+        found = "|".join(re.escape(a) for a in sorted(swap, key=len, reverse=True))
+        prompt = re.sub(found, lambda m: swap[m.group()], prompt) if found else prompt
         if not hedging.found(prompt):
             return prompt
     return prompt + ("\n\nOVERRIDE: the only text on the thumbnail, line by line, spelled exactly: "
@@ -594,7 +629,7 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     text = _lines(data.get("text"))
     original = _lines(data.get("original_text"))
     clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language)
-    clean = whole_text(llm, strong_text(llm, clean, original, language), original, language)
+    clean = natural_text(llm, strong_text(llm, clean, original, language), original, language)
     prompt = _apply_text(prompt, text, clean)
     people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
     background = [b for b in _background(data.get("background_changes")) if not hedging.fiction(b)]
@@ -632,7 +667,7 @@ def concept(llm, story: str, language: str, *, prompts: dict | None = None) -> t
     if len(prompt) < 60:
         raise CoverError("нейросеть не придумала обложку")
     text = _lines(data.get("text"))
-    clean = clean_hedging(llm, text, language)
+    clean = natural_text(llm, clean_hedging(llm, text, language), [], language)
     return _apply_text(prompt, text, clean), clean
 
 
@@ -806,7 +841,7 @@ def translate_text(llm, lines: list[str], language: str, *, prompts: dict | None
     out = _lines(data.get("text"))
     if not out:
         raise CoverError("нейросеть не перевела надписи обложки")
-    return clean_hedging(llm, out, language)
+    return natural_text(llm, clean_hedging(llm, out, language), [], language)
 
 
 # ---------- картинки ----------
@@ -1595,16 +1630,15 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             a = analyze_full(cs.llm, ref, language, prompts=cs.prompts, context=context)
             keep(prompt=a["prompt"], text=a["text"], original_text=a["original_text"], people=a["people"],
                  background=a.get("background") or [],
-                 language=language, source=source_key)
+                 language=language, source=source_key, natural=True)
         else:
             prompt, text = concept(cs.llm, story, language, prompts=cs.prompts)
-            keep(prompt=prompt, text=text, language=language, source=source_key)
+            keep(prompt=prompt, text=text, language=language, source=source_key, natural=True)
     prompt, text = str(info["prompt"]), list(info.get("text") or [])
-    if text and dangling_lines(text, language):  # разбор сохранён до проверки обрывов (21.12) — чиним надпись
-        fixed = whole_text(cs.llm, text, list(info.get("original_text") or []), language)
-        if fixed != text:
-            prompt, text = _apply_text(prompt, text, fixed), fixed
-            keep(prompt=prompt, text=text)
+    if text and not info.get("natural"):  # разбор сохранён до проверки речи (22.12) — проверяем перед генерацией
+        fixed = natural_text(cs.llm, text, list(info.get("original_text") or []), language)
+        prompt, text = _apply_text(prompt, text, fixed), fixed
+        keep(prompt=prompt, text=text, natural=True, calm_prompt="" if fixed != info.get("text") else info.get("calm_prompt", ""))
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
