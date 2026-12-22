@@ -237,6 +237,43 @@ class SlotsTests(unittest.TestCase):
         bad = st.foreign_slots(slots, [(0.0, 60.0, (1,))], self.stars)
         self.assertEqual([b["star"] for b in bad], ["Миронов"])
 
+    def test_shared_block_follows_the_story(self) -> None:
+        """Общий блок про двоих: говорят о Никулине — в кадре Никулин, о Миронове — Миронов, а не вперемешку."""
+        sents = [(0.0, "Никулин вышел на арену."), (20.0, "Зал смеялся."), (60.0, "А Миронова ждал театр."),
+                 (100.0, "Он репетировал ночами."), (140.0, "Никулину позвонили."), (180.0, "Никулин и Миронов встретились.")]
+        said = st.who_is_said(sents, self.stars)
+        self.assertEqual([ids for _t, ids in said], [(1,), (), (2,), (), (1,), (1, 2)])
+        media = {k: [it for it in v if it["kind"] != "video"] for k, v in self.media.items()}
+        slots = st.build_slots([(0.0, 240.0, (1, 2))], media, self.stars, rng=random.Random(1), speech=said)
+        for s in slots:
+            want = {"Никулин"} if s["start"] < 60 or 140 <= s["start"] < 180 else {"Миронов"} if s["start"] < 140 else {"Никулин", "Миронов"}
+            self.assertIn(s["star"], want, f"{s['start']:.0f}с")
+        self.assertEqual({s["star"] for s in slots if s["start"] >= 180}, {"Никулин", "Миронов"})
+        for a, b in zip(slots, slots[1:]):
+            self.assertAlmostEqual(a["end"], b["start"], places=2, msg="без дыр")
+            self.assertNotEqual(a["path"], b["path"])
+        self.assertEqual(slots[-1]["end"], 240.0)
+
+    def test_same_surname_is_told_by_first_name(self) -> None:
+        pair = [st.Star(1, "Валерий Меладзе", "Valery Meladze", ""), st.Star(2, "Ирина Меладзе", "Irina Meladze", "")]
+        said = st.who_is_said([(0.0, "Меладзе молчал."), (5.0, "Ирине было больно."), (9.0, "Валерия узнавали.")], pair)
+        self.assertEqual([ids for _t, ids in said], [(), (2,), (1,)])
+        pair = [st.Star(1, "Марина Влади", "Marina Vlady", ""), st.Star(2, "Владимир Высоцкий", "Vladimir Vysotsky", "")]
+        said = st.who_is_said([(0.0, "Владимир пел."), (5.0, "Влади плакала.")], pair)
+        self.assertEqual([ids for _t, ids in said], [(2,), (1,)])
+
+    def test_hero_with_two_photos_is_not_looped_alone(self) -> None:
+        media = {1: self.media[1][:40], 2: self.media[2][:2]}
+        spans = st.speech_spans([(0.0, (2,))], 0.0, 200.0, (1, 2), media)
+        self.assertEqual(spans, [(0.0, 200.0, (2, 1))])
+
+    def test_block_given_to_the_wrong_hero_follows_the_text(self) -> None:
+        speech = [(float(k), (2,)) for k in range(4)] + [(50.0, (1,))]
+        self.assertEqual(st.widen_parts([(0.0, 100.0, (1,)), (100.0, 200.0, (2,))], speech),
+                         [(0.0, 100.0, (1, 2)), (100.0, 200.0, (2,))])
+        self.assertEqual(st.widen_parts([(0.0, 100.0, (1,))], [(1.0, (2,)), (2.0, (1,))]), [(0.0, 100.0, (1,))],
+                         "упомянули один раз — блок остаётся за своим героем")
+
     def test_real_layout_never_shows_foreign_hero(self) -> None:
         slots = st.build_slots(self.parts, self.media, self.stars, rng=random.Random(5))
         self.assertEqual(st.foreign_slots(slots, self.parts, self.stars), [])
@@ -268,7 +305,7 @@ class QueriesAndTargetsTests(unittest.TestCase):
         self.assertIn("Михаил Боярский в фильме Д'Артаньян и три мушкетёра", plan.image_queries)
 
     def test_photo_and_video_targets(self) -> None:
-        self.assertEqual(st.photo_targets(1200, 1), (100, 10), "один герой — фото на весь ролик, много видео")
+        self.assertEqual(st.photo_targets(1200, 1), (150, 10), "один герой — фото на весь ролик, много видео")
         self.assertEqual(st.photo_targets(270, 8), (45, 2))
         self.assertEqual(st.photo_targets(60, 8)[1], 0)
         total_videos = 8 * st.photo_targets(270, 8)[1]

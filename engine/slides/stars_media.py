@@ -41,6 +41,7 @@ from engine.slides.ffprobe_util import probe_duration
 from engine.slides.hook import head_rank
 from engine.slides.media_pipeline import MediaError, MediaRequest, MediaStageResult, _build_clients
 from engine.slides.people_guard import CAST_VERSION, STARS_NAME
+from engine.slides.pool_floor import min_star_frames
 from engine.slides.paths import AUDIO_NAME, SCRIPT_NAME, TIMELINE_NAME, TIMINGS_NAME
 from engine.slides.story_context import StoryContext
 from engine.slides.theme_plan import ThemePlan, ensure_theme_plan
@@ -485,8 +486,8 @@ def top_up_star(http, clients, plan: ThemePlan, star: Star, *, seconds: float, r
 
 def photo_targets(seconds: float, heroes: int) -> tuple[int, int]:
     """Сколько фото и видео искать на героя. Фото — на всё время героя с запасом (меньше повторов): один герой —
-    до 100, много героев — до 60 на каждого. Видео: на ролик в целом должно быть 10–15."""
-    cap = 100 if heroes <= 1 else (70 if heroes <= 3 else 60)
+    до 150, много героев — до 60 на каждого. Видео: на ролик в целом должно быть 10–15."""
+    cap = 150 if heroes <= 1 else (70 if heroes <= 3 else 60)
     image_need = max(14, min(cap, math.ceil(seconds / IMAGE_HOLD_TARGET)))
     if seconds < 90:
         video_need = 0
@@ -758,6 +759,91 @@ def _lay(seq: list[dict], t0: float, t1: float, hold: float, names: dict[int, st
     return slots
 
 
+Said = tuple[float, tuple[int, ...]]  # (начало фразы, id героев, названных в ней)
+SPEECH_MIN_SEC = 12.0  # короче — кадры не переключаем: герои замелькали бы
+
+
+def _name_stems(stars: list[Star]) -> dict[int, list[tuple[str, int]]]:
+    """Слова имени, по которым героя не спутать с другим: у Валерия и Ирины Меладзе — только имена."""
+    def words(s: Star) -> list[str]:
+        return [w for w in re.findall(r"[^\W\d_]+", f"{s.name} {s.latin}".lower().replace("ё", "е")) if len(w) > 2]
+
+    def stem(w: str) -> tuple[str, int]:
+        return (w[:-1] if len(w) > 3 and w[-1] in "аеиоуыэюяйьaeiouy" else w), len(w) + 2
+
+    all_words = {s.id: words(s) for s in stars}
+    out: dict[int, list[tuple[str, int]]] = {}
+    for sid, own in all_words.items():
+        other = [w for k, ws in all_words.items() if k != sid for w in ws]
+        out[sid] = [st for st in map(stem, dict.fromkeys(own))
+                    if not any(w.startswith(st[0]) and len(w) <= st[1] for w in other)]
+    return out
+
+
+def who_is_said(sents: list[tuple[float, str]], stars: list[Star]) -> list[Said]:
+    """Кого из героев называет каждая фраза (по имени или фамилии в любом падеже)."""
+    stems = _name_stems(stars)
+    out: list[Said] = []
+    for t, text in sents:
+        said = re.findall(r"[^\W\d_]+", text.lower().replace("ё", "е"))
+        out.append((t, tuple(sid for sid, ss in stems.items()
+                             if any(w.startswith(st) and len(w) <= top for w in said for st, top in ss))))
+    return out
+
+
+def widen_parts(times: list[Span], speech: list[Said]) -> list[Span]:
+    """Блок размечен на одного героя, а в тексте заметно чаще назван другой (разметка нейросети ошиблась) — кадры
+    этого блока пойдут за рассказом, как в общем. На главы ролика не влияет."""
+    out: list[Span] = []
+    for t0, t1, ids in times:
+        n: dict[int, int] = {}
+        for t, said in speech:
+            if t0 <= t < t1:
+                for i in said:
+                    n[i] = n.get(i, 0) + 1
+        own = max((n.get(i, 0) for i in ids), default=0)
+        extra = [i for i in n if ids and i not in ids and n[i] >= max(3, 2 * own)]
+        out.append((t0, t1, (*ids, *extra)))
+    return out
+
+
+def speech_spans(speech: list[Said], t0: float, t1: float, ids: tuple[int, ...],
+                 media: dict[int, list[dict]]) -> list[Span]:
+    """Общий блок → куски «о ком речь сейчас». Имени во фразе нет — рассказ всё ещё о том же. Названы оба — кадры обоих.
+    Незнаменитый герой с парой фото показывается вместе с остальными: крутить одно фото минутами нельзя."""
+    have = tuple(i for i in ids if media.get(i)) or ids
+    rich = {i for i in have if sum(1 for it in media.get(i, []) if it.get("kind") != "video") >= FEW_PHOTOS}
+
+    def frames_for(who: tuple[int, ...]) -> tuple[int, ...]:
+        who = tuple(i for i in who if i in have)
+        return who if who and set(who) & rich else tuple([*who, *(i for i in have if i not in who)])
+
+    spans: list[list] = [[t0, t1, have]]
+    for t, said in speech:
+        who = tuple(i for i in said if i in ids)
+        if not who or t >= t1:
+            continue
+        who = frames_for(who)
+        if t <= t0 + 0.05:
+            spans[0][2] = who
+        elif set(who) != set(spans[-1][2]):
+            if t - spans[-1][0] < SPEECH_MIN_SEC:  # прошлый кусок мелькнул бы — его время уходит новому герою
+                spans[-1][2] = who
+            else:
+                spans[-1][1] = t
+                spans.append([t, t1, who])
+    if len(spans) > 1 and t1 - spans[-1][0] < SPEECH_MIN_SEC:
+        spans.pop()
+        spans[-1][1] = t1
+    out: list[Span] = []
+    for a, b, who in spans:
+        if out and set(out[-1][2]) == set(who):
+            out[-1] = (out[-1][0], b, out[-1][2])
+        else:
+            out.append((a, b, who))
+    return out
+
+
 def build_slots(
     parts: list[Span],
     media: dict[int, list[dict]],
@@ -765,11 +851,14 @@ def build_slots(
     *,
     rng: random.Random,
     neutral: list[dict] | None = None,
+    speech: list[Said] | None = None,
 ) -> list[dict]:
     """Блоки героев — только их кадры, ни один не повторяется во всём ролике (если хватило материала);
     вступление и заключение — из того, что осталось. Герой без своих кадров — нейтральные кадры без людей.
-    Стоковых видео здесь нет вообще."""
+    Стоковых видео здесь нет вообще. speech — о ком каждая фраза: в общем блоке (Хабенский и Собчак) кадры идут
+    за рассказом, а не вперемешку."""
     names = {s.id: s.name for s in stars}
+    shown_at: dict[str, float] = {}  # когда кадр показан последний раз — повторяем самые давние
     used: set[str] = set()
     slots_by_part: dict[int, list[dict]] = {}
     first = min(range(len(parts)), key=lambda k: parts[k][0]) if parts else -1
@@ -813,6 +902,40 @@ def build_slots(
         log(f"Люди: начало ролика — {len(lay)} видео с героем подряд ({spent:.0f}с)")
         return lay[-1]["end"] if lay else t0
 
+    def _lay_by_speech(t0: float, t1: float, ids: tuple[int, ...]) -> list[dict]:
+        """Общий блок: на каждом куске рассказа — кадры того, о ком он. Своих не хватило — его же самые давние."""
+        out: list[dict] = []
+        spent = 0.0
+        for a, b, who in speech_spans(speech or [], t0, t1, ids, media):
+            lists = [unused(sid) for sid in who]
+            photos = _round_robin([ph for ph, _v in lists])
+            videos = _round_robin([v for _p, v in lists])
+            seq: list[dict] = []
+            room = b - a
+            if videos and spent + _vid_len(videos[0]) <= (b - t0) * 0.34 and _vid_len(videos[0]) <= room:
+                seq.append(videos[0])
+                spent += _vid_len(videos[0])
+                room -= _vid_len(videos[0])
+            want = max(1, math.ceil(room / IMAGE_HOLD_TARGET)) if room > 0.05 else 0
+            take = photos[:want]
+            need = max(0, math.ceil(room / IMAGE_HOLD_MAX) - len(take)) if room > 0.05 else 0
+            if need:
+                fresh = {it["path"] for it in take}
+                old = [it for sid in who for it in media.get(sid, []) if it.get("kind") != "video" and it["path"] not in fresh]
+                take += sorted(old, key=lambda it: shown_at.get(it["path"], -1.0))[:need]
+            seq = [*seq, *take]
+            hold = max(IMAGE_HOLD, min(IMAGE_HOLD_MAX, room / max(1, len(take))))
+            pool = recycle_pool(who)
+            last = out[-1]["path"] if out else ""
+            if not seq or seq[0]["path"] == last:
+                seq = [it for it in seq if it["path"] != last] or [it for it in pool if it["path"] != last][:1]
+            lay = _lay(seq, a, b, hold, names, rng, pool)
+            for sl in lay:
+                used.add(sl["path"])
+                shown_at[sl["path"]] = sl["end"]
+            out += lay
+        return out
+
     # сначала блоки героев (в порядке ролика), потом вступление/заключение из остатка
     order = sorted(range(len(parts)), key=lambda k: (not parts[k][2], k))
     # начало — раньше всех: иначе видео героя уже разошлись бы по середине ролика
@@ -824,11 +947,14 @@ def build_slots(
             if t1 - t0 < 0.05:
                 continue
         seconds = t1 - t0
+        if speech and len(ids) > 1 and any(media.get(i) for i in ids):
+            slots_by_part.setdefault(k, []).extend(_lay_by_speech(t0, t1, ids))
+            continue
         if ids:
             lists = [unused(sid) for sid in ids]
             photos = _round_robin([p for p, _v in lists])
             videos = _round_robin([v for _p, v in lists])
-            if not photos and not videos:
+            if not any(media.get(i) for i in ids):  # свои просто кончились — ниже повторятся они же
                 log(f"Люди: у «{', '.join(names.get(i, str(i)) for i in ids)}» нет своих фото — ставлю нейтральные кадры без людей")
                 photos = [it for it in (neutral or []) if it["path"] not in used] or list(neutral or [])
         else:
@@ -1082,7 +1208,8 @@ def collect_people_timeline(
                 {"v": CAST_VERSION, "stars": [], "parts": [], "n": len(sents), "people": False}, ensure_ascii=False),
                 encoding="utf-8")
             return None
-        show = _lend_star(times, media, stars, seconds) if strict else times
+        speech = who_is_said(sents, stars)
+        show = _lend_star(widen_parts(times, speech), media, stars, seconds) if strict else times
         lost = [s.name for s in stars if s.celebrity and not media.get(s.id) and seconds.get(s.id)]
         if strict and lost:
             raise no_photos(f"не нашёл фото — {', '.join(lost)}")
@@ -1104,9 +1231,12 @@ def collect_people_timeline(
 
     unique = (sum(1 for v in media.values() for it in v) + len(neutral))
     need_unique = frames_floor(end)
+    if strict and unique < min_star_frames(end):
+        raise no_photos(f"разных фото и видео героев всего {unique} — похоже, поиск не сработал")
     if strict and unique < need_unique:
-        raise no_photos(f"разных фото и видео героев {unique}, нужно не меньше {need_unique}")
-    if unique < need_unique:
+        # 80 — ориентир, а не запрет: больше хороших кадров звезды нет — ролик выходит с тем, что есть
+        log(f"Люди: разных фото и видео героев {unique} из желаемых {need_unique} — больше не нашлось, собираю из того, что есть")
+    elif unique < need_unique:
         log(f"Люди: разных кадров всего {unique} (нужно не меньше {need_unique}) — "
             "подбираю по теме, как обычно")
         shutil.rmtree(run_dir / "pool", ignore_errors=True)
@@ -1114,7 +1244,8 @@ def collect_people_timeline(
             {"v": CAST_VERSION, "stars": [], "parts": [], "n": len(sents), "people": False}, ensure_ascii=False),
             encoding="utf-8")
         return None
-    slots = build_slots(show, media, stars, rng=random.Random(req.seed), neutral=neutral)
+    slots = build_slots(show, media, stars, rng=random.Random(req.seed), neutral=neutral,
+                        speech=speech)
     wrong = foreign_slots(slots, show, stars)
     if wrong:  # так быть не должно: лучше остановиться, чем показать Никулина на рассказе про Миронова
         raise MediaError(f"Внутренняя ошибка раскладки: {len(wrong)} кадров не того героя в блоке ({wrong[0]['star']})")
@@ -1163,7 +1294,7 @@ WANT_PHOTOS_PER_VIDEO = 100
 
 
 def frames_floor(end: float) -> int:
-    """Разных кадров в ролике — не меньше этого (короткий ролик — пропорционально)."""
+    """Разных кадров в ролике — ориентир (короткий ролик — пропорционально)."""
     return round(MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0))
 
 
@@ -1210,7 +1341,7 @@ def _report(stars: list[Star], media: dict[int, list[dict]], slots: list[dict], 
     warnings: list[str] = []
     scale = min(1.0, end / 1200.0)  # короткий ролик столько не требует
     if len(shown_p) < MIN_PHOTOS_PER_VIDEO * scale:
-        warnings.append(f"уникальных фото {len(shown_p)} (нужно не меньше {round(MIN_PHOTOS_PER_VIDEO * scale)})")
+        warnings.append(f"уникальных фото {len(shown_p)} (ориентир — от {round(MIN_PHOTOS_PER_VIDEO * scale)})")
     for name, c in per.items():
         if c["photos"] < 8:
             warnings.append(f"у «{name}» мало фото: {c['photos']}")
