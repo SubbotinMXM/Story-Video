@@ -44,6 +44,7 @@ class TextSourceTests(unittest.TestCase):
                 return Result("Новый рассказ. " * 300, "Название")
 
             with mock.patch.object(rr, "REWRITES_DIR", Path(tmp)), mock.patch.object(rr, "rewrite_llm", fake_llm), \
+                    mock.patch("engine.slides.llm_client.LLMClient.complete", side_effect=RuntimeError("без сети")), \
                     mock.patch.object(rr, "fetch_source", side_effect=AssertionError("сеть не нужна")), \
                     mock.patch("engine.rewrite.review.review_story", lambda story, **kw: __import__("engine.rewrite.review", fromlist=["Review"]).Review(story)):
                 out = rr.rewrite_video(rr.RewriteRequest(url="", prompt="Перепиши {языке}", llm=("k", "u", ""),

@@ -134,8 +134,13 @@ def run_media_stage(
     try:
         done = _run_media_stage(req, cancel=cancel, on_progress=on_progress)
         # последняя страховка для любого режима: мало разных кадров — ролик не собираем и не выкладываем
+        from engine.slides.people_guard import check
         from engine.slides.pool_floor import check_timeline
 
+        alien = check(req.run_dir)
+        if alien:  # ролик про звёзд, а в монтаже сток, AI или кадр без героя — такой ролик не собираем никогда
+            raise MediaError(f"В ролике про звёзд {len(alien)} посторонних кадров ({alien[0].get('provider')}: "
+                             f"{str(alien[0].get('query') or '')[:60]}) — не собираю. Нажми «Продолжить» — подбор повторится.")
         try:
             check_timeline(req.run_dir)
         except MediaError as exc:

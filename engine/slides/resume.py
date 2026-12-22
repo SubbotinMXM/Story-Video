@@ -11,6 +11,7 @@ from engine.slides import checkpoint as cp
 from engine.slides.chunks_pipeline import ChunksStageResult
 from engine.core.logutil import log
 from engine.slides.media_pipeline import MediaStageResult
+from engine.slides.people_guard import is_stale
 from engine.slides.paths import (
     AUDIO_NAME,
     CHUNKS_NAME,
@@ -69,6 +70,8 @@ def timeline_matches(run_dir: Path, *, strict: bool, full: bool = False) -> bool
     raw = _read_timeline(run_dir)
     if raw is None or not has_stock(run_dir):
         return False
+    if is_stale(run_dir, raw):
+        return False  # ролик про звёзд с посторонними кадрами или подобран до этого правила — подбираем заново
     if raw.get("variant") == "stars":
         return bool(raw.get("slots"))  # ролик про людей — кадры по героям в любом режиме
     if raw.get("person") and raw.get("mode") == "theme_pool" and raw.get("images"):

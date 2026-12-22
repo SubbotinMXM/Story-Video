@@ -203,6 +203,7 @@ def collect_person_pool(
     max_images_queries: int = 16,
     max_cands: int | None = None,
     only_plan: bool = False,
+    known_face_only: bool = False,  # лицо героя не опознано — не брать никого (а не «любые лица по его имени»)
 ) -> tuple[list[dict], list[dict], int, int]:
     """Пул только с героем → (videos, images, отбраковано видео, картинок).
     anchors — точные запросы (имя + кто это + годы): лицо героя узнаём по их выдаче, а не по всем
@@ -348,6 +349,11 @@ def collect_person_pool(
             if h not in keep:
                 h["trial"].unlink(missing_ok=True)
         got = keep
+    elif photo and known_face_only:
+        log(f"Герой: лицо «{name}» не опознано — чужие лица не беру")
+        for h in got:
+            h["trial"].unlink(missing_ok=True)
+        return [], [], 0, rejected_i + len(got)
     elif photo:
         log("Герой: лицо не опознано — беру фото с лицами по его имени")
 
@@ -408,6 +414,11 @@ def collect_person_pool(
             if photo:
                 vecs = [v for s in shots for v in faces.face_embeddings(s)]
                 fine = bool(vecs) and (hero is None or faces.hero_score(vecs, hero) >= faces.HERO_MATCH)
+                if fine and known_face_only and hero is not None:
+                    # герой — почти в каждом кадре, а не мелькнул один раз между слайдами с цитатами
+                    per_shot = [faces.face_embeddings(s) for s in shots]
+                    seen = sum(1 for v in per_shot if v and faces.hero_score(v, hero) >= faces.HERO_MATCH)
+                    fine = seen >= math.ceil(len(shots) * 0.6)
             else:
                 fine = bool(shots) and _is_depiction(shots[len(shots) // 2], name)
             for s in shots:

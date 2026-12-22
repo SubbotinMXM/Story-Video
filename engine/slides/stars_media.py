@@ -11,7 +11,9 @@
    проверка по лицу: на кадре именно он. Коллажи, водяные знаки и крупный текст отсекает зрячая LLM.
 4. В блоке героя — только его кадры, без повторов во всём ролике (повтор — только если материала
    не хватило, и тогда медленнее смена кадров, а не те же снимки подряд). Видео расставлены ровно.
-   Если собственных видео мало — между блоками атмосферные стоковые видео без людей.
+5. Стоковых и AI-кадров в роликах про звёзд НЕТ ни при каких условиях (celebrity в разметке, people_guard):
+   начало — видео с самим героем, если они нашлись, нет — сразу его лучшие фото. Не хватило фото — добор, потом
+   остановка с понятной причиной, а не подбор «по теме».
 """
 
 from __future__ import annotations
@@ -21,8 +23,6 @@ import math
 import random
 import re
 import shutil
-import threading
-import time
 from concurrent.futures import as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -40,28 +40,25 @@ from engine.slides import checkpoint as cp
 from engine.slides.ffprobe_util import probe_duration
 from engine.slides.hook import head_rank
 from engine.slides.media_pipeline import MediaError, MediaRequest, MediaStageResult, _build_clients
+from engine.slides.people_guard import CAST_VERSION, STARS_NAME
 from engine.slides.paths import AUDIO_NAME, SCRIPT_NAME, TIMELINE_NAME, TIMINGS_NAME
 from engine.slides.story_context import StoryContext
 from engine.slides.theme_plan import ThemePlan, ensure_theme_plan
 
-STARS_NAME = "stars.json"
-CAST_VERSION = 2  # формат разметки; старые stars.json (по одной фразе на героя) пересчитываются
 IMAGE_HOLD = 4.5  # секунд на фото (если снимков много)
 IMAGE_HOLD_TARGET = 6.0  # на сколько секунд фото рассчитан запас при подборе
 IMAGE_HOLD_MAX = 8.0  # снимков мало — держим дольше, но не больше
 VIDEO_MAX = 6.0
-# начало ролика цепляет динамикой: первые OPEN_SEC — подряд видео (5–8 штук), если хорошие есть;
-# нет — самые качественные фото. Видео для начала: атмосферные стоковые без лиц, а если ролик начинается
-# с главы героя — ещё его собственные видео. Чужих героев в начало не берём: главы героев не трогаем.
+# начало ролика цепляет динамикой: первые OPEN_SEC — подряд видео с самим героем, сколько нашлось (до OPEN_VIDEOS).
+# Нет ни одного — сразу его лучшие фото. Чужие и стоковые видео сюда не ставим никогда.
 OPEN_SEC = 60.0
 OPEN_VIDEOS = 8
-OPEN_VIDEOS_MIN = 3  # меньше — видео идут вразбивку, начало — лучшие фото
-BROLL_BUDGET_SEC = 240  # на атмосферные видео — не дольше (долгие загрузки не должны держать ролик)
+TOPUP_ROUNDS = 4  # кругов добора фото: разные слова, имя латиницей
+FEW_PHOTOS = 8  # у незнаменитого героя (бабушка звезды) фото меньше — блок дополняют фото главной звезды
 MAX_CHAPTERS_TOTAL = 12  # блоков вместе со вступлением и заключением
 EDGE_MIN_SEC = 15.0  # вступление/заключение короче — присоединяются к соседнему блоку
 MIN_BLOCK_RANGE = (45.0, 100.0)  # самый короткий блок героя: длина ролика / 12, но в этих пределах
 JUDGE_THREADS = 18
-BROLL_WORKERS = 3
 STAR_WORKERS = 5  # героев ищем одновременно (поиск картинок через браузер: больше — Bing рвёт соединение)
 _MODEL_TRIES = 3
 # слова в причине отказа LLM, из-за которых фото звезды не берём (лицо — проверено по лицу)
@@ -90,6 +87,8 @@ def _prompt(sents: list[tuple[float, str]], *, duration: float, hint: str = "") 
         "1. Герои — люди, которым посвящены отдельные большие куски рассказа (не те, кого упомянули мимоходом). "
         "Ролик про одного человека — один герой. Если ролик не о людях как личностях (их жизнь, карьера, отношения, "
         "скандалы), а о событии, войне, стране, открытии, природе — people=false и пустой список stars.\n"
+        "   Скандал, суд, увольнение, закулисье, концерт или театр, где главные действующие лица — известные артисты, "
+        "ведущие, продюсеры, — это ролик О ЛЮДЯХ: people=true, назови этих известных людей героями.\n"
         "2. Блок — НЕПРЕРЫВНЫЙ кусок текста, где рассказ именно про этого героя. Всё, что в нём сказано про других людей, "
         "остаётся внутри блока (они — фон, их фото не нужны). Если кусок целиком про отношения двух-трёх людей "
         "(дуэт, вражда, дружба, общая работа) и разделить по героям нельзя — это один блок со списком их id.\n"
@@ -114,13 +113,16 @@ def _prompt(sents: list[tuple[float, str]], *, duration: float, hint: str = "") 
         "- works — до 5 фильмов, ролей, песен, спектаклей или событий, которые в ролике связаны именно с ним "
         "(по ним ищутся кадры из фильмов и со съёмок; названия как их знают зрители: «Д'Артаньян и три мушкетёра»). "
         "Только то, что действительно названо в тексте;\n"
+        "- celebrity — true, если это публичная звезда: актёр, певец, музыкант, танцовщик, режиссёр, писатель, "
+        "телеведущий, продюсер, блогер, модель, спортсмен, современный политик; false — если нет: родственник звезды, "
+        "сам не известный, инженер, учёный, изобретатель, военный, историческая личность;\n"
         "- doubt — пусто; заполняй, только если даже по тексту непонятно, какой из двух реальных людей с таким "
         "именем имеется в виду (перечисли обоих коротко).\n"
         "Тёзки и однофамильцы: ролик обычно однороден — если большинство героев советские артисты, то и этот герой "
         "советский артист той же эпохи, а не современный тёзка. Уточнения пользователя (если есть) — главнее всего.\n"
         + (f"{hint}\n" if hint else "")
         + '\nОтвет: {"people": true, "stars": [{"id": 1, "name": "...", "latin": "...", "search": "...", "kind": "photo", '
-        '"years": "...", "who": "...", "works": ["..."], "doubt": ""}], '
+        '"years": "...", "who": "...", "works": ["..."], "celebrity": true, "doubt": ""}], '
         '"parts": [{"i": номер фразы, где блок начинается, "stars": [id героев блока; [] — вступление или заключение]}]}\n'
         "Блоки идут по порядку, первый — с фразы [0].\n\n"
         f"Фразы ролика (длительность {_clock(duration)}):\n" + "\n".join(lines)
@@ -138,6 +140,7 @@ class Star:
     who: str = ""  # «советский актёр театра и кино» — поиск фото с уточнением (не тёзка)
     doubt: str = ""
     works: list[str] = field(default_factory=list)  # фильмы/роли/песни из рассказа — по ним ищутся кадры
+    celebrity: bool = True  # публичная звезда; не ясно — считаем звездой: тогда никаких стоков
 
 
 @dataclass
@@ -145,6 +148,11 @@ class Cast:
     stars: list[Star]
     parts: list[Part]
     people: bool = True  # ролик о людях как личностях (для тем «история»/«другое» это условие включения)
+
+    @property
+    def strict(self) -> bool:
+        """Ролик про звёзд: только их фото и видео, запасного подбора «по теме» нет."""
+        return any(s.celebrity for s in self.stars)
 
 
 def doubt_message(doubts: list[str], where: str) -> str:
@@ -156,8 +164,10 @@ class CastDoubt(MediaError):
     """Непонятно, какой из двух реальных людей имеется в виду — спрашиваем пользователя."""
 
 
-def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, duration: float = 0.0, hint: str = "") -> Cast:
-    """Герои и блоки ролика. Не вышло — MediaError."""
+def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, duration: float = 0.0, hint: str = "",
+              confirm_empty: bool = False) -> Cast:
+    """Герои и блоки ролика. Не вышло — MediaError. confirm_empty — ролик точно о человеке: ответ «героев нет»
+    должна подтвердить вторая модель (иначе ролик про звезду ушёл бы в подбор «по теме», со стоками)."""
     from engine.slides import llm_models
     from engine.slides.llm_client import LLMClient
 
@@ -167,6 +177,7 @@ def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, dura
     user = _prompt(sents, duration=duration, hint=hint) + (
         f"\n\nУТОЧНЕНИЯ ПОЛЬЗОВАТЕЛЯ О ГЕРОЯХ (главнее всего):\n{notes[:3000]}" if notes else "")
     last = ""
+    empty = 0
     for use in list(dict.fromkeys([m for m in [model, *llm_models.chain(base, key, "smart")] if m]))[:_MODEL_TRIES]:
         client = None
         try:
@@ -185,6 +196,11 @@ def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, dura
                 log("Люди: " + "; ".join(f"{s.name} — {s.who or '?'} ({s.years})" for s in cast.stars))
                 return cast
             if re.search(r'"stars"\s*:\s*\[\s*\]', raw or ""):
+                empty += 1
+                if confirm_empty and empty < 2:
+                    log("Люди: модель не нашла героев в ролике о человеке — переспрашиваю другую")
+                    last = "LLM не нашёл героев в тексте"
+                    continue
                 log("Люди: в тексте нет героев, которым посвящены части ролика")
                 return Cast([], [], people=False)  # ответ «героев нет» — тоже ответ, другую модель не спрашиваем
             last = "LLM не нашёл героев в тексте"
@@ -228,7 +244,7 @@ def _parse_cast(raw: str, n_sents: int) -> Cast:
         works = [" ".join(str(w).split())[:80] for w in (s.get("works") or []) if str(w).strip()] if isinstance(s.get("works"), list) else []
         stars.append(Star(sid, name, str(s.get("latin") or name).strip(), str(s.get("search") or name).strip(),
                           kind, str(s.get("years") or "").strip(), str(s.get("who") or "").strip(),
-                          str(s.get("doubt") or "").strip(), works[:5]))
+                          str(s.get("doubt") or "").strip(), works[:5], s.get("celebrity") is not False))
     known = {s.id for s in stars}
     parts: list[Part] = []
     for p in data.get("parts") or []:
@@ -399,22 +415,30 @@ _EN_TOPUP = ("", "photo", "actor", "young", "in role", "with wife", "with collea
              "on set", "on stage", "rare photos", "film stills", "1960s", "1970s", "1980s", "1990s", "2000s", "older")
 
 
-def topup_queries(star: Star, name: str) -> list[str]:
+_RU_MORE = ("биография", "личная жизнь", "концерт", "на премьере", "крупный план", "в детстве", "с детьми", "с друзьями", "улыбается",
+            "за кулисами", "на церемонии", "в студии", "чёрно-белое фото", "семейное фото", "последние фото", "2010-е", "2020-е")
+_EN_MORE = ("biography", "personal life", "concert", "premiere", "close-up", "childhood", "with children", "with friends", "smiling",
+            "backstage", "award ceremony", "in studio", "black and white photo", "family photo", "last photo", "2010s", "2020s")
+
+
+def topup_queries(star: Star, name: str, more: bool = False) -> list[str]:
     """Добор фото, когда первого прохода не хватило: те же герои, другие слова — другие снимки."""
     cyr = bool(re.search("[а-яё]", name, re.I))
+    if more:  # третий и четвёртый круг: первые слова уже искали
+        return [f"{name} {x}" for x in (_RU_MORE if cyr else _EN_MORE)]
     out = [f"{name} {x}".strip() for x in (_RU_TOPUP if cyr else _EN_TOPUP)]
     for w in star.works[:5]:
         out += [f"{name} {w} фото" if cyr else f"{name} {w} photo"]
     return list(dict.fromkeys(out))
 
 
-def _star_plan(plan: ThemePlan, star: Star, name: str, *, extra: bool = False) -> ThemePlan:
+def _star_plan(plan: ThemePlan, star: Star, name: str, *, extra: bool = False, more_words: bool = False) -> ThemePlan:
     """Запросы на этого героя: его имя, его эпоха (не всего ролика); с уточнением «кто это» — первыми,
     чтобы в выдаче не преобладал тёзка."""
     ctx = StoryContext(era=star.years or plan.context.era, place="", characters=[name],
                        subject="person", person_era=star.kind)
     hinted = anchor_queries(star, name)
-    more = topup_queries(star, name) if extra else variant_queries(star, name)
+    more = topup_queries(star, name, more_words) if extra else variant_queries(star, name)
     return ThemePlan(context=ctx, summary=plan.summary, video_queries=hinted[:1], image_queries=[*hinted, *more])
 
 
@@ -446,7 +470,9 @@ def collect_star(
 def top_up_star(http, clients, plan: ThemePlan, star: Star, *, seconds: float, run_dir: Path, cancel: CancelToken | None,
                 heroes: int, round_no: int, missing: int) -> list[dict]:
     """Добор фото героя другими запросами (без кавычек, десятилетия, «с коллегами»…) → новые фото."""
-    _v, images = _collect_by_name(http, clients, plan, star, star.search, seconds=seconds, run_dir=run_dir, cancel=cancel,
+    # круги 1 и 3 — имя как его ищут, 2 и 4 — латиницей (другая выдача); 3 и 4 — другие слова
+    name = star.latin if round_no % 2 == 0 and star.latin else star.search
+    _v, images = _collect_by_name(http, clients, plan, star, name, more_words=round_no > 2, seconds=seconds, run_dir=run_dir, cancel=cancel,
                                   heroes=heroes, subdir=f"s{star.id:02d}t{round_no}", extra=True, image_need=max(12, missing))
     return images
 
@@ -467,7 +493,7 @@ def photo_targets(seconds: float, heroes: int) -> tuple[int, int]:
 
 def _collect_by_name(http, clients, plan: ThemePlan, star: Star, name: str, *, seconds: float, run_dir: Path,
                      cancel: CancelToken | None, heroes: int = 2, subdir: str = "", extra: bool = False,
-                     image_need: int | None = None) -> tuple[list[dict], list[dict]]:
+                     image_need: int | None = None, more_words: bool = False) -> tuple[list[dict], list[dict]]:
     from engine.slides.person_media import collect_person_pool
 
     pool = run_dir / "pool" / (subdir or f"s{star.id:02d}")
@@ -481,12 +507,12 @@ def _collect_by_name(http, clients, plan: ThemePlan, star: Star, name: str, *, s
     image_need = math.ceil((image_need or want) * 1.3)  # запас: коллажи и фото с надписями потом уберёт проверка LLM
     try:
         videos, images, _rv, _ri = collect_person_pool(
-            http, clients, _star_plan(plan, star, name, extra=extra), name=name, anchors=anchor_queries(star, name),
+            http, clients, _star_plan(plan, star, name, extra=extra, more_words=more_words), name=name, anchors=anchor_queries(star, name),
             kind="photo" if star.kind == "photo" else "ancient",
             rng=random.Random(star.id), pool=pool, trials=trials, frames=frames, cancel=cancel,
             progress=lambda _p, m: log(f"{star.name}: {m}"), pct_lo=0.0, pct_hi=1.0,
             image_need=image_need, video_need=video_need,
-            max_images_queries=26, max_cands=min(260, max(140, image_need * 3)), only_plan=extra,
+            max_images_queries=26, max_cands=min(260, max(140, image_need * 3)), only_plan=extra, known_face_only=True,
         )
     finally:
         shutil.rmtree(trials, ignore_errors=True)
@@ -501,15 +527,9 @@ def _collect_by_name(http, clients, plan: ThemePlan, star: Star, name: str, *, s
 # герой без единого своего фото: кадры без людей по теме «знаменитости», а не чужое лицо
 _NEUTRAL_QUERIES = ("theater stage curtain spotlight", "vintage film camera", "old film reel", "empty cinema hall",
                     "stage lights concert", "microphone on stage", "film clapperboard", "red carpet event lights")
-# атмосферные стоковые видео без людей — между блоками, если у героев своих видео мало
-_BROLL_QUERIES = ("film camera lens close up", "cinema projector light beam", "vintage film reel rolling",
-                  "theater stage curtain opening", "old television static screen", "film clapperboard",
-                  "stage spotlight empty theatre", "vintage microphone close up", "old movie theater seats",
-                  "camera crane on film set", "camera flash photographers lights", "retro cassette tape recorder")
-
 
 def neutral_media(http: httpx.Client, clients: dict, run_dir: Path, need: int = 8) -> list[dict]:
-    """Нейтральные кадры со стоков, на которых нет лиц (проверка по лицу)."""
+    """Нейтральные кадры без лиц — только для роликов НЕ про звёзд (учёные, исторические лица)."""
     from engine.slides import faces
     from engine.slides.media_pipeline import _download, _search_source
 
@@ -531,89 +551,6 @@ def neutral_media(http: httpx.Client, clients: dict, run_dir: Path, need: int = 
             break
     log(f"Люди: нейтральных кадров без людей — {len(out)}")
     return out
-
-
-def broll_videos(http: httpx.Client, clients: dict, run_dir: Path, need: int, *, cancel: CancelToken | None = None,
-                 queries: list[str] | None = None, stop: threading.Event | None = None) -> list[dict]:
-    """Короткие стоковые видео без лиц — «дыхание» между блоками героев. Сначала по теме ролика (место, эпоха,
-    предметы из рассказа — queries), потом про кино/сцену/съёмки вообще."""
-    if need <= 0:
-        return []
-    from engine.slides import faces
-    from engine.slides.media_pipeline import _download, _search_source
-    from engine.slides.ffprobe_util import is_landscape, video_height_ok
-    from engine.slides.source_mix import MIN_HEIGHT
-    from engine.slides.theme_media import _extract_frames
-
-    dest = run_dir / "pool" / "broll"
-    frames = dest / "_f"
-    dest.mkdir(parents=True, exist_ok=True)
-    frames.mkdir(parents=True, exist_ok=True)
-    out: list[dict] = []
-    seen: set[str] = set()
-    lock = threading.Lock()
-    started = time.monotonic()
-    taken = [0]  # номера файлов
-
-    def one_query(q: str) -> None:
-        if cancel:
-            cancel.check()
-        with lock:
-            if len(out) >= need or time.monotonic() - started > BROLL_BUDGET_SEC or (stop is not None and stop.is_set()):
-                return
-        for cand in _search_source(clients, "stocks", q, prefer_video=True, rng=random.Random(len(q)))[:4]:
-            with lock:
-                if (len(out) >= need or cand.kind != "video" or cand.id in seen or time.monotonic() - started > BROLL_BUDGET_SEC
-                        or (stop is not None and stop.is_set())):
-                    return
-                seen.add(cand.id)
-                n = taken[0]
-                taken[0] += 1
-            path = dest / f"b{n:02d}.mp4"
-            if not _download(http, cand.download_url, path, retries=1, max_seconds=40.0, max_bytes=45_000_000, connect_timeout=6.0):
-                path.unlink(missing_ok=True)
-                continue
-            dur = probe_duration(path)
-            if dur < 2.0 or not is_landscape(path) or not video_height_ok(path, MIN_HEIGHT):
-                path.unlink(missing_ok=True)
-                continue
-            shots = _extract_frames(path, frames, min(dur, 10.0))
-            has_face = any(faces.face_embeddings(s) for s in shots)
-            for s_ in shots:
-                s_.unlink(missing_ok=True)
-            if has_face:
-                path.unlink(missing_ok=True)  # в кадре человек — это мог бы быть «чужой» герой
-                continue
-            with lock:
-                if len(out) >= need:
-                    path.unlink(missing_ok=True)
-                    return
-                out.append({"path": str(path.relative_to(run_dir)), "kind": "video", "provider": cand.provider,
-                            "id": cand.id, "query": q, "duration": round(dur, 3), "star": 0})
-            return
-
-    try:
-        # запросы параллельно: раньше по одному, и это было 2–3 минуты простоя
-        with ThreadPoolExecutor(max_workers=BROLL_WORKERS) as ex:
-            list(ex.map(one_query, [*(queries or []), *_BROLL_QUERIES]))
-    finally:
-        shutil.rmtree(frames, ignore_errors=True)
-    if time.monotonic() - started > BROLL_BUDGET_SEC:
-        log(f"Люди: атмосферные видео — вышло {BROLL_BUDGET_SEC // 60} мин, беру что есть ({len(out)})")
-    out.sort(key=lambda it: it["path"])
-    log(f"Люди: атмосферных видео без людей — {len(out)} (нужно {need})")
-    return out
-
-
-def _stop_broll(bg: ThreadPoolExecutor | None, stop: threading.Event, wait_sec: float = 20.0) -> None:
-    """Остановить фоновый поиск атмосферных видео и дождаться конца текущей загрузки (не дольше wait_sec)."""
-    stop.set()
-    if bg is None:
-        return
-    bg.shutdown(wait=False, cancel_futures=True)
-    t0 = time.monotonic()
-    while any(t.is_alive() for t in getattr(bg, "_threads", ())) and time.monotonic() - t0 < wait_sec:
-        time.sleep(0.2)
 
 
 def _clean_by_judge(judge, star: Star, items: list[dict], run_dir: Path) -> list[dict]:
@@ -669,6 +606,50 @@ def _clean_by_judge(judge, star: Star, items: list[dict], run_dir: Path) -> list
             (run_dir / it["path"]).unlink(missing_ok=True)
             continue
         keep.append(it)
+    return keep
+
+
+def _clean_videos(judge, star: Star, videos: list[dict], run_dir: Path) -> list[dict]:
+    """Видео героя — только чистые: ни слайдов с цитатами, ни титров, ни рамок, ни коллажей. Видео желательны, но не
+    обязательны, поэтому строго: проверка не ответила или нашла любой изъян — видео не берём, пойдут фото."""
+    if not videos:
+        return []
+    if judge is None or not judge.enabled:
+        log(f"Люди: {star.name} — видео проверить нечем, ставлю фото")
+        for it in videos:
+            (run_dir / it["path"]).unlink(missing_ok=True)
+        return []
+    from engine.slides.theme_media import _extract_frames
+
+    def flaw(n: int) -> str:
+        it = videos[n]
+        frames = run_dir / "pool" / f"_look{star.id:02d}_{n:02d}"
+        frames.mkdir(parents=True, exist_ok=True)
+        try:
+            shots = _extract_frames(run_dir / it["path"], frames, float(it.get("duration") or VIDEO_MAX))
+            if not shots:
+                return "кадры не извлеклись"
+            for shot in shots:
+                v = judge.pool().rate(shot, star.search)
+                if v is None or v.reject:
+                    return (v.reject if v is not None else "") or "проверка не ответила"
+            return ""
+        except CancelledErrorBase:
+            raise
+        except Exception as exc:
+            return f"проверка не ответила: {str(exc)[:80]}"
+        finally:
+            shutil.rmtree(frames, ignore_errors=True)
+
+    with ThreadPoolExecutor(max_workers=min(6, len(videos))) as ex:
+        flaws = list(ex.map(flaw, range(len(videos))))
+    keep: list[dict] = []
+    for it, why in zip(videos, flaws):
+        if why:
+            log(f"Люди: {star.name} — убрал видео ({why})")
+            (run_dir / it["path"]).unlink(missing_ok=True)
+        else:
+            keep.append(it)
     return keep
 
 
@@ -778,31 +759,14 @@ def build_slots(
     *,
     rng: random.Random,
     neutral: list[dict] | None = None,
-    broll: list[dict] | None = None,
 ) -> list[dict]:
     """Блоки героев — только их кадры, ни один не повторяется во всём ролике (если хватило материала);
     вступление и заключение — из того, что осталось. Герой без своих кадров — нейтральные кадры без людей.
-    Между блоками — атмосферные видео без людей, пока они есть."""
+    Стоковых видео здесь нет вообще."""
     names = {s.id: s.name for s in stars}
     used: set[str] = set()
     slots_by_part: dict[int, list[dict]] = {}
-    # атмосферные видео — поровну по времени между блоками (длинным больше), каждое — один раз
-    alloc: dict[int, list[dict]] = {}
-    pool_b = list(broll or [])
     first = min(range(len(parts)), key=lambda k: parts[k][0]) if parts else -1
-    open_b: list[dict] = []  # атмосферные видео на начало ролика — в первую очередь
-    if first >= 0:
-        room = min(OPEN_SEC, parts[first][1] - parts[first][0])
-        while pool_b and len(open_b) < OPEN_VIDEOS and sum(_vid_len(v) for v in open_b) < room - 1.0:
-            open_b.append(pool_b.pop(0))
-    longs = [k for k, (t0, t1, _i) in enumerate(parts) if t1 - t0 >= 40 and k != first]
-    total = sum(parts[k][1] - parts[k][0] for k in longs) or 1.0
-    rest_b = len(pool_b)  # после начала ролика
-    for k in sorted(longs, key=lambda j: -(parts[j][1] - parts[j][0])):
-        take = max(1, round(rest_b * (parts[k][1] - parts[k][0]) / total))
-        alloc[k], pool_b = pool_b[:take], pool_b[take:]
-    for k, extra_b in zip(longs, pool_b):  # остаток — по одному в блоки по очереди
-        alloc.setdefault(k, []).append(extra_b)
 
     def unused(sid: int) -> tuple[list[dict], list[dict]]:
         items = [it for it in media.get(sid, []) if it["path"] not in used]
@@ -817,16 +781,12 @@ def build_slots(
         return out or list(neutral or [])
 
     def _open_part(k: int, t0: float, t1: float, ids: tuple[int, ...]) -> float:
-        """Первые OPEN_SEC начала — подряд видео: свои видео героя (если начало — его глава) вперемешку
-        с атмосферными. Видео меньше OPEN_VIDEOS_MIN — не выдумываем, начало соберётся из лучших фото.
-        Возвращает, откуда продолжать блок."""
-        own: list[dict] = []
-        for sid in ids:
-            own += [it for it in media.get(sid, []) if it.get("kind") == "video" and it["path"] not in used]
-        vids = _round_robin([own, open_b])
-        if len(vids) < OPEN_VIDEOS_MIN:
-            alloc.setdefault(k, []).extend(open_b)  # мало — пусть идут вразбивку по блоку, как раньше
-            return t0
+        """Первые OPEN_SEC начала — подряд видео с самим героем, сколько есть. Ни одного — начало соберётся из его
+        лучших фото. Возвращает, откуда продолжать блок."""
+        own = [s.id for s in stars if media.get(s.id)]
+        ids = ids or (tuple(own) if len(own) == 1 else ())  # герой один — вступление тоже про него
+        vids = _round_robin([[it for it in media.get(sid, []) if it.get("kind") == "video" and it["path"] not in used]
+                             for sid in ids])
         room = min(OPEN_SEC, t1 - t0)
         seq: list[dict] = []
         spent = 0.0
@@ -837,21 +797,24 @@ def build_slots(
             spent += _vid_len(v)
         while seq and 0.05 < t1 - (t0 + spent) < 1.5:  # не оставлять огрызок блока меньше полутора секунд
             spent -= _vid_len(seq.pop())
-        alloc.setdefault(k, []).extend(v for v in open_b if v not in seq)
+        if not seq:
+            return t0
         end = t0 + spent
         lay = _lay(seq, t0, end, IMAGE_HOLD, names, rng, [])
         for sl in lay:
             used.add(sl["path"])
         slots_by_part[k] = lay
-        log(f"Люди: начало ролика — {len(lay)} видео подряд ({spent:.0f}с)")
+        log(f"Люди: начало ролика — {len(lay)} видео с героем подряд ({spent:.0f}с)")
         return lay[-1]["end"] if lay else t0
 
     # сначала блоки героев (в порядке ролика), потом вступление/заключение из остатка
     order = sorted(range(len(parts)), key=lambda k: (not parts[k][2], k))
+    # начало — раньше всех: иначе видео героя уже разошлись бы по середине ролика
+    opened = _open_part(first, *parts[first]) if first >= 0 else 0.0
     for k in order:
         t0, t1, ids = parts[k]
         if k == first:
-            t0 = _open_part(k, t0, t1, ids)
+            t0 = opened
             if t1 - t0 < 0.05:
                 continue
         seconds = t1 - t0
@@ -868,7 +831,7 @@ def build_slots(
             videos = _round_robin([v for _p, v in lists])
         if k == first:
             photos = sorted(photos, key=lambda it: -head_rank(it))  # начало — лучшие по качеству фото
-        seq, hold = _block_plan(photos, [*videos, *alloc.get(k, [])], seconds)
+        seq, hold = _block_plan(photos, videos, seconds)
         lay = _lay(seq, t0, t1, hold, names, rng, recycle_pool(ids))
         for sl in lay:
             used.add(sl["path"])
@@ -969,11 +932,10 @@ def collect_people_timeline(
     # если в нём несколько людей, разметку по героям всё равно запрашиваем (решит people и число героев)
     from engine.slides.story_context import focus_of
 
-    if focus_of(ctx) == "mixed" and len(ctx.key_people) <= 3:
-        # вещь + её создатель (изобретение, здание, открытие): блоков по героям нет, люди идут в общем подборе по теме.
-        # Четверо и больше главных людей — это уже ролик про людей, разметка по героям идёт как обычно
-        return None
-    if subject != "person" and not (subject in ("history", "other") and len(named) >= 2):
+    # вещь + её создатель (изобретение, здание): блоков по героям нет, люди идут в общем подборе по теме. Но так же LLM
+    # метит и скандалы со звёздами («выгнали из театра», «тайна группы») — решает разметка: есть звезда — только она
+    thing = focus_of(ctx) == "mixed" and len(ctx.key_people) <= 3
+    if not (thing and ctx.key_people) and subject != "person" and not (subject in ("history", "other") and len(named) >= 2):
         return None  # ролик не про людей — разметка по героям не нужна (и LLM не спрашиваем)
 
     cast_file = run_dir / STARS_NAME
@@ -985,18 +947,18 @@ def collect_people_timeline(
         hint = " ".join(x for x in (_cover_hint(run_dir, req), (
             "По теме ролика возможные герои: " + ", ".join(named[:12]) + "." if named else "")) if x)
         try:
-            cast = plan_cast(llm, sents, duration=end, hint=hint)
+            cast = plan_cast(llm, sents, duration=end, hint=hint, confirm_empty=subject == "person")
         except CastDoubt:
             raise
         except MediaError as exc:
-            if subject == "person":
+            if subject == "person" or named or ctx.key_people:
                 # ролик точно про людей: молча подобрать «по теме» — это и есть плохой ролик (чужие лица, мало фото).
                 # Останавливаемся с понятной причиной; «Продолжить» повторит разметку.
                 raise MediaError(f"Ролик про людей, но не удалось разметить героев ({exc}). Нажми «Продолжить» — "
                                  "разметка повторится; ролик по теме без героев не собираю.") from exc
             log(f"Люди: разметка по героям не вышла ({exc}) — подбираю по выбранному режиму")
             return None
-        if subject != "person" and (not cast.people or sum(s.kind == "photo" for s in cast.stars) < 2):
+        if not cast.strict and (thing or subject != "person") and (thing or not cast.people or sum(s.kind == "photo" for s in cast.stars) < 2):
             log("Люди: ролик не про личностей нескольких людей — подбираю по выбранному режиму")
             cast = Cast([], [], people=False)
         cast_file.write_text(json.dumps(
@@ -1005,6 +967,13 @@ def collect_people_timeline(
     stars, parts = cast.stars, cast.parts
     if not stars:
         return None
+    strict = cast.strict
+
+    def no_photos(why: str) -> MediaError:
+        shutil.rmtree(run_dir / "pool", ignore_errors=True)
+        return MediaError(f"Ролик про звёзд: {why}. Чужие и стоковые кадры вместо звезды не ставлю, ролик не собираю. "
+                          "Нажми «Продолжить» — поиск фото повторится.")
+
     times = part_times(parts, sents, end)
     seconds: dict[int, float] = {}
     general = 0.0
@@ -1025,25 +994,13 @@ def collect_people_timeline(
     clients = _build_clients(req.keys)
     http = httpx.Client(timeout=120.0, trust_env=False, follow_redirects=True)
     media: dict[int, list[dict]] = {}
-    broll: list[dict] = []
-    bg: ThreadPoolExecutor | None = None
-    stop_broll = threading.Event()
     try:
-        # атмосферные видео ищутся одновременно с фото героев (раньше — после, и это было 2–3 минуты простоя)
-        want_videos = video_floor(end)
-        hero_words = [w.lower() for s in stars for w in (s.name.split()[-1:] or [])]
-        themed = [q for q in plan.video_queries if not any(w in q.lower() for w in hero_words)][:10]
-        bg = ThreadPoolExecutor(max_workers=1)
-        broll_fut = bg.submit(broll_videos, http, clients, run_dir,
-                              max(OPEN_VIDEOS + 2, min(len(times) + 4, want_videos + 2)),
-                              cancel=cancel, queries=themed, stop=stop_broll)
-
         def work(s: Star) -> tuple[list[dict], list[dict]]:
             """Один герой целиком: поиск, проверка по лицу и проверка нейросетью (коллажи, надписи) — в своём потоке."""
             videos, images = collect_star(
                 http, clients, plan, s, seconds=max(30.0, end if len(stars) == 1 else seconds.get(s.id, 0.0) + general / len(stars)),
                 run_dir=run_dir, cancel=cancel, heroes=len(stars))
-            return videos, _clean_by_judge(judge, s, images, run_dir)
+            return _clean_videos(judge, s, videos, run_dir), _clean_by_judge(judge, s, images, run_dir)
 
         with ThreadPoolExecutor(max_workers=STAR_WORKERS) as ex:
             # ролик про одного героя — его фото и на вступление с заключением; про многих — доля общих кусков
@@ -1064,9 +1021,10 @@ def collect_people_timeline(
                 done += 1
                 progress(0.1 + 0.75 * done / len(stars), f"Люди: {star.name} — {len(images)} фото, {len(videos)} видео ({done}/{len(stars)})")
 
+        if strict and not any(media.values()):
+            raise no_photos("не нашёл ни одного фото героев")
         if not any(media.values()):
             log("Люди: не нашёл фото ни одного героя — подбираю по выбранному режиму")
-            _stop_broll(bg, stop_broll)
             shutil.rmtree(run_dir / "pool", ignore_errors=True)
             return None
         order = [sid for _t0, _t1, ids in times for sid in ids]
@@ -1074,9 +1032,10 @@ def collect_people_timeline(
         if dropped:
             log(f"Люди: одинаковых снимков у разных героев убрано {dropped}")
         need_total = photo_floor(end)
-        for round_no in (1, 2):
+        for round_no in range(1, TOPUP_ROUNDS + 1):
             have = sum(1 for v in media.values() for it in v if it.get("kind") != "video")
-            if have >= need_total:
+            # два круга — до цели с запасом, дальше — только если нет и обязательного минимума
+            if have >= (need_total if round_no <= 2 else frames_floor(end)):
                 break
             # героям с наименьшей долей от нужного добираем в первую очередь
             weak = sorted((s for s in stars if seconds.get(s.id)),
@@ -1106,39 +1065,26 @@ def collect_people_timeline(
                     log(f"Люди: добор {s.name} — ещё {len(more)} фото")
             dropped = dedupe_media(media, run_dir, list(dict.fromkeys(order or [s.id for s in stars])))
         have_photos = sum(1 for v in media.values() for it in v if it.get("kind") != "video")
-        if have_photos < MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0) // 2:
+        if not strict and have_photos < MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0) // 2:
             # героев мало в сети (инженер, учёный): ролик из 4 фото на 40 минут — брак. Режим «люди» не годится
             log(f"Люди: фото героев всего {have_photos} (нужно не меньше {round(MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0) / 2)}) — "
                 "ролик не про знаменитостей, подбираю по теме, как обычно")
-            _stop_broll(bg, stop_broll)
             shutil.rmtree(run_dir / "pool", ignore_errors=True)
             cast_file.write_text(json.dumps(
                 {"v": CAST_VERSION, "stars": [], "parts": [], "n": len(sents), "people": False}, ensure_ascii=False),
                 encoding="utf-8")
             return None
+        show = _lend_star(times, media, stars, seconds) if strict else times
+        lost = [s.name for s in stars if s.celebrity and not media.get(s.id) and seconds.get(s.id)]
+        if strict and lost:
+            raise no_photos(f"не нашёл фото — {', '.join(lost)}")
         missing = [s.name for s in stars if not media.get(s.id) and seconds.get(s.id)]
-        neutral = neutral_media(http, clients, run_dir) if missing else []
+        neutral = neutral_media(http, clients, run_dir) if missing and not strict else []
         if missing:
             log(f"Люди: не нашёл фото — {', '.join(missing)}")
         own_videos = sum(1 for v in media.values() for it in v if it.get("kind") == "video")
-        progress(0.92, f"Видео с героями: {own_videos}; атмосферные кадры без людей — дожидаюсь")
-        try:
-            broll = broll_fut.result()
-        except CancelledErrorBase:
-            raise
-        except Exception as exc:
-            log(f"Люди: атмосферные видео не вышли ({str(exc)[:120]})")
-            broll = []
-        finally:
-            _stop_broll(bg, stop_broll)
-        # своих видео хватает — лишние атмосферные не нужны. Первые OPEN_VIDEOS — сверх того, на начало
-        # ролика: главам достаётся столько же атмосферных видео, сколько и раньше
-        keep_b = OPEN_VIDEOS + max(0, want_videos - own_videos + 2)
-        for extra_b in broll[keep_b:]:
-            (run_dir / extra_b["path"]).unlink(missing_ok=True)
-        broll = broll[:keep_b]
+        log(f"Люди: видео с героями — {own_videos}")
     finally:
-        _stop_broll(bg, stop_broll)  # ошибка или «Стоп» по пути — фоновый поиск видео не должен жить дальше
         http.close()
         for c in clients.values():
             try:
@@ -1148,8 +1094,10 @@ def collect_people_timeline(
         if judge is not None:
             judge.close()
 
-    unique = (sum(1 for v in media.values() for it in v) + len(broll) + len(neutral))
-    need_unique = round(MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0))
+    unique = (sum(1 for v in media.values() for it in v) + len(neutral))
+    need_unique = frames_floor(end)
+    if strict and unique < need_unique:
+        raise no_photos(f"разных фото и видео героев {unique}, нужно не меньше {need_unique}")
     if unique < need_unique:
         log(f"Люди: разных кадров всего {unique} (нужно не меньше {need_unique}) — "
             "подбираю по теме, как обычно")
@@ -1158,8 +1106,8 @@ def collect_people_timeline(
             {"v": CAST_VERSION, "stars": [], "parts": [], "n": len(sents), "people": False}, ensure_ascii=False),
             encoding="utf-8")
         return None
-    slots = build_slots(times, media, stars, rng=random.Random(req.seed), neutral=neutral, broll=broll)
-    wrong = foreign_slots(slots, times, stars)
+    slots = build_slots(show, media, stars, rng=random.Random(req.seed), neutral=neutral)
+    wrong = foreign_slots(slots, show, stars)
     if wrong:  # так быть не должно: лучше остановиться, чем показать Никулина на рассказе про Миронова
         raise MediaError(f"Внутренняя ошибка раскладки: {len(wrong)} кадров не того героя в блоке ({wrong[0]['star']})")
     report = _report(stars, media, slots, times, end)
@@ -1201,11 +1149,29 @@ def collect_people_timeline(
                             selected=len(slots), skipped=0, weak=0, notes=notes)
 
 
-# сколько уникальных кадров на ролик считаем достаточным (требование к качеству): 80–100 фото и 10–15 видео
+# сколько уникальных кадров на ролик считаем достаточным (требование к качеству): 80–100. Видео с героем — сколько нашлось
 MIN_PHOTOS_PER_VIDEO = 80
 WANT_PHOTOS_PER_VIDEO = 100
-MIN_VIDEOS_PER_VIDEO = 10
-WANT_VIDEOS_PER_VIDEO = 12
+
+
+def frames_floor(end: float) -> int:
+    """Разных кадров в ролике — не меньше этого (короткий ролик — пропорционально)."""
+    return round(MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0))
+
+
+def _lend_star(times: list[Span], media: dict[int, list[dict]], stars: list[Star], seconds: dict[int, float]) -> list[Span]:
+    """Блок про незнаменитого человека (бабушка, муж звезды), чьих фото нет или единицы, — показываем в нём и
+    главную звезду ролика. Блоки самих звёзд не трогаем: там только они."""
+    famous = [s.id for s in stars if s.celebrity and media.get(s.id)]
+    if not famous:
+        return times
+    main = max(famous, key=lambda i: seconds.get(i, 0.0))
+    known = {s.id for s in stars if s.celebrity}
+    out: list[Span] = []
+    for t0, t1, ids in times:
+        few = ids and not known & set(ids) and sum(len(media.get(i, [])) for i in ids) < FEW_PHOTOS
+        out.append((t0, t1, tuple([*(i for i in ids if media.get(i)), main]) if few else ids))
+    return out
 
 
 def photo_floor(end: float) -> int:
@@ -1213,13 +1179,9 @@ def photo_floor(end: float) -> int:
     return max(30, round(WANT_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0)))
 
 
-def video_floor(end: float) -> int:
-    return max(3, round(WANT_VIDEOS_PER_VIDEO * min(1.0, end / 900.0)))
-
-
 def foreign_slots(slots: list[dict], times: list[Span], stars: list[Star]) -> list[dict]:
-    """Кадры, чей герой не из этого блока (в блоках героев — только свои; вступление/заключение, атмосферные
-    видео и нейтральные кадры — без героя — не в счёт)."""
+    """Кадры, чей герой не из этого блока (в блоках героев — только свои; вступление/заключение и
+    нейтральные кадры — без героя — не в счёт)."""
     names = {s.id: s.name for s in stars}
     bad: list[dict] = []
     for t0, t1, ids in times:
@@ -1241,8 +1203,6 @@ def _report(stars: list[Star], media: dict[int, list[dict]], slots: list[dict], 
     scale = min(1.0, end / 1200.0)  # короткий ролик столько не требует
     if len(shown_p) < MIN_PHOTOS_PER_VIDEO * scale:
         warnings.append(f"уникальных фото {len(shown_p)} (нужно не меньше {round(MIN_PHOTOS_PER_VIDEO * scale)})")
-    if len(shown_v) < MIN_VIDEOS_PER_VIDEO * scale:
-        warnings.append(f"видео {len(shown_v)} (нужно не меньше {round(MIN_VIDEOS_PER_VIDEO * scale)})")
     for name, c in per.items():
         if c["photos"] < 8:
             warnings.append(f"у «{name}» мало фото: {c['photos']}")

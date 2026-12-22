@@ -289,10 +289,9 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(len(images), 30)
         self.assertLess(len(asked), 150, "набрали 30 — остальные ~250 адресов не качаем")
 
-    def test_broll_runs_in_background_and_extra_clips_are_trimmed(self) -> None:
+    def test_heroes_are_searched_and_judged_in_parallel(self) -> None:
         from engine.slides import stars_media as st
 
-        self.assertGreaterEqual(st.BROLL_WORKERS, 2)
         self.assertGreaterEqual(st.STAR_WORKERS, 4)
         self.assertGreaterEqual(st.JUDGE_THREADS, 16)
 

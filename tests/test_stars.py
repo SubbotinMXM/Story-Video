@@ -13,7 +13,9 @@ from unittest import mock
 
 from PIL import Image
 
+from engine.slides import people_guard as guard
 from engine.slides import stars_media as st
+from engine.slides.media_pipeline import MediaError
 
 CAST = json.dumps({
     "people": True,
@@ -27,6 +29,12 @@ CAST = json.dumps({
     "parts": [{"i": 0, "stars": []}, {"i": 2, "stars": [1]}, {"i": 3, "stars": [1]}, {"i": 5, "stars": [2]},
               {"i": 8, "stars": [9]}, {"i": 9, "stars": []}],
 }, ensure_ascii=False)
+
+
+# те же герои, но не звёзды (учёные, исторические лица): для них запасной подбор по теме остаётся
+_raw = json.loads(CAST)
+_raw["stars"] = [{**s, "celebrity": False} for s in _raw["stars"]]
+NOT_STARS = json.dumps(_raw, ensure_ascii=False)
 
 
 def _person_plan():
@@ -158,8 +166,9 @@ class SlotsTests(unittest.TestCase):
         self.assertEqual(len(paths), len(set(paths)), "ни одного повтора на весь ролик, пока кадров хватает")
 
     def test_videos_spread_through_the_block(self) -> None:
-        slots = st.build_slots([(0.0, 240.0, (1,))], self.media, self.stars, rng=random.Random(3))
-        kinds = [s["kind"] for s in slots]
+        # не первый блок: в первом видео героя уходят в начало ролика
+        slots = st.build_slots([(0.0, 30.0, (2,)), (30.0, 270.0, (1,))], self.media, self.stars, rng=random.Random(3))
+        kinds = [s["kind"] for s in slots if s["start"] >= 30.0]
         self.assertEqual(kinds.count("video"), 2)
         first, second = [k for k, v in enumerate(kinds) if v == "video"]
         self.assertGreater(second - first, 3, "видео не кучкой, а вразбивку")
@@ -195,30 +204,14 @@ class SlotsTests(unittest.TestCase):
         self.assertTrue(slots)
         self.assertTrue(all(x["path"].startswith("pool/neutral/") for x in slots), "чужое лицо вместо героя — нельзя")
 
-    def test_broll_spread_between_blocks_each_once(self) -> None:
-        # первые 8 — на начало ролика подряд, остальные — по блокам
-        broll = [{"path": f"pool/broll/b{k}.mp4", "kind": "video", "duration": 7.0, "star": 0} for k in range(12)]
-        parts = [(0.0, 100.0, (1,)), (100.0, 200.0, (2,)), (200.0, 300.0, (1,))]
-        slots = st.build_slots(parts, self.media, self.stars, rng=random.Random(1), broll=broll)
-        opened = [s["path"] for s in slots if "/broll/" in s["path"]]
-        self.assertEqual(sorted(opened), sorted(b["path"] for b in broll), "каждое атмосферное видео — один раз")
-        blocks = {0 if s["start"] < 100 else 1 if s["start"] < 200 else 2 for s in slots if "/broll/" in s["path"]}
-        self.assertEqual(blocks, {0, 1, 2}, "по блокам, а не все в один")
-        self.assertEqual(st.foreign_slots(slots, parts, self.stars), [], "атмосферные видео — не «чужой герой»")
-
-    def test_opening_is_videos_in_a_row(self) -> None:
-        broll = [{"path": f"pool/broll/b{k}.mp4", "kind": "video", "duration": 7.0, "star": 0} for k in range(10)]
-        parts = [(0.0, 90.0, ()), (90.0, 210.0, (1,)), (210.0, 330.0, (2,))]
-        slots = st.build_slots(parts, self.media, self.stars, rng=random.Random(1), broll=broll)
-        head = [s for s in slots if s["start"] < 45.0]
-        self.assertTrue(head and all(s["kind"] == "video" for s in head), "первые ~45 с — подряд видео")
-        self.assertEqual(sum(1 for s in slots if s["start"] < st.OPEN_SEC and s["kind"] == "video"), st.OPEN_VIDEOS)
+    def test_one_own_video_goes_first_then_photos_of_the_hero(self) -> None:
+        """Случай Янковского: своё видео нашлось одно — оно первым, дальше сразу его фото, а не стоковые клипы."""
+        media = {1: [*self.media[1][:40], {"path": "pool/s01/v0.mp4", "kind": "video", "star": 1, "duration": 6.0}]}
+        slots = st.build_slots([(0.0, 200.0, (1,))], media, self.stars, rng=random.Random(1))
+        self.assertEqual([s["kind"] for s in slots[:6]], ["video"] + ["image"] * 5)
+        self.assertTrue(all(s["star"] == "Никулин" and s["path"].startswith("pool/s01/") for s in slots))
         for a, b in zip(slots, slots[1:]):
             self.assertAlmostEqual(a["end"], b["start"], places=2, msg="без дыр")
-        self.assertEqual(slots[-1]["end"], 330.0)
-        paths = [s["path"] for s in slots]
-        self.assertEqual(len(paths), len(set(paths)), "без повторов")
-        self.assertEqual(st.foreign_slots(slots, parts, self.stars), [])
 
     def test_hero_opening_starts_with_own_videos(self) -> None:
         media = {1: [*self.media[1], *({"path": f"pool/s01/w{k}.mp4", "kind": "video", "star": 1, "duration": 5.0}
@@ -294,9 +287,9 @@ class TopUpTests(unittest.TestCase):
 
     def test_floors_scale_with_length(self) -> None:
         self.assertEqual(st.photo_floor(1800), 100)
-        self.assertEqual(st.video_floor(1800), 12)
+        self.assertEqual(st.frames_floor(1800), 80)
         self.assertEqual(st.photo_floor(300), 30)
-        self.assertGreaterEqual(st.video_floor(300), 3)
+        self.assertEqual(st.frames_floor(300), 20)
 
 
 class ChaptersTests(unittest.TestCase):
@@ -401,7 +394,7 @@ class RobustnessTests(unittest.TestCase):
         self.addCleanup(p.stop)
 
 
-    def stage(self, fake_star, *, judge=None, broll=None):
+    def stage(self, fake_star, *, judge=None, cast=CAST):
         from engine.slides.media_pipeline import MediaRequest, MediaSourcesConfig
 
         tmp = tempfile.TemporaryDirectory()
@@ -410,14 +403,13 @@ class RobustnessTests(unittest.TestCase):
         (run / "script.txt").write_text(" ".join(f"Фраза {i}." for i in range(10)), encoding="utf-8")
         (run / "timings.json").write_text(json.dumps({"words": [{"word": f"Фраза {i}.", "start": i * 30.0, "end": i * 30 + 1.0} for i in range(10)]}))
         good = mock.MagicMock()
-        good.complete.return_value = CAST
+        good.complete.return_value = cast
         patches = [mock.patch("engine.slides.llm_client.LLMClient", return_value=good),
                    mock.patch.object(st, "ensure_theme_plan", lambda *a: PERSON_PLAN),
                    mock.patch.object(st, "collect_star", fake_star),
                    mock.patch.object(st, "probe_duration", lambda p: 300.0),
                    mock.patch("engine.slides.judge.make_judge", lambda *a: judge),
-                   mock.patch.object(st, "_build_clients", lambda keys: {}),
-                   mock.patch.object(st, "broll_videos", broll or (lambda *a, **k: []))]
+                   mock.patch.object(st, "_build_clients", lambda keys: {})]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -440,7 +432,7 @@ class RobustnessTests(unittest.TestCase):
                 raise RuntimeError("Bing упал")
             return [], self.own_photos(run_dir, star)
 
-        run, res = self.stage(fake)
+        run, res = self.stage(fake, cast=NOT_STARS)
         self.assertIsNotNone(res, "один герой без фото — ролик всё равно собирается")
         tl = json.loads(res.timeline_file.read_text(encoding="utf-8"))
         names = {s["star"] for s in tl["slots"]}
@@ -460,47 +452,155 @@ class RobustnessTests(unittest.TestCase):
         report = json.loads((run / "stars_report.json").read_text(encoding="utf-8"))
         self.assertEqual(report["heroes"]["Юрий Никулин"]["photos"], 3, "проверка не ответила — фото не потеряны")
 
-    def test_background_video_search_is_stopped_when_stage_ends_early(self) -> None:
-        import threading
+    def test_star_without_photos_stops_the_video(self) -> None:
+        def fake(http, clients, plan, star, *, seconds, run_dir, cancel, heroes=2):
+            return [], self.own_photos(run_dir, star) if star.id == 1 else []
 
-        seen = {}
+        with self.assertRaises(MediaError) as err:
+            self.stage(fake)
+        self.assertIn("Андрей Миронов", str(err.exception), "в причине — кого не нашли")
 
-        def slow_broll(http, clients, run_dir, need, *, cancel=None, queries=None, stop=None):
-            seen["stop"] = stop
-            stop.wait(5)  # ждёт сигнала остановки
-            seen["stopped"] = stop.is_set()
-            return []
+    def test_star_search_never_asks_stocks(self) -> None:
+        """Ни один поиск по стокам в ролике про звёзд — ни для начала, ни для блоков, ни вместо недостающих фото."""
+        with mock.patch("engine.slides.media_pipeline._search_source", side_effect=AssertionError("сток в ролике про звёзд")), \
+             mock.patch.object(st, "neutral_media", side_effect=AssertionError("нейтральные кадры в ролике про звёзд")):
+            run, _res = self.stage(lambda h, c, p, star, *, seconds, run_dir, cancel, heroes=2: ([], self.own_photos(run_dir, star)))
+        self.assertEqual(guard.check(run), [])
 
-        run, res = self.stage(lambda *a, **k: ([], []), broll=slow_broll)
-        self.assertIsNone(res, "ни у одного героя нет фото — подбор по режиму")
-        self.assertTrue(seen["stop"].is_set(), "этап закончился — фоновому поиску видео сказали остановиться")
-        self.assertTrue(seen["stopped"])
-        self.assertFalse(any(t.name.startswith("ThreadPoolExecutor") and t.is_alive() and "broll" in t.name for t in threading.enumerate()))
 
-    def test_stop_broll_helper_waits_for_the_thread(self) -> None:
-        import threading
-        import time
+class CleanVideosTests(unittest.TestCase):
+    """21.12: «видео с Раневской» оказались слайдами с цитатами — в начало ролика такое нельзя."""
 
-        from concurrent.futures import ThreadPoolExecutor
+    def run_check(self, answers, enabled=True):
 
-        stop = threading.Event()
-        bg = ThreadPoolExecutor(max_workers=1)
-        bg.submit(lambda: stop.wait(5))
-        t = time.monotonic()
-        st._stop_broll(bg, stop, wait_sec=3.0)
-        self.assertLess(time.monotonic() - t, 2.0)
-        self.assertTrue(stop.is_set())
-        st._stop_broll(None, threading.Event())  # без фонового поиска — не падает
-
-    def test_broll_videos_honours_stop_flag(self) -> None:
-        import threading
-
-        stop = threading.Event()
-        stop.set()
+        judge = mock.MagicMock()
+        judge.enabled = enabled
+        judge.pool.return_value.rate.side_effect = answers
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch("engine.slides.media_pipeline._search_source", side_effect=AssertionError("после остановки не ищем")):
-                got = st.broll_videos(mock.MagicMock(), {}, Path(tmp), 5, stop=stop)
-        self.assertEqual(got, [])
+            run = Path(tmp)
+            (run / "pool" / "s01").mkdir(parents=True)
+            (run / "pool" / "s01" / "v.mp4").write_bytes(b"x")
+            with mock.patch("engine.slides.theme_media._extract_frames", lambda *a: [Path("a"), Path("b")]):
+                got = st._clean_videos(judge, st.Star(1, "А", "A", "А"), [{"path": "pool/s01/v.mp4", "duration": 6.0}], run)
+            self.assertEqual((run / "pool" / "s01" / "v.mp4").exists(), bool(got), "отбракованный файл удалён")
+            return len(got)
+
+    def test_only_clean_videos_stay(self) -> None:
+        from types import SimpleNamespace as V
+
+        ok, text = V(reject=""), V(reject="burned-in text")
+        self.assertEqual(self.run_check([ok, ok]), 1)
+        self.assertEqual(self.run_check([ok, text]), 0, "надпись хотя бы в одном кадре — не берём")
+        self.assertEqual(self.run_check([ok, None]), 0, "нет ответа — не берём")
+        self.assertEqual(self.run_check(RuntimeError("503")), 0)
+        self.assertEqual(self.run_check([ok, ok], enabled=False), 0)
+
+    def test_one_hero_intro_opens_with_his_videos(self) -> None:
+        star = st.Star(1, "А", "A", "А")
+        media = {1: [*({"path": f"pool/s01/p{k}.jpg", "kind": "image", "star": 1} for k in range(40)),
+                     *({"path": f"pool/s01/v{k}.mp4", "kind": "video", "star": 1, "duration": 6.0} for k in range(2))]}
+        slots = st.build_slots([(0.0, 84.0, ()), (84.0, 300.0, (1,))], media, [star], rng=random.Random(1))
+        self.assertEqual([s["kind"] for s in slots[:3]], ["video", "video", "image"])
+
+
+class StarGuardTests(unittest.TestCase):
+    """Последний контроль: посторонний кадр не проходит в ролик про звёзд, каким бы путём ни попал."""
+
+    CAST = {"v": guard.CAST_VERSION, "stars": [{"id": 1, "name": "Олег Янковский", "celebrity": True}]}
+    GOOD = {"path": "pool/s01/photo_00_google.jpg", "provider": "google", "star": "Олег Янковский", "query": "Олег Янковский"}
+    # что реально стояло в ролике 21.12 с 6-й по 48-ю секунду
+    YANKOVSKY = [("41298", "documentary"), ("17445", "archive footage"), ("1112", "interview"), ("7242", "Soviet actor photo Saratov 1960s"),
+                 ("143077", "Soviet actor interview Moscow 1970s"), ("5129", "Soviet cinema film set Russia 1970s")]
+
+    def test_real_yankovsky_clips_are_rejected(self) -> None:
+        clips = [{"path": f"pool/broll/b{n:02d}.mp4", "provider": "pixabay", "id": i, "query": f"Oleg Yankovsky {q}", "star": "",
+                  "fit": 10, "score": 1.0} for n, (i, q) in enumerate(self.YANKOVSKY)]
+        bad = guard.bad_frames({"variant": "stars", "slots": [self.GOOD, *clips]}, self.CAST)
+        self.assertEqual([b["id"] for b in bad], [i for i, _q in self.YANKOVSKY], "оценка 10 из 10 не спасает")
+
+    def test_every_kind_of_alien_frame(self) -> None:
+        for name, change in {"сток с именем героя": {"provider": "pexels"}, "AI-кадр": {"provider": "ai"}, "без героя": {"star": ""},
+                             "чужой человек": {"star": "Кто-то"}, "не из папки героя": {"path": "pool/video_00_youtube.mp4"}}.items():
+            for key in ("slots", "loop_block", "videos", "images"):
+                with self.subTest(name, key=key):
+                    self.assertEqual(len(guard.bad_frames({key: [self.GOOD, {**self.GOOD, **change}]}, self.CAST)), 1)
+
+    def test_not_a_star_video_is_not_touched(self) -> None:
+        stock = {"images": [{"path": "pool/a.jpg", "provider": "pexels"}]}
+        self.assertEqual(guard.bad_frames(stock, {}), [])
+        self.assertEqual(guard.bad_frames(stock, {"stars": [{"name": "Инженер", "celebrity": False}]}), [])
+
+    def test_stage_refuses_alien_frames_from_any_mode(self) -> None:
+        from engine.slides import media_pipeline as mp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "stars.json").write_text(json.dumps(self.CAST, ensure_ascii=False), encoding="utf-8")
+            (run / "timeline.json").write_text(json.dumps({"mode": "theme_pool", "images": [{"path": "pool/a.jpg", "provider": "pixabay"}]}))
+            req = mp.MediaRequest(run_dir=run, keys=mp.MediaSourcesConfig(), llm_api_key="k", seed=1)
+            with mock.patch.object(mp, "_run_media_stage", lambda *a, **k: "готово"), self.assertRaises(MediaError) as err:
+                mp.run_media_stage(req)
+            self.assertIn("посторонних кадров", str(err.exception))
+
+    def test_resume_recollects_old_or_dirty_timeline(self) -> None:
+        from engine.slides.resume import timeline_matches
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "pool").mkdir()
+
+            def ready(cast, slots):
+                (run / "stars.json").write_text(json.dumps(cast, ensure_ascii=False), encoding="utf-8")
+                (run / "timeline.json").write_text(json.dumps({"mode": "strict_sync", "variant": "stars", "slots": slots}, ensure_ascii=False), encoding="utf-8")
+                return timeline_matches(run, strict=False)
+
+            self.assertTrue(ready(self.CAST, [self.GOOD]))
+            self.assertFalse(ready(self.CAST, [self.GOOD, {**self.GOOD, "provider": "pixabay"}]), "сток в готовом ряду — подобрать заново")
+            self.assertFalse(ready({**self.CAST, "v": 2}, [self.GOOD]), "подобрано до правила — подобрать заново")
+
+
+class LendStarTests(unittest.TestCase):
+    def test_relative_without_photos_shows_the_star_but_stars_never_mix(self) -> None:
+        a, b, granny = st.Star(1, "А", "A", "А"), st.Star(2, "Б", "B", "Б"), st.Star(3, "Бабушка", "G", "Б", celebrity=False)
+        shots = [{"path": f"p{k}", "kind": "image"} for k in range(20)]
+        times = [(0.0, 60.0, (1,)), (60.0, 90.0, (2,)), (90.0, 120.0, (3,))]
+        got = st._lend_star(times, {1: shots, 2: [], 3: []}, [a, b, granny], {1: 60, 2: 30, 3: 30})
+        self.assertEqual([ids for _a, _b, ids in got], [(1,), (2,), (1,)], "вместо бабушки — главная звезда; вместо звезды — никто")
+        got = st._lend_star(times, {1: shots, 2: shots, 3: shots[:2]}, [a, b, granny], {1: 60, 2: 30, 3: 30})
+        self.assertEqual(got[2][2], (3, 1))
+
+
+class UnknownFaceTests(unittest.TestCase):
+    def test_unknown_face_means_no_photos_not_any_faces(self) -> None:
+        import numpy as np
+
+        from engine.slides import person_media as pm
+        from engine.slides.stocks_base import StockCandidate
+        from engine.slides.theme_plan import ThemePlan
+        from engine.slides.story_context import StoryContext
+
+        cands = [StockCandidate(provider="google", kind="image", id=str(k), download_url=f"http://x/{k}.jpg", preview_url="", query="q") for k in range(6)]
+        seed = iter(range(1000))
+
+        def load(http, url, dest, **kw):
+            photo(dest, next(seed))
+            return True
+
+        for strict, want in ((True, 0), (False, 6)):
+            with tempfile.TemporaryDirectory() as tmp:
+                pool = Path(tmp) / "pool" / "s01"
+                for d in ("_t", "_f"):
+                    (pool / d).mkdir(parents=True)
+                with mock.patch.object(pm, "_search", lambda c, src, q, **k: cands if src == "google" else []), \
+                     mock.patch.object(pm, "_download", load), \
+                     mock.patch.object(pm.faces, "face_embeddings", lambda p: [np.ones(4)]), \
+                     mock.patch.object(pm.faces, "find_hero", lambda x: None):
+                    _v, images, _a, _b = pm.collect_person_pool(
+                        mock.MagicMock(), {"google": mock.MagicMock()}, ThemePlan(summary="", context=StoryContext(subject="person")),
+                        name="А Б", kind="photo", rng=random.Random(1), pool=pool, trials=pool / "_t", frames=pool / "_f", cancel=None,
+                        progress=lambda *a: None, pct_lo=0, pct_hi=1, image_need=10, video_need=0, known_face_only=strict)
+                self.assertEqual(len(images), want)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -541,7 +641,7 @@ class AutoPeopleTests(unittest.TestCase):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
             llm.complete.assert_not_called()  # разметка по героям — лишний запрос, не делаем
 
-    def test_thing_and_creator_skips_cast(self) -> None:
+    def test_thing_and_creator_goes_by_theme(self) -> None:
         """Изобретение + изобретатель: блоков по героям нет, люди идут в общем подборе по теме."""
         from engine.slides.story_context import StoryContext
         from engine.slides.theme_plan import ThemePlan
@@ -552,11 +652,53 @@ class AutoPeopleTests(unittest.TestCase):
                                           "key_people": [{"name": "Hans Camenzind"}]})
             plan = ThemePlan(summary="555", context=ctx)
             llm = mock.MagicMock()
+            llm.complete.return_value = NOT_STARS
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
-            llm.complete.assert_not_called()
+            self.assertEqual(llm.complete.call_count, 1)
+
+    def test_star_scandal_marked_as_event_is_still_a_star_video(self) -> None:
+        """«Выгнали из театра Бабкину», «Большой театр», «Ласковый май»: LLM метила их «вещь» или «событие»,
+        и ролик уходил на стоки. Звезда в разметке есть — никакого подбора по теме, даже при people=false."""
+        from engine.slides.story_context import StoryContext
+        from engine.slides.theme_plan import ThemePlan
+
+        cast = json.dumps({**json.loads(CAST), "people": False}, ensure_ascii=False)
+        for subject, focus in (("other", "mixed"), ("history", "mixed"), ("other", "topic")):
+            with self.subTest(subject=subject, focus=focus), tempfile.TemporaryDirectory() as tmp:
+                run = _run(tmp)
+                ctx = StoryContext.from_dict({"subject": subject, "focus": focus, "characters": ["Никулин", "Миронов"],
+                                              "key_people": [{"name": "Никулин"}]})
+                llm = mock.MagicMock()
+                llm.complete.return_value = cast
+                with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
+                     mock.patch.object(st, "ensure_theme_plan", lambda *a: ThemePlan(summary="", context=ctx)), \
+                     mock.patch.object(st, "collect_star", lambda *a, **kw: ([], [])), \
+                     mock.patch.object(st, "probe_duration", lambda p: 300.0), \
+                     mock.patch("engine.slides.judge.make_judge", lambda *a: None), \
+                     mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError):
+                    st.collect_people_timeline(self._req(run))
+
+    def test_star_without_photos_never_falls_back_to_theme(self) -> None:
+        from engine.slides import media_pipeline as mp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _run(tmp)
+            llm = mock.MagicMock()
+            llm.complete.return_value = CAST
+            with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
+                 mock.patch.object(st, "ensure_theme_plan", lambda *a: PERSON_PLAN), \
+                 mock.patch.object(st, "collect_star", lambda *a, **kw: ([], [])), \
+                 mock.patch.object(st, "probe_duration", lambda p: 300.0), \
+                 mock.patch("engine.slides.judge.make_judge", lambda *a: None), \
+                 mock.patch.object(st, "_build_clients", lambda keys: {}), \
+                 mock.patch("engine.slides.theme_media.collect_theme_pool", side_effect=AssertionError("подбор по теме")):
+                for _again in range(2):  # и при повторе — тоже
+                    with self.assertRaises(MediaError) as err:
+                        mp.run_media_stage(self._req(run))
+                    self.assertIn("Ролик про звёзд", str(err.exception))
 
     def test_many_key_people_still_go_by_heroes(self) -> None:
         """Нейросеть назвала ролик про 6 артистов «вещью + создателем» — разметка по героям всё равно запрашивается."""
@@ -587,7 +729,7 @@ class AutoPeopleTests(unittest.TestCase):
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
-            self.assertEqual(llm.complete.call_count, 1, "«героев нет» — одна модель, один раз, потом из stars.json")
+            self.assertEqual(llm.complete.call_count, 2, "«героев нет» в ролике о человеке подтвердила вторая модель, потом — из stars.json")
 
     def test_no_photos_falls_back_to_mode(self) -> None:
         from engine.slides import media_pipeline as mp
@@ -595,7 +737,7 @@ class AutoPeopleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run = _run(tmp)
             llm = mock.MagicMock()
-            llm.complete.return_value = CAST
+            llm.complete.return_value = NOT_STARS
             seen = {}
 
             def theme(req, **kw):
@@ -633,7 +775,7 @@ class AutoPeopleTests(unittest.TestCase):
             run = _run(tmp)
             plan = ThemePlan(summary="Съёмки", context=StoryContext(subject="history", characters=["Боярский", "Смехов", "Дуров"]))
             llm = mock.MagicMock()
-            llm.complete.return_value = json.dumps({"people": False, "stars": [{"id": 1, "name": "Кто-то"}],
+            llm.complete.return_value = json.dumps({"people": False, "stars": [{"id": 1, "name": "Кто-то", "celebrity": False}],
                                                     "parts": [{"i": 0, "stars": [1]}]}, ensure_ascii=False)
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
