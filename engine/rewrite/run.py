@@ -119,7 +119,7 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         return RewriteOutput(src, story_file, package_path if package_path.is_file() else None, words, language, folder)
     # sig выше — по заданному разбросу; дальше пишем под цель этого ролика
     asked = req.words
-    req = replace(req, words=length.pick(folder.parent, f"{folder.name}:{sig}", asked))
+    req = replace(req, words=length.pick(folder.parent, f"{folder.name}:{sig}", asked, req.variant))
     note_words = req.words if req.words == asked else f"{req.words} (случайная цель из разброса {asked})"
     prompt = fill(req.prompt, language=language, words=req.words)
     step(0.2, f"Исходник: {src.words} слов → рерайт на «{language}», {note_words} слов ({SUB_ENGINES.get(req.engine, 'встроенная нейросеть')})")
@@ -187,7 +187,8 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
 
     res.story = length.finish(folder.parent, f"{folder.name}:{sig}", asked, res.story.strip(),
                               lambda system, user: _ask(system, user, req.llm if (req.llm and req.llm[0]) else None,
-                                                        _review_subs(req), cancel, label="rewrite_length"))
+                                                        _review_subs(req), cancel, label="rewrite_length"),
+                              req.variant)
     story_file.write_text(res.story + "\n", encoding="utf-8")
     package_file = None
     if res.package.strip():

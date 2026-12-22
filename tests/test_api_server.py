@@ -198,7 +198,7 @@ class QueueApiTests(ApiTestCase):
         return body[0]["id"]
 
     def _wait(self, job_id: str, status: str) -> dict:
-        for _ in range(200):
+        for _ in range(800):  # до 40 с: под полной нагрузкой 10 с не хватало
             job = next((j for j in self.client.get("/api/jobs").json() if j["id"] == job_id), None)
             if job and job["status"] == status:
                 return job

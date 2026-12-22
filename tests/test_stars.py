@@ -681,6 +681,27 @@ class AutoPeopleTests(unittest.TestCase):
                      mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError):
                     st.collect_people_timeline(self._req(run))
 
+    def test_star_on_the_cover_needs_second_opinion(self) -> None:
+        """«Толпа окружила Эрнста»: в тексте он назван один раз, а на обложке — он. Одного «героев нет» мало."""
+        from engine.slides.story_context import StoryContext
+        from engine.slides.theme_plan import ThemePlan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _run(tmp)
+            (run / "source.json").write_text(json.dumps({"url": "https://youtu.be/x"}))
+            (run / "cover_people.json").write_text(json.dumps({"names": ["Константин Эрнст"], "title": "Толпа окружила Эрнста"}, ensure_ascii=False), encoding="utf-8")
+            plan = ThemePlan(summary="Митинг", context=StoryContext(subject="other", characters=["Konstantin Ernst"]))
+            llm = mock.MagicMock()
+            llm.complete.side_effect = ['{"people": false, "stars": [], "parts": []}', CAST]
+            with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
+                 mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
+                 mock.patch.object(st, "collect_star", lambda *a, **kw: ([], [])), \
+                 mock.patch.object(st, "probe_duration", lambda p: 300.0), \
+                 mock.patch("engine.slides.judge.make_judge", lambda *a: None), \
+                 mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError):
+                st.collect_people_timeline(self._req(run))
+            self.assertIn("Толпа окружила Эрнста", llm.complete.call_args.kwargs["user"])
+
     def test_star_without_photos_never_falls_back_to_theme(self) -> None:
         from engine.slides import media_pipeline as mp
 
@@ -717,7 +738,7 @@ class AutoPeopleTests(unittest.TestCase):
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 st.collect_people_timeline(self._req(run))
-            self.assertEqual(llm.complete.call_count, 1)
+            self.assertEqual(llm.complete.call_count, 2, "ответ «героев нет» подтвердила вторая модель")
 
     def test_no_heroes_answer_is_cached(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -783,7 +804,7 @@ class AutoPeopleTests(unittest.TestCase):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
             self.assertEqual(llm.complete.call_count, 1)
 
-    def test_history_with_one_name_does_not_ask(self) -> None:
+    def test_one_name_is_enough_to_ask(self) -> None:
         from engine.slides.story_context import StoryContext
         from engine.slides.theme_plan import ThemePlan
 
@@ -791,11 +812,12 @@ class AutoPeopleTests(unittest.TestCase):
             run = _run(tmp)
             plan = ThemePlan(summary="Война", context=StoryContext(subject="history", characters=["Сталин"]))
             llm = mock.MagicMock()
+            llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
-            llm.complete.assert_not_called()
+            self.assertEqual(llm.complete.call_count, 1, "один человек в событии может быть звездой — спрашиваем")
 
     def test_history_about_people_goes_by_heroes(self) -> None:
         from engine.slides.story_context import StoryContext

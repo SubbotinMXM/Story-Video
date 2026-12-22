@@ -89,6 +89,12 @@ def _prompt(sents: list[tuple[float, str]], *, duration: float, hint: str = "") 
         "скандалы), а о событии, войне, стране, открытии, природе — people=false и пустой список stars.\n"
         "   Скандал, суд, увольнение, закулисье, концерт или театр, где главные действующие лица — известные артисты, "
         "ведущие, продюсеры, — это ролик О ЛЮДЯХ: people=true, назови этих известных людей героями.\n"
+        "   СОБЫТИЕ ВОКРУГ ИЗВЕСТНОГО ЧЕЛОВЕКА — тоже ролик о нём, даже если в тексте больше говорят о безымянных "
+        "участниках, а его самого называют пару раз: «Толпа окружила Эрнста» — герой Эрнст; митинг, утечка, драка у дома "
+        "звезды — герой эта звезда. Герои тогда — известные люди из названия, с обложки и те, из-за кого всё происходит "
+        "(1–4 человека), и блоки целиком делятся между ними: безымянных людей, зевак и сотрудников героями не делай. "
+        "people=false — только когда ролик вообще не держится на известных людях: страна, город, природа, техника, "
+        "марка машин, война, быт. Знаменитость, упомянутая там для примера, героем не становится.\n"
         "2. Блок — НЕПРЕРЫВНЫЙ кусок текста, где рассказ именно про этого героя. Всё, что в нём сказано про других людей, "
         "остаётся внутри блока (они — фон, их фото не нужны). Если кусок целиком про отношения двух-трёх людей "
         "(дуэт, вражда, дружба, общая работа) и разделить по героям нельзя — это один блок со списком их id.\n"
@@ -855,9 +861,9 @@ def _cover_hint(run_dir: Path, req: MediaRequest) -> str:
         return ""
     cache = run_dir / "cover_people.json"
     try:
-        names = json.loads(cache.read_text(encoding="utf-8")).get("names")
-        if isinstance(names, list):
-            return _cover_line(names)
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        if isinstance(saved.get("names"), list):
+            return _cover_line(saved["names"], str(saved.get("title") or ""))
     except (OSError, ValueError, AttributeError):
         pass
     try:
@@ -873,18 +879,19 @@ def _cover_hint(run_dir: Path, req: MediaRequest) -> str:
             'кого уверенно узнаёшь по лицу или кто подписан на обложке. Ответ: {"names": ["Имя Фамилия", …]}',
             image)
         names = [" ".join(str(n).split())[:60] for n in (data.get("names") or []) if str(n).strip()][:15]
-        cache.write_text(json.dumps({"names": names}, ensure_ascii=False), encoding="utf-8")
-        return _cover_line(names)
+        cache.write_text(json.dumps({"names": names, "title": title}, ensure_ascii=False), encoding="utf-8")
+        return _cover_line(names, title)
     except Exception as exc:  # подсказка — не повод ронять подбор
         log(f"Люди: обложку оригинала не разобрал ({str(exc)[:120]})")
         return ""
 
 
-def _cover_line(names: list) -> str:
+def _cover_line(names: list, title: str = "") -> str:
     names = [str(n) for n in names if str(n).strip()]
+    head = f"Название оригинального ролика: «{title}». " if title else ""
     if not names:
-        return ""
-    return (f"ПОДСКАЗКА: на обложке оригинального ролика изображены {len(names)} чел.: {', '.join(names)}. "
+        return head.strip()
+    return head + (f"ПОДСКАЗКА: на обложке оригинального ролика изображены {len(names)} чел.: {', '.join(names)}. "
             "Обычно это и есть главные герои ролика — сверь с текстом и сделай блоки по ним.")
 
 
@@ -935,7 +942,7 @@ def collect_people_timeline(
     # вещь + её создатель (изобретение, здание): блоков по героям нет, люди идут в общем подборе по теме. Но так же LLM
     # метит и скандалы со звёздами («выгнали из театра», «тайна группы») — решает разметка: есть звезда — только она
     thing = focus_of(ctx) == "mixed" and len(ctx.key_people) <= 3
-    if not (thing and ctx.key_people) and subject != "person" and not (subject in ("history", "other") and len(named) >= 2):
+    if subject != "person" and not named and not ctx.key_people:
         return None  # ролик не про людей — разметка по героям не нужна (и LLM не спрашиваем)
 
     cast_file = run_dir / STARS_NAME
@@ -944,10 +951,11 @@ def collect_people_timeline(
         cast = cached
     else:
         progress(0.06, "Ролик про людей: кто герои и о ком каждый блок текста…")
-        hint = " ".join(x for x in (_cover_hint(run_dir, req), (
+        cover = _cover_hint(run_dir, req)
+        hint = " ".join(x for x in (cover, (
             "По теме ролика возможные герои: " + ", ".join(named[:12]) + "." if named else "")) if x)
         try:
-            cast = plan_cast(llm, sents, duration=end, hint=hint, confirm_empty=subject == "person")
+            cast = plan_cast(llm, sents, duration=end, hint=hint, confirm_empty=subject == "person" or bool(ctx.key_people) or "ПОДСКАЗКА" in cover)
         except CastDoubt:
             raise
         except MediaError as exc:
