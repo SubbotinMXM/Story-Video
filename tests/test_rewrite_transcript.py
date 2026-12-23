@@ -41,7 +41,7 @@ class TextSourceTests(unittest.TestCase):
 
             def fake_llm(prompt, source, **kw):
                 seen["source"] = source
-                return Result("Новый рассказ. " * 300, "Название")
+                return Result("Новый рассказ. " * 4500, "Название")
 
             with mock.patch.object(rr, "REWRITES_DIR", Path(tmp)), mock.patch.object(rr, "rewrite_llm", fake_llm), \
                     mock.patch("engine.slides.llm_client.LLMClient.complete", side_effect=RuntimeError("без сети")), \

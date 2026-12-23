@@ -19,6 +19,7 @@ from engine.core.logutil import log
 from engine.rewrite.engines import SUB_ENGINES, Result, RewriteError, rewrite_claude, rewrite_llm
 from engine.rewrite import length
 from engine.rewrite.prompts import DEFAULT_WORDS, FACTS_RULE, fill, word_range
+from engine.rewrite.refusal import BY_ORIGINAL, FACTS_HEAD, message, refusal
 from engine.rewrite.source import Source, fetch_source
 
 ProgressCb = Callable[[float, str], None]
@@ -47,6 +48,8 @@ class RewriteRequest:
     # для каких каналов (ключ): тот же донор для других каналов переписывается заново, в своей папке
     variant: str = ""
     legacy_engine: str = ""  # для продолжения старой задачи без регенерации готового сценария
+    # проверенные факты о героях: утверждения донора, которых на деле не было, заменяются ими (см. refusal.BY_ORIGINAL)
+    facts: str = ""
 
 
 @dataclass
@@ -59,6 +62,7 @@ class RewriteOutput:
     folder: Path
     engine_note: str = ""  # кто писал: «Claude», «встроенная нейросеть (у Claude лимит)»…
     review: str = ""  # итог проверки рерайта
+    corrected: bool = False  # негодные утверждения донора заменены — его название и обложку нельзя повторять дословно
 
 
 def text_source(raw: str, name: str = "") -> Source:
@@ -107,16 +111,25 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     story_file = folder / f"{safe_name(src.title)}.txt"
     package_path = folder / "описание.txt"
     sig = hashlib.sha256("\u241f".join([src.text, prompt, req.words, req.legacy_engine or req.engine]).encode("utf-8")).hexdigest()[:16]
+    if req.facts.strip():
+        sig = hashlib.sha256(f"{sig}\u241f{req.facts.strip()}".encode("utf-8")).hexdigest()[:16]
     done = folder / "done.json"
+    ready: dict = {}
     try:
-        same = json.loads(done.read_text(encoding="utf-8")).get("sig") == sig and story_file.is_file()
-    except (OSError, ValueError):
+        ready = json.loads(done.read_text(encoding="utf-8"))
+        same = ready.get("sig") == sig and story_file.is_file()
+    except (OSError, ValueError, AttributeError):
         same = False
+    if same and refusal(story_file.read_text(encoding="utf-8")):
+        same = False  # готовый «текст» — отказ нейросети (до 0.4.70 такие сохранялись): не берём
+        for f in (done, folder / "state.json"):
+            f.unlink(missing_ok=True)
     if same:
         # повтор задачи после сбоя дальше по цепочке: текст уже переписан — заново не тратим время и лимит
         words = len(story_file.read_text(encoding="utf-8").split())
         step(1.0, f"Рерайт уже готов: {words} слов")
-        return RewriteOutput(src, story_file, package_path if package_path.is_file() else None, words, language, folder)
+        return RewriteOutput(src, story_file, package_path if package_path.is_file() else None, words, language, folder,
+                             corrected=bool(ready.get("corrected")))
     # sig выше — по заданному разбросу; дальше пишем под цель этого ролика
     asked = req.words
     req = replace(req, words=length.pick(folder.parent, f"{folder.name}:{sig}", asked, req.variant))
@@ -136,6 +149,8 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         step(0.22, f"Шаг 2: рерайт с учётом разбора ({ANALYSIS_FILE})" if found else "Шаг 2: рерайт (разбор не получился)")
     if req.section == "slides":
         prompt = prompt.rstrip() + "\n\n" + FACTS_RULE
+    if req.facts.strip():
+        prompt = prompt.rstrip() + BY_ORIGINAL + FACTS_HEAD + req.facts.strip()
     plan_check = None
     if req.section == "broll":
         # «Рассказы»: рерайт — та же история в другой обёртке. Каркас оригинала (жанр, роли, повороты, финал) —
@@ -166,8 +181,7 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     else:
         res = llm()
     lo, _hi = word_range(req.words)
-    if res.words < lo * 0.6:
-        log(f"Рерайт короче нужного: {res.words} слов при цели {req.words}")
+    _check_story(res.story, lo, folder, sig)
     # быстрая проверка: путаница имён, грубые ошибки, сила хука — точечными правками
     from engine.rewrite.review import review_story
 
@@ -191,12 +205,14 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
                               lambda system, user: _ask(system, user, req.llm if (req.llm and req.llm[0]) else None,
                                                         _review_subs(req), cancel, label="rewrite_length"),
                               req.variant)
+    _check_story(res.story, lo, folder, sig)  # правки проверки тоже пишет нейросеть — смотрим и готовый текст
     story_file.write_text(res.story + "\n", encoding="utf-8")
     package_file = None
     if res.package.strip():
         package_file = package_path
         package_file.write_text(res.package.strip() + "\n", encoding="utf-8")
-    done.write_text(json.dumps({"sig": sig}), encoding="utf-8")
+    corrected = bool(req.facts.strip()) or res.corrected
+    done.write_text(json.dumps({"sig": sig, "corrected": corrected}), encoding="utf-8")
     for eng in SUB_ENGINES:
         try:
             _parts_file(folder, eng, sig).unlink(missing_ok=True)
@@ -204,7 +220,20 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
             pass
     words = len(res.story.split())
     step(1.0, f"Рерайт готов: {words} слов ({note}). {rv.summary()}")
-    return RewriteOutput(src, story_file, package_file, words, language, folder, note, review=rv.summary())
+    return RewriteOutput(src, story_file, package_file, words, language, folder, note, review=rv.summary(), corrected=corrected)
+
+
+def _check_story(story: str, lo: int, folder: Path, sig: str) -> None:
+    """Последняя проверка перед озвучкой: отказ или обрывок — ошибка, а не ролик (раньше — только строка в журнале)."""
+    phrase, words = refusal(story), len(story.split())
+    if not phrase and words >= lo * 0.6:
+        return
+    # испорченные заготовки не берём и при повторе — иначе он вернёт то же самое
+    for f in (folder / "state.json", folder / f"claude_partial_{sig}.txt", *(_parts_file(folder, e, sig) for e in SUB_ENGINES)):
+        f.unlink(missing_ok=True)
+    if phrase:
+        raise RewriteError(message(phrase), kind="refused")
+    raise RewriteError(f"Рерайт короче нужного: {words} слов при цели от {lo}. Такой ролик не собираю")
 
 
 def _reuse_analysis(folder: Path) -> None:
@@ -330,6 +359,8 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
 
     who = SUB_ENGINES.get(req.engine, "Claude")
     partial = folder / f"claude_partial_{sig}.txt"
+    if partial.is_file() and refusal(partial.read_text(encoding="utf-8")):
+        partial.unlink()
     if partial.is_file() and req.fallback:
         # повтор задачи: начало уже написано — дописываем, подписку второй раз не тратим
         return llm(prefix=partial.read_text(encoding="utf-8")), f"{who} + продолжение встроенной нейросетью"
@@ -370,6 +401,8 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
         except RewriteError as exc:
             if exc.kind == "limit":
                 _block_claude(exc.until, engine)
+            if exc.kind == "refused":
+                raise  # отказ по сути текста — не обходим его другой нейросетью
             if not req.fallback:
                 raise
             prev, reason = engine, _why(exc)
@@ -388,7 +421,9 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
             switches.report(task, engine, "llm", f"{name} оборвался на {res.words} словах ({cut}) — "
                                                  "встроенная дописывает с места обрыва")
             step(0.6, f"{name} оборвался на {res.words} словах — дописываю встроенной нейросетью с места обрыва")
-            return llm(prefix=res.story), f"{name} + продолжение встроенной нейросетью"
+            rest = llm(prefix=res.story)
+            rest.corrected = rest.corrected or res.corrected
+            return rest, f"{name} + продолжение встроенной нейросетью"
         return res, name if engine == req.engine else f"{name} (у {who} {first_reason})"
     if prev:
         switches.report(task, prev, "llm", "; ".join(notes) or reason)

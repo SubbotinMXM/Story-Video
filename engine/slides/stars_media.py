@@ -120,7 +120,7 @@ def _prompt(sents: list[tuple[float, str]], *, duration: float, hint: str = "") 
         "- works — до 5 фильмов, ролей, песен, спектаклей или событий, которые в ролике связаны именно с ним "
         "(по ним ищутся кадры из фильмов и со съёмок; названия как их знают зрители: «Д'Артаньян и три мушкетёра»). "
         "Только то, что действительно названо в тексте;\n"
-        "- celebrity — true, если это публичная звезда: актёр, певец, музыкант, танцовщик, режиссёр, писатель, "
+        "- celebrity — true, если это публичная звезда: актёр, певец, музыкант, танцовщик, режиссёр, писатель, художник, "
         "телеведущий, продюсер, блогер, модель, спортсмен, современный политик; false — если нет: родственник звезды, "
         "сам не известный, инженер, учёный, изобретатель, военный, историческая личность;\n"
         "- doubt — пусто; заполняй, только если даже по тексту непонятно, какой из двух реальных людей с таким "
@@ -238,13 +238,88 @@ def _ids_of(raw, known: set[int]) -> tuple[int, ...]:
 # актриса без пометки ушла бы в подбор «по теме» — сток вместо неё
 _ARTIST = re.compile(r"\b(?:актёр|актер|актрис|певец|певиц|певц|артист|музыкант|композитор|балерин|танцовщи|режисс[её]р|"
                      r"телеведущ|радиоведущ|ведущ(?:ий|ая)\b|продюсер|фигурист|спортсмен|футболист|хоккеист|гимнаст|модель\b|блогер|"
-                     r"поэт|писател|юморист|комик|actor|actress|singer|musician|dancer|film director)", re.I)
+                     r"поэт|писател|юморист|комик|художник|художниц|живопис|портретист|скульптор|модельер|дизайнер|фотограф|журналист|"
+                     r"критик|шоумен|шоувумен|светск|тиктокер|рэпер|диджей|actor|actress|singer|musician|dancer|film director|painter|"
+                     r"artist|journalist|tv host|tv presenter)", re.I)
 _RELATIVE = re.compile(r"^\W*(?:\w+\s+)?(?:муж|жена|сын|дочь|мать|отец|брат|сестра|вдова|вдовец|внук|внучка|супруг|супруга)\b", re.I)
 
 
 def _is_artist(who: str) -> bool:
     """«российская актриса театра» — да; «муж актрисы, инженер» — нет (известен не он)."""
     return bool(_ARTIST.search(who)) and not _RELATIVE.search(who)
+
+
+# известны делом, а не как публичные персоны: в роликах о технике, войне и истории нужны и другие кадры
+_NOT_STAR = re.compile(r"инженер|конструктор|изобретат|уч[её]н|физик|химик|математик|биолог|врач|программист|основател|предпринимат|"
+                       r"промышленн|военн|генерал|маршал|адмирал|офицер|солдат|л[её]тчик|пилот|полити|президент|диктатор|император|"
+                       r"корол|царь|цариц|правител|революцион|полковод|ветеран|моряк|матрос|разведчик|вымышлен|fictional|veteran|sailor|soldier|engineer|inventor|scientist|founder|general|officer|pilot|"
+                       r"ingenier|científ|inventor|politi", re.I)
+
+
+def _low(text: str) -> str:
+    return text.lower().replace("ё", "е")
+
+
+def _said(name: str, text: str) -> int:
+    """Сколько раз фамилия (или единственное имя) звучит в тексте, в любом падеже: Сафронов → Сафронова, Пугачёва → Пугачёвой."""
+    last = (re.findall(r"\w+", _low(name)) or [""])[-1]
+    if len(last) < 4:
+        return 0
+    stem = last[:max(4, len(last) - 2)]
+    return sum(1 for w in re.findall(r"\w+", _low(text)) if w.startswith(stem) and len(w) <= len(last) + 3)
+
+
+TEXT_SAID = 5  # столько раз названный в тексте герой, которому отдана заметная часть рассказа, — тот, о ком ролик
+TEXT_SHARE = 0.4
+
+
+def trust_signs(cast: Cast, cover: str, script: str, n_sents: int) -> None:
+    """О ком ролик, решают название, обложка и сам текст, а не одна пометка нейросети celebrity. 23.12.2026: «художник-портретист»
+    с пометкой «не звезда» ушёл в виды города. Любой признак — и герой в кадре. Исключение — люди, известные делом
+    (инженеры, учёные, военные, политики): ролик может быть о самом деле, их решает прежнее правило."""
+    share: dict[int, float] = {}
+    starts = [p[0] for p in cast.parts] + [n_sents]
+    for k, (_i, ids) in enumerate(cast.parts):
+        for sid in ids:
+            share[sid] = share.get(sid, 0.0) + max(0, starts[k + 1] - starts[k]) / max(1, n_sents)
+    for s in cast.stars:
+        if s.celebrity or s.kind != "photo" or _NOT_STAR.search(s.who) or _RELATIVE.search(s.who):
+            continue
+        signs = []
+        if any(_said(n, cover) for n in (s.name, s.latin)):
+            signs.append("в названии или на обложке")
+        said = max(_said(s.name, script), _said(s.latin, script))
+        if said >= TEXT_SAID and share.get(s.id, 0) >= TEXT_SHARE:
+            signs.append(f"в тексте назван {said} раз")
+        if signs:
+            log(f"Люди: {s.name} — {', '.join(signs)}: ролик о нём, беру только его фото")
+            s.celebrity = True
+
+
+def lost_person(run_dir: Path, script: str, *, subject: str, people: list[str], known: list[Star], thing: bool) -> str:
+    """Подбор уходит «по теме» (сток, виды), а ролик на деле о человеке? → кто потерялся; пусто — всё верно.
+    Последняя проверка перед стоком, без нейросети: имена с обложки и из названия сверяются с текстом."""
+    cover = _read_cover(run_dir)
+    by_deed = [s for s in known if _NOT_STAR.search(s.who) and not _ARTIST.search(s.who)]  # инженер, полководец: ролик о самом деле — можно по теме
+    if subject != "history" or _star_words(script):
+        for name in cover.get("names") or []:
+            if any(_said(s.name, name) or _said(s.latin, name) for s in by_deed):
+                continue
+            if _said(name, script) and (_said(name, str(cover.get("title") or "")) or (_said(name, script) >= TEXT_SAID and not thing)):
+                return str(name)
+    if subject == "person" and people and not by_deed:
+        who = people[0]
+        if _ARTIST.search(who) or (not _NOT_STAR.search(who) and _star_words(script)):
+            return who
+    return ""
+
+
+def _read_cover(run_dir: Path) -> dict:
+    try:
+        raw = json.loads((run_dir / "cover_people.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def _star_words(script: str) -> bool:
@@ -1034,6 +1109,26 @@ def _cover_hint(run_dir: Path, req: MediaRequest) -> str:
         return _cover_line([], title)  # «Сын Елены Яковлевой…»: название само говорит, о ком ролик
 
 
+def _title_person(run_dir: Path, script: str) -> bool:
+    """Тема не назвала людей, но имя и фамилия из названия донора звучат в тексте («Обыск у Никаса Сафронова») — разметку по
+    героям всё же спросить. Без нейросети: только название ролика."""
+    from engine.publish.cover import youtube_original
+    from engine.slides.paths import SOURCE_NAME
+
+    try:
+        url = str(json.loads((run_dir / SOURCE_NAME).read_text(encoding="utf-8")).get("url") or "").strip()
+        title = str(_read_cover(run_dir).get("title") or "") or (youtube_original(url, with_image=False)[0] if url else "")
+    except Exception as exc:  # noqa: BLE001 — подсказка, не повод ронять подбор
+        log(f"Люди: название донора не прочиталось ({str(exc)[:100]})")
+        return False
+    text = _low(script)
+    for first, last in re.findall(r"\b([A-ZА-ЯЁ][a-zа-яё]{2,})\s+(?=([A-ZА-ЯЁ][a-zа-яё]{3,})\b)", title):
+        a, b = _low(first)[:-1], _low(last)[:max(4, len(last) - 2)]
+        if len(re.findall(rf"\b{re.escape(a)}\w{{0,3}}\s+{re.escape(b)}\w{{0,4}}\b", text)) >= 2:
+            return True
+    return False
+
+
 def _cover_line(names: list, title: str = "") -> str:
     names = [str(n) for n in names if str(n).strip()]
     head = f"Название оригинального ролика: «{title}». " if title else ""
@@ -1093,7 +1188,7 @@ def collect_people_timeline(
     # план темы имена иногда теряет: ролик о Ларисе Долиной с темой «другое» и пустым списком людей ушёл в сток.
     # Поэтому «не про людей» — только если и текст не держится на артистах; иначе решает разметка по героям
     unnamed = subject != "person" and not named and not ctx.key_people
-    if unnamed and not _star_words(script):
+    if unnamed and not _star_words(script) and not _title_person(run_dir, script):
         return None  # виды, животные, техника — разметка по героям не нужна (и LLM не спрашиваем)
 
     cast_file = run_dir / STARS_NAME
@@ -1121,11 +1216,17 @@ def collect_people_timeline(
                                  "разметка повторится; ролик по теме без героев не собираю.") from exc
             log(f"Люди: разметка по героям не вышла ({exc}) — подбираю по выбранному режиму")
             return None
+        trust_signs(cast, cover, script, len(sents))
+        found = list(cast.stars)
         if unnamed and not cast.strict:
             cast = Cast([], [], people=False)
         if not cast.strict and (thing or subject != "person") and (thing or not cast.people or sum(s.kind == "photo" for s in cast.stars) < 2):
             log("Люди: ролик не про личностей нескольких людей — подбираю по выбранному режиму")
             cast = Cast([], [], people=False)
+        if not cast.stars and (who := lost_person(run_dir, script, subject=subject, people=named, known=found, thing=thing)):
+            raise MediaError(f"Ролик о человеке ({who}), но разметка увела его в подбор «по теме» — стоком и видами вместо него "
+                             "не собираю. Нажми «Продолжить» — разметка повторится; если не поможет, назови героя в поле "
+                             "«Кто эти люди» (Стоковые слайды → «Подбор кадров»).")
         cast_file.write_text(json.dumps(
             {"v": CAST_VERSION, "stars": [asdict(s) for s in cast.stars], "parts": [[i, list(ids)] for i, ids in cast.parts],
              "n": len(sents), "people": cast.people}, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -156,6 +156,10 @@ def run_broll(
     audio_file = audio_output_path(out_dir=out_dir, title_hint=title)
     if "audio" not in stages or not audio_file.is_file():
         if audio_src is None:
+            from engine.rewrite.refusal import message, refusal
+
+            if refused := refusal(text):  # отказ нейросети не озвучиваем
+                raise ValueError(message(refused))
             provider = get_provider(req.tts_provider)
             progress(0.1, f"Озвучка: {provider.label}…")
             provider.synthesize(

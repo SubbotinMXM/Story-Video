@@ -67,6 +67,10 @@ def run_tts_stage(
         return _import_existing_audio(req, text, progress=progress, check=check)
     if not text:
         raise ValueError("Пустой текст сценария")
+    from engine.rewrite.refusal import message, refusal
+
+    if refused := refusal(text):  # последний рубеж: отказ нейросети не озвучиваем, откуда бы текст ни пришёл
+        raise ValueError(message(refused))
     provider = get_provider(req.provider)
     provider.check(req.options)
 

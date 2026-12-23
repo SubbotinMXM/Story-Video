@@ -414,6 +414,8 @@ def _queue_publish(job: Job, publish: dict, params: dict, versions: list[tuple[s
     pub = {**publish, "folder": vers[0]["folder"], "files": vers[0]["files"], "language": vers[0]["language"],
            "versions": vers, "plan_id": str(params.get("publish_plan") or ""),
            "video_name": Path(vers[0]["files"][0][0]).stem, SETTINGS_KEY: params.get(SETTINGS_KEY)}
+    if params.get("wish"):  # пожелание этого ролика — вместе с пожеланием раздела
+        pub["wish"] = " ".join(x for x in (str(publish.get("wish") or "").strip(), str(params["wish"]).strip()) if x)
     if params.get("source_url"):
         pub["donor_url"] = str(params["source_url"])  # ролик-донор рерайта — в итоги выкладки
     if publish.get("section") == "slides":
@@ -1628,6 +1630,12 @@ def _donor_variant(cfg: dict, section: str) -> str:
     return hashlib.sha1("|".join(targets).encode()).hexdigest()[:8] if targets else ""
 
 
+# факты донора в тексте заменены настоящими — название и обложка не должны обещать того, чего в ролике нет
+BY_TEXT_WISH = ("Название и надписи на обложке — только о том, что есть в тексте нашего ролика: событие из названия оригинала, "
+                "которого в тексте нет (арест, обыск, задержание, смерть, находка), не упоминай и на картинке не изображай; возьми самый "
+                "острый настоящий поворот из текста. Подача такая же провокационная и цепляющая, герой тот же.")
+
+
 def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     """Ролик YouTube → уникальный текст по промпту раздела; дальше — проверка текста или сразу сборка."""
     from engine.rewrite.cta import NO_CTA, section_texts, strip_cta
@@ -1681,6 +1689,7 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         fallback=fallback, section=section,
         source_text=source_text, source_name=source_name, variant=_donor_variant(cfg, section),
         legacy_engine="claude_code" if requested_engine == "claude_code" else "",
+        facts=str(params.get("facts") or ""),
     )
 
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
@@ -1756,6 +1765,8 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
                   SETTINGS_KEY: params.get(SETTINGS_KEY)}
         if section == "slides":
             follow["media_mode"] = params.get("media_mode")
+        if out.corrected:
+            follow["wish"] = BY_TEXT_WISH
         lines = [*swaps, f"Ролик-донор: {url}",
                  f"Исходник: «{out.source.title}» — {out.source.words} слов",
                  f"Рерайт: {out.words} слов, язык {out.language}, промпт «{prompt.get('name')}»",

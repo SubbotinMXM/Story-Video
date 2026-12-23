@@ -907,6 +907,70 @@ class AutoPeopleTests(unittest.TestCase):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
             self.assertEqual(llm.complete.call_count, 1)
 
+    def test_hero_by_title_cover_or_text_whatever_the_profession(self) -> None:
+        """23.12.2026: Никас Сафронов — «художник-портретист», пометка «не звезда» — ролик ушёл в виды города.
+        О ком ролик, говорят название, обложка или сам текст — хватает любого признака."""
+        title = st._cover_line([], "Обыск в мастерской Никаса Сафронова, нашли страшное!")
+        cover = st._cover_line(["Никас Сафронов"], "Нашли страшное!")
+        text = "В мастерской Сафронова тихо. Сафронов молчит. К Сафронову пришли. О Сафронове говорят. Сафронов вышел. Фраза."
+
+        def cast(who, hint="", script="Фраза.", name="Никас Сафронов", latin="Nikas Safronov"):
+            c = st.Cast([st.Star(1, name, latin, name, who=who, celebrity=False)], [(0, (1,))], people=False)
+            st.trust_signs(c, hint, script, 6)
+            return c.strict
+
+        self.assertTrue(st._is_artist("российский художник-портретист"))
+        who = "российский коллекционер"  # профессии нет ни в одном списке
+        self.assertTrue(cast(who, title), "только в названии")
+        self.assertTrue(cast(who, cover), "только на обложке")
+        self.assertTrue(cast(who, script=text), "только в тексте")
+        self.assertFalse(cast(who), "нигде не назван")
+        self.assertFalse(cast(who, title, text, "Иван Петров", "Ivan Petrov"), "ролик не о нём")
+        self.assertFalse(cast("инженер-конструктор", title, text), "ролик о технике: нужны и другие кадры")
+
+    def _lost(self, run, script, **kw):
+        kw = {"subject": "other", "people": [], "known": [], "thing": False, **kw}
+        return st.lost_person(run, script, **kw)
+
+    def test_person_never_leaves_for_stock_silently(self) -> None:
+        """Последний рубеж без нейросети: ролик о человеке, а подбор уходит «по теме» — стоп."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "cover_people.json").write_text(json.dumps(
+                {"names": ["Никас Сафронов"], "title": "Обыск в мастерской Никаса Сафронова"}, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(self._lost(run, "Квартиры. Художник Сафронов вызвал врачей."), "Никас Сафронов")
+            self.assertEqual(self._lost(run, "Рассказ о квартирах."), "", "в тексте его нет")
+            (run / "cover_people.json").write_text(json.dumps({"names": ["Хайнц Мюллер"], "title": "Как устроен бункер Мюллера"},
+                                                              ensure_ascii=False), encoding="utf-8")
+            engineer = [st.Star(1, "Хайнц Мюллер", "Heinz Muller", "", who="немецкий инженер")]
+            self.assertEqual(self._lost(run, "Бункер строил Мюллер.", known=engineer), "", "ролик о постройке — можно по теме")
+            (run / "cover_people.json").unlink()
+            self.assertTrue(self._lost(run, "Фраза.", subject="person", people=["Anna Dymna, Polish actress and charity founder"]))
+            self.assertEqual(self._lost(run, "Фраза.", subject="place", people=[]), "", "страны, машины, техника — как раньше")
+
+    def test_safronov_run_does_not_go_to_theme(self) -> None:
+        """Весь путь 23.12.2026: тема «другое», нейросеть — «людей нет». Раньше — подбор «по теме», теперь — стоп."""
+        from engine.slides.media_pipeline import MediaError
+        from engine.slides.story_context import StoryContext
+        from engine.slides.theme_plan import ThemePlan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _run(tmp)
+            (run / "script.txt").write_text("Художник Никас Сафронов вызвал врачей. " + (run / "script.txt").read_text(), encoding="utf-8")
+            (run / "source.json").write_text('{"url": "https://youtu.be/x"}')
+            (run / "cover_people.json").write_text(json.dumps(
+                {"names": ["Никас Сафронов"], "title": "Обыск в мастерской Никаса Сафронова"}, ensure_ascii=False), encoding="utf-8")
+            plan = ThemePlan(summary="Квартиры", context=StoryContext(subject="other", characters=["Nikas Safronov", "relatives"]))
+            llm = mock.MagicMock()
+            llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
+            with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
+                 mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
+                 mock.patch.object(st, "probe_duration", lambda p: 300.0):
+                with self.assertRaises(MediaError) as err:
+                    st.collect_people_timeline(self._req(run))
+            self.assertIn("Никас Сафронов", str(err.exception))
+            self.assertFalse((run / "stars.json").exists(), "повтор размечает заново")
+
     def test_one_name_is_enough_to_ask(self) -> None:
         from engine.slides.story_context import StoryContext
         from engine.slides.theme_plan import ThemePlan

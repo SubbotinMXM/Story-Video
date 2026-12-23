@@ -695,7 +695,7 @@ class CacheTests(unittest.TestCase):
 
         def fake_llm(prompt, source, **kw):
             calls.append(1)
-            return en.Result("Новый текст " * 50, "Название")
+            return en.Result("Новый текст " * 3500, "Название")
 
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(rr, "REWRITES_DIR", Path(tmp)), \
@@ -707,7 +707,7 @@ class CacheTests(unittest.TestCase):
             second = rr.rewrite_video(req)
             self.assertEqual(len(calls), 1)
             self.assertEqual(second.story_file, first.story_file)
-            self.assertEqual(second.words, 100)
+            self.assertEqual(second.words, first.words)
             rr.rewrite_video(rr.RewriteRequest(url=src.url, prompt="другой промпт {языке}", llm=("k", "u", "m")))
             self.assertEqual(len(calls), 2, "другой промпт — переписываем заново")
 

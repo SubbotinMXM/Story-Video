@@ -15,8 +15,9 @@ from __future__ import annotations
 HORIZON_H = 72  # столько часов с первого сбоя задача пытается сама
 TAIL_MIN = 120  # после коротких пауз — раз в 2 часа
 SLOW_MIN = 180  # проблемы, которые человек может исправить издалека
+SHORT_MAX = 2  # слишком короткий текст: каждая попытка — это полный рерайт, много раз не повторяем
 UNKNOWN_MAX = 12  # неопознанная ошибка: не больше попыток
-NO_RETRY_TAGS = frozenset({"verify", "phone", "nospeech", "plan"})  # нужен человек (вход в Google, телефон канала, ролик без речи): повторы не помогут
+NO_RETRY_TAGS = frozenset({"verify", "phone", "nospeech", "plan", "refused"})  # нужен человек (вход в Google, телефон канала, ролик без речи, отказ писать текст): повторы не помогут
 SLOW_TAGS = frozenset({"adspower", "money", "key", "disk"})
 # тихие задачи сами запускаются по расписанию — их повторять не нужно
 QUIET_KINDS = frozenset({"analytics", "scan", "niches", "competition", "collabs"})
@@ -38,6 +39,8 @@ def plan(text: str, *, n: int, kind: str, first_failure: float, now: float, earl
         return float(early[min(n, len(early) - 1)]), tag  # Local API мог просто замолчать на минуту
     if tag in SLOW_TAGS:
         return float(SLOW_MIN), tag
+    if tag == "short" and n >= SHORT_MAX:
+        return None, "повторы не помогают"
     if tag in ("studio", "other") and n >= UNKNOWN_MAX:
         return None, "повторы не помогают"
     wait = early[n] if n < len(early) else float(TAIL_MIN)

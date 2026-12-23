@@ -122,6 +122,20 @@ def _wait_for_ai_limit(req: "MediaRequest", exc: MediaError) -> None:
                     at + LIMIT_RESET_PAD_SEC) from exc
 
 
+def _look_at_frames(req: MediaRequest) -> None:
+    """Ролик о звезде: последний взгляд на сами картинки (один запрос на ролик, см. frames_check)."""
+    from engine.slides import frames_check
+    from engine.slides.people_guard import STARS_NAME, _read, is_star_video
+    from engine.slides.theme_media import _llm
+
+    cast = _read(req.run_dir / STARS_NAME)
+    if not is_star_video(cast) or not (req.llm_api_key or "").strip():
+        return
+    names = [str(s.get("name") or "") for s in cast.get("stars") or []]
+    if why := frames_check.problem(req.run_dir, names, lambda: _llm(req)):
+        raise MediaError(f"Видеоряд не о герое: {why}. Не собираю. Нажми «Продолжить» — подбор повторится.")
+
+
 def run_media_stage(
     req: MediaRequest,
     *,
@@ -146,6 +160,7 @@ def run_media_stage(
         except MediaError as exc:
             _wait_for_ai_limit(req, exc)
             raise
+        _look_at_frames(req)
         return done
     finally:
         release_clip()  # модель CLIP не держим в памяти между роликами

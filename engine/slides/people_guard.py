@@ -15,7 +15,7 @@ from pathlib import Path
 from engine.slides.paths import TIMELINE_NAME
 
 STARS_NAME = "stars.json"
-CAST_VERSION = 3  # формат разметки; старые stars.json пересчитываются (3 — с пометкой «звезда»)
+CAST_VERSION = 4  # формат разметки; старые stars.json пересчитываются (4 — герой из названия ролика всегда звезда)
 STOCK_PROVIDERS = frozenset({"pexels", "pixabay", "unsplash"})
 _HERO_DIR = re.compile(r"^pool/s\d+\w*/")
 

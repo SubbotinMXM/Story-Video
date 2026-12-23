@@ -45,7 +45,8 @@ WORDS_TOLERANCE = 0.1
 CLAUDE_TIMEOUT = 40 * 60
 
 class RewriteError(RuntimeError):
-    """kind: limit (кончился лимит подписки Claude), auth, install, other; until — когда лимит снимется."""
+    """kind: limit (кончился лимит подписки Claude), auth, install, refused (нейросеть отказалась писать), other;
+    until — когда лимит снимется."""
 
     def __init__(self, message: str, *, kind: str = "other", until: float | None = None) -> None:
         super().__init__(message)
@@ -68,6 +69,7 @@ class Result:
     package: str
     complete: bool = True
     error: Exception | None = None  # Claude сорвался посреди частей: текст до срыва есть, причина — здесь
+    corrected: bool = False  # первый ответ был отказом: негодные утверждения донора заменены известными фактами
 
     @property
     def words(self) -> int:
@@ -127,6 +129,7 @@ class Talk:
         self.engine, self.model, self.cancel = engine, model, cancel
         self.id = ""  # Claude — задаём сами; Codex — сообщает в первом ответе
         self.alive = False
+        self.corrected = False  # см. Result.corrected
         self._ids: list[str] = []
         self._dir = tempfile.TemporaryDirectory()
         self.folder = Path(self._dir.name)
@@ -598,8 +601,10 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
     """Рассказ через подписку (см. _write_parts): вся работа — одна беседа, после неё её записи убираются."""
     talk = Talk(engine, model, cancel)
     try:
-        return _write_parts(prompt, source, talk, words=words, progress=progress, plan_check=plan_check,
-                            state_file=state_file, how=_HOW_FACTS if documentary else _HOW_STORY)
+        res = _write_parts(prompt, source, talk, words=words, progress=progress, plan_check=plan_check,
+                           state_file=state_file, how=_HOW_FACTS if documentary else _HOW_STORY)
+        res.corrected = talk.corrected
+        return res
     finally:
         talk.close()
 
@@ -618,6 +623,7 @@ def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: 
     target = (lo + hi) // 2
     state = _State(state_file) if state_file is not None else None
     who = SUB_ENGINES.get(engine, engine)
+    talk.corrected = bool(state is not None and state.data.get("corrected"))
 
     def part(ask: str, want: int, short: str) -> tuple[str, str, str]:
         if cancel is not None:
@@ -631,6 +637,8 @@ def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: 
             return cached[0], cached[1], cached[2]
         result = _claude_part(ask, want, talk, short)
         state.data[key] = result
+        if talk.corrected:
+            state.data["corrected"] = True
         try:
             state.save()
         except OSError as exc:
@@ -681,7 +689,7 @@ def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: 
                 if abs(done + count_words(text2) - target) < abs(done + count_words(text) - target):
                     text, pkg = text2, pkg2 or pkg
         except RewriteError as exc:
-            if not written:
+            if not written or exc.kind == "refused":
                 raise
             log(f"Claude сорвался на {done} словах ({exc}) — дальше допишет встроенная нейросеть")
             return Result(written, "", complete=False, error=exc)
@@ -697,6 +705,8 @@ def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: 
                     part_plan2, text2, _pkg2 = part(head + fmt + note, ask_words, short + note)
                     part_plan, text = part_plan2 or part_plan, text2
                 except RewriteError as exc:
+                    if exc.kind == "refused":
+                        raise
                     log(f"Переделка плана не получилась ({str(exc)[:120]}) — оставляю прежний")
         if call == 0:
             plan = part_plan or "(план не прислан — продолжай по смыслу уже написанного)"
@@ -711,19 +721,42 @@ def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: 
     return Result(written, package, complete=bool(package))
 
 
+PART_MIN_SHARE = 0.25  # после повтора часть короче этой доли от нужного — обрывок, а не часть рассказа
+
+
+def _no_refusal(text: str, who: str) -> None:
+    """Отказ и после просьбы переписать на настоящих фактах — стоп: ни другой нейросети, ни дописывания (см. refusal.py)."""
+    from engine.rewrite.refusal import message, refusal
+
+    phrase = refusal(text)
+    if phrase:
+        raise RewriteError(message(phrase, who), kind="refused")
+
+
 def _claude_part(ask: str, want: int, talk: Talk, short: str) -> tuple[str, str, str]:
     """Один ответ Claude; пересказ/план вместо текста или почти пусто — один повтор с замечанием.
     Объём здесь не правим: его выравнивают следующие части (а финал — rewrite_claude)."""
-    plan, text, pkg = _split_marks(talk.ask(ask, short))
+    who = SUB_ENGINES.get(talk.engine, "Claude")
+    from engine.rewrite.refusal import BY_ORIGINAL, refusal
+
+    raw = talk.ask(ask, short)
+    plan, text, pkg = _split_marks(raw)
+    if phrase := refusal(text):
+        log(f"{who}: вместо текста отказ («{phrase[:100]}») — прошу переписать исходник на настоящих фактах")
+        talk.corrected = True
+        ask, short = ask + BY_ORIGINAL, short + BY_ORIGINAL
+        plan, text, pkg = _split_marks(talk.ask(ask, short))
+        _no_refusal(text, who)
     if count_words(text) < want * 0.4 or looks_like_outline(text):
         why = "это пересказ/план, а нужен полноценный текст сценами" if looks_like_outline(text) else \
             f"вышло всего {count_words(text)} слов, а нужно около {want}"
         log(f"Claude: часть не подошла ({why}) — прошу переписать")
         note = f"\n\nПРОШЛЫЙ ОТВЕТ НЕ ПОДОШЁЛ: {why}. Напиши эту часть заново полностью, около {want} слов."
         plan2, text2, pkg2 = _split_marks(talk.ask(ask + note, short + note))
+        _no_refusal(text2, who)
         if count_words(text2) > count_words(text) and not looks_like_outline(text2):
             plan, text, pkg = plan2 or plan, text2, pkg2 or pkg
-    if count_words(text) < 150 or looks_like_outline(text):
+    if count_words(text) < max(150, want * PART_MIN_SHARE) or looks_like_outline(text):
         raise RewriteError(f"{SUB_ENGINES.get(talk.engine, 'Claude')} вместо рассказа вернул пересказ или слишком короткий текст")
     return plan, text, pkg
 
@@ -928,7 +961,17 @@ def rewrite_llm(
                     f"МАТЕРИАЛ ИСХОДНИКА ДЛЯ ЭТОЙ ЧАСТИ (используй строго по заданию):\n{material[i][:30000]}\n\n"
                     + (f"ПОСЛЕДНИЕ СТРОКИ ПРЕДЫДУЩЕЙ ЧАСТИ (продолжай прямо отсюда):\n…{tail}\n\n" if tail else "")
                     + f"Напиши часть {i + 1}.{note}")
-            return clean_story(client.complete(label=f"rewrite_part_{i + 1}", system=system, user=user))
+            from engine.rewrite.refusal import BY_ORIGINAL, refusal
+
+            if st.data.get("corrected"):
+                user += BY_ORIGINAL
+            out = clean_story(client.complete(label=f"rewrite_part_{i + 1}", system=system, user=user))
+            if (phrase := refusal(out)) and not st.data.get("corrected"):
+                log(f"Встроенная нейросеть: вместо текста отказ («{phrase[:100]}») — прошу переписать исходник на настоящих фактах")
+                st.data["corrected"] = True
+                out = clean_story(client.complete(label=f"rewrite_part_{i + 1}", system=system, user=user + BY_ORIGINAL))
+            _no_refusal(out, "Встроенная нейросеть")
+            return out
 
         # 2. части по очереди; объём каждой — по остатку до цели: недобор/перебор прошлых частей
         # выравнивают следующие, переписывать их не нужно (лишние токены)
@@ -981,7 +1024,7 @@ def rewrite_llm(
             st.save()
     finally:
         client.close()
-    return Result(story, package)
+    return Result(story, package, corrected=bool(st.data.get("corrected")))
 
 
 def trim_to_sentence(text: str) -> str:
