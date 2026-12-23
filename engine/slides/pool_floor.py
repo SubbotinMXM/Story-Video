@@ -20,7 +20,7 @@ from engine.slides.paths import TIMELINE_NAME
 
 # сколько разных кадров в ролике — не меньше (жёсткая граница) и сколько целимся набрать
 MIN_UNIQUE_FRAMES = 80
-MIN_STAR_FRAMES = 20
+MIN_STAR_FRAMES = 10  # ролик про звёзд: 80 — ориентир, выходит с тем, что нашлось; меньше 10 — ошибка
 TOP_UP_ROUNDS = 3
 TOPIC_QUERIES = 45
 
@@ -181,12 +181,6 @@ def min_frames(duration: float) -> int:
     return max(10, round(MIN_UNIQUE_FRAMES * min(1.0, duration / 1200.0)))
 
 
-def min_star_frames(duration: float) -> int:
-    """Ролик про звёзд: 80 — ориентир, выходит и с меньшим. Останавливаемся, только если кадров почти нет
-    (меньше 20 на ролик от 20 минут) — это сбой поиска, а не нехватка фото."""
-    return max(5, round(MIN_STAR_FRAMES * min(1.0, duration / 1200.0))) if duration > 0 else MIN_STAR_FRAMES
-
-
 def check_timeline(run_dir: Path) -> int:
     """Последняя страховка перед рендером, для любого режима подбора: мало разных кадров — не собираем ролик."""
     path = Path(run_dir) / TIMELINE_NAME
@@ -195,13 +189,17 @@ def check_timeline(run_dir: Path) -> int:
     except (OSError, ValueError):
         return 0
     n = unique_frames(raw)
-    floor = min_star_frames if raw.get("variant") == "stars" else min_frames
+    if raw.get("variant") == "stars":
+        if n < MIN_STAR_FRAMES:
+            raise MediaError(f"Ролик про звёзд: разных кадров {n}, нужно хотя бы {MIN_STAR_FRAMES} — не собираю. "
+                             "Нажми «Продолжить» — поиск фото повторится.")
+        return n  # сколько фото героя нашлось, столько и есть
     try:
         from engine.slides import checkpoint as cp
 
-        need = floor(float(cp.load(Path(run_dir)).duration or 0))
+        need = min_frames(float(cp.load(Path(run_dir)).duration or 0))
     except Exception:
-        need = floor(0)
+        need = min_frames(0)
     if n < need:
         raise MediaError(
             f"Разных кадров в ролике {n} — нужно не меньше {need}. Ролик с повторами одних и тех же "

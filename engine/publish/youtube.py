@@ -422,11 +422,12 @@ GOTO_TRIES = 6  # обрыв связи с Studio («Die Website ist nicht errei
 GOTO_PAUSE = (5, 10, 20, 30, 45)  # пауза перед очередной перезагрузкой, с
 
 
-def goto(page, url: str, *, wait_until: str = "domcontentloaded", timeout: int = 45000) -> None:
-    """Открыть адрес. Обрыв связи (net::ERR_…, страница ошибки браузера) — повтор с паузой; после
+def goto(page, url: str, *, wait_until: str = "domcontentloaded", timeout: int = 45000) -> bool:
+    """Открыть адрес. → False, если Studio прервала загрузку (ERR_ABORTED): на экране может быть другая страница. Обрыв связи (net::ERR_…, страница ошибки браузера) — повтор с паузой; после
     GOTO_TRIES попыток — StudioError. Просто долгая загрузка — не ошибка: дальше проверяем, что успело."""
     for attempt in range(1, GOTO_TRIES + 1):
         broken = ""
+        aborted = False
         try:
             page.goto(url, wait_until=wait_until, timeout=timeout)
         except Exception as exc:
@@ -434,12 +435,13 @@ def goto(page, url: str, *, wait_until: str = "domcontentloaded", timeout: int =
             if "net::ERR_" in first and "ERR_ABORTED" not in first:
                 broken = first
             else:
+                aborted = "ERR_ABORTED" in first
                 log(f"Studio: страница открывается долго ({first}) — проверяю, что успело загрузиться")
         url_now = getattr(page, "url", "")
         if not broken and isinstance(url_now, str) and url_now.startswith("chrome-error://"):
             broken = "страница ошибки браузера"
         if not broken:
-            return
+            return not aborted
         if attempt == GOTO_TRIES:
             raise StudioError(f"страница не открывается — связь обрывается ({broken}); проверь интернет/прокси профиля")
         log(f"Studio: связь оборвалась ({broken}) — повторяю загрузку ({attempt}/{GOTO_TRIES - 1})")
@@ -2652,21 +2654,34 @@ def accept_coauthor_links(cdp_url: str, channel, links: list[str], *,
     return out
 
 
+INVITE_OPENS = 3  # столько раз открываем ссылку-приглашение, если Studio прерывает загрузку
+
+
 def _accept_one(page, invite_link: str, cancel, skip: list[str] = ()) -> str | None:
     """Открыть ссылку и принять одно ждущее приглашение. → название ролика; None — ждущих больше нет.
     skip — уже принятые за этот заход: если Studio ещё показывает их в списке, не кликаем по кругу."""
-    goto(page, invite_link)
     dialog = page.locator("ytcp-collaboration-acceptance-dialog tp-yt-paper-dialog:visible, "
                           "ytcp-collaboration-acceptance-dialog:visible").first
     confirm = page.locator("ytcp-collaboration-acceptance-dialog #confirm-button:visible").first
     listing = page.locator(_COLLAB_LIST).first
-    for _ in range(40):  # что откроется: одно приглашение, список или проверка Google
-        page.wait_for_timeout(1000)
-        _verify_gate(page)
-        if confirm.count() or listing.count():
-            break
-    else:
-        return None
+    for opening in range(1, INVITE_OPENS + 1):
+        opened = goto(page, invite_link)
+        for _ in range(40 if opened is not False else 12):  # одно приглашение, список или проверка Google
+            page.wait_for_timeout(1000)
+            _verify_gate(page)
+            if confirm.count() or listing.count():
+                break
+        else:
+            if opened is not False:
+                return None
+            # 22.12: загрузку прервала сама Studio, осталась главная страница канала — это НЕ «ждущих нет»:
+            # два приглашения так и висели, а программа записала их принятыми
+            _act(cancel)
+            if opening == INVITE_OPENS:
+                raise StudioError("ссылка-приглашение не открылась: Studio прерывает загрузку страницы")
+            log(f"Соавтор: Studio прервала открытие приглашения — открываю ещё раз ({opening}/{INVITE_OPENS - 1})")
+            continue
+        break
     name = ""
     if not confirm.count():
         rows = listing.locator("ytcp-video-row")

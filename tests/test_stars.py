@@ -377,6 +377,9 @@ class StageTests(unittest.TestCase):
         p = unittest.mock.patch.object(st, "MIN_PHOTOS_PER_VIDEO", 1)
         p.start()
         self.addCleanup(p.stop)
+        p = unittest.mock.patch.object(st.pool_floor, "MIN_STAR_FRAMES", 1)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_stage_writes_timeline_and_uses_only_own_photos(self) -> None:
         from engine.slides.media_pipeline import MediaRequest, MediaSourcesConfig
@@ -427,6 +430,9 @@ class RobustnessTests(unittest.TestCase):
     def setUp(self) -> None:
         # маленькие фикстуры: норма «80 фото на ролик» проверяется в test_pool_floor
         p = unittest.mock.patch.object(st, "MIN_PHOTOS_PER_VIDEO", 1)
+        p.start()
+        self.addCleanup(p.stop)
+        p = unittest.mock.patch.object(st.pool_floor, "MIN_STAR_FRAMES", 1)
         p.start()
         self.addCleanup(p.stop)
 
@@ -496,6 +502,31 @@ class RobustnessTests(unittest.TestCase):
         with self.assertRaises(MediaError) as err:
             self.stage(fake)
         self.assertIn("Андрей Миронов", str(err.exception), "в причине — кого не нашли")
+
+    def test_found_photos_are_never_thrown_away(self) -> None:
+        """Дымна — 78 фото, Болтнева — 77, Маврина — 53 при норме 80: фото выбросили, ролики ушли в сток целиком.
+        Теперь сколько нашлось, столько и в ролике — у звезды и у известного человека не из артистов."""
+        stock = mock.patch("engine.slides.media_pipeline._search_source", side_effect=AssertionError("сток вместо героя"))
+        for n in (5, 6, 33, 39):  # на двоих — от 10 до 78 при норме 80
+            with self.subTest(n=n), stock, mock.patch.object(st, "MIN_PHOTOS_PER_VIDEO", 320), \
+                 mock.patch.object(st.pool_floor, "MIN_STAR_FRAMES", 10):
+                run, res = self.stage(lambda h, c, p, star, *, seconds, run_dir, cancel, heroes=2:
+                                      ([], self.own_photos(run_dir, star, n)))
+                self.assertIsNotNone(res)
+                tl = json.loads(res.timeline_file.read_text(encoding="utf-8"))
+                self.assertEqual(tl["variant"], "stars")
+                self.assertEqual(guard.check(run), [])
+                from engine.slides.pool_floor import check_timeline
+                self.assertGreaterEqual(check_timeline(run), 10)
+        with mock.patch.object(st, "MIN_PHOTOS_PER_VIDEO", 300):  # норма для этой фикстуры — 75, нашлось 60
+            _run_dir, res = self.stage(lambda h, c, p, star, *, seconds, run_dir, cancel, heroes=2:
+                                       ([], self.own_photos(run_dir, star, 30)), cast=NOT_STARS)
+            self.assertIsNotNone(res, "60 фото человека не выбрасываем ради стока")
+
+    def test_fewer_than_ten_frames_is_an_error(self) -> None:
+        with mock.patch.object(st.pool_floor, "MIN_STAR_FRAMES", 10), self.assertRaises(MediaError) as err:
+            self.stage(lambda h, c, p, star, *, seconds, run_dir, cancel, heroes=2: ([], self.own_photos(run_dir, star, 4)))
+        self.assertIn("всего 8, нужно хотя бы 10", str(err.exception))
 
     def test_star_search_never_asks_stocks(self) -> None:
         """Ни один поиск по стокам в ролике про звёзд — ни для начала, ни для блоков, ни вместо недостающих фото."""
@@ -657,6 +688,9 @@ class AutoPeopleTests(unittest.TestCase):
         p = unittest.mock.patch.object(st, "MIN_PHOTOS_PER_VIDEO", 1)
         p.start()
         self.addCleanup(p.stop)
+        p = unittest.mock.patch.object(st.pool_floor, "MIN_STAR_FRAMES", 1)
+        p.start()
+        self.addCleanup(p.stop)
 
 
     def _req(self, run: Path):
@@ -677,6 +711,38 @@ class AutoPeopleTests(unittest.TestCase):
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
             llm.complete.assert_not_called()  # разметка по героям — лишний запрос, не делаем
+
+    def test_star_video_with_nameless_theme_is_still_a_star_video(self) -> None:
+        """Ролик о Ларисе Долиной: тема «другое», список людей пустой — и вместо певицы вышел сток. Имён в теме нет,
+        но текст про артистов: решает разметка по героям, а без фото ролик останавливается, а не уходит в сток."""
+        from engine.slides.story_context import StoryContext
+        from engine.slides.theme_plan import ThemePlan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _run(tmp)
+            script = run / st.SCRIPT_NAME
+            script.write_text(script.read_text(encoding="utf-8") + " Певица вышла на сцену." * 8, encoding="utf-8")
+            llm = mock.MagicMock()
+            llm.complete.return_value = CAST
+            with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
+                 mock.patch.object(st, "ensure_theme_plan", lambda *a: ThemePlan(summary="", context=StoryContext(subject="other"))), \
+                 mock.patch.object(st, "collect_star", lambda *a, **kw: ([], [])), \
+                 mock.patch.object(st, "probe_duration", lambda p: 300.0), \
+                 mock.patch("engine.slides.judge.make_judge", lambda *a: None), \
+                 mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError):
+                st.collect_people_timeline(self._req(run))
+
+    def test_little_known_actress_is_a_star_whatever_the_model_says(self) -> None:
+        """celebrity=false у малоизвестной актрисы открывал бы дорогу стоку; у мужа-инженера пометке верим."""
+        for who, star in (("российская актриса театра", True), ("советская фигуристка", True),
+                          ("муж актрисы, инженер", False), ("советский инженер", False)):
+            raw = json.dumps({"stars": [{"id": 1, "name": "Кто-то", "who": who, "celebrity": False}],
+                              "parts": [{"i": 0, "stars": [1]}]}, ensure_ascii=False)
+            self.assertEqual(st._parse_cast(raw, 3).strict, star, who)
+
+    def test_car_models_are_not_artists(self) -> None:
+        self.assertFalse(st._star_words("Новая модель вышла. Ведущая ось. " * 20))
+        self.assertTrue(st._star_words("Актриса играла в театре. " * 8))
 
     def test_thing_and_creator_goes_by_theme(self) -> None:
         """Изобретение + изобретатель: блоков по героям нет, люди идут в общем подборе по теме."""

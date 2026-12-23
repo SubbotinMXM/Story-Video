@@ -54,11 +54,13 @@ class GateTests(unittest.TestCase):
             self.assertEqual(pool_floor.check_timeline(run), 85)
 
     def test_star_video_goes_out_with_fewer_than_80(self) -> None:
-        """Нигматулин: 76 разных фото и видео — ролик выходит. 80 — ориентир; стоп только при сбое поиска."""
+        """Нигматулин: 76 разных фото и видео — ролик выходит, и с 10 тоже: 80 — ориентир. Меньше 10 — ошибка."""
         with tempfile.TemporaryDirectory() as d:
             run = Path(d)
             _write(run, variant="stars", slots=_items(76))
             self.assertEqual(pool_floor.check_timeline(run), 76)
+            _write(run, variant="stars", slots=_items(10))
+            self.assertEqual(pool_floor.check_timeline(run), 10)
             _write(run, variant="stars", slots=_items(9))
             with self.assertRaises(MediaError):
                 pool_floor.check_timeline(run)

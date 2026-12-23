@@ -41,7 +41,7 @@ from engine.slides.ffprobe_util import probe_duration
 from engine.slides.hook import head_rank
 from engine.slides.media_pipeline import MediaError, MediaRequest, MediaStageResult, _build_clients
 from engine.slides.people_guard import CAST_VERSION, STARS_NAME
-from engine.slides.pool_floor import min_star_frames
+from engine.slides import pool_floor
 from engine.slides.paths import AUDIO_NAME, SCRIPT_NAME, TIMELINE_NAME, TIMINGS_NAME
 from engine.slides.story_context import StoryContext
 from engine.slides.theme_plan import ThemePlan, ensure_theme_plan
@@ -234,6 +234,24 @@ def _ids_of(raw, known: set[int]) -> tuple[int, ...]:
     return tuple(out)
 
 
+# Профессия публичного человека в «кто это». Пометке celebrity=false от нейросети у такого героя не верим: малоизвестная
+# актриса без пометки ушла бы в подбор «по теме» — сток вместо неё
+_ARTIST = re.compile(r"\b(?:актёр|актер|актрис|певец|певиц|певц|артист|музыкант|композитор|балерин|танцовщи|режисс[её]р|"
+                     r"телеведущ|радиоведущ|ведущ(?:ий|ая)\b|продюсер|фигурист|спортсмен|футболист|хоккеист|гимнаст|модель\b|блогер|"
+                     r"поэт|писател|юморист|комик|actor|actress|singer|musician|dancer|film director)", re.I)
+_RELATIVE = re.compile(r"^\W*(?:\w+\s+)?(?:муж|жена|сын|дочь|мать|отец|брат|сестра|вдова|вдовец|внук|внучка|супруг|супруга)\b", re.I)
+
+
+def _is_artist(who: str) -> bool:
+    """«российская актриса театра» — да; «муж актрисы, инженер» — нет (известен не он)."""
+    return bool(_ARTIST.search(who)) and not _RELATIVE.search(who)
+
+
+def _star_words(script: str) -> bool:
+    """Текст держится на артистах: слова об их профессии встречаются часто."""
+    return sum(1 for w in _ARTIST.findall(script) if not w.lower().startswith(("модель", "ведущ"))) >= 8  # «модель» — и про машины
+
+
 def _parse_cast(raw: str, n_sents: int) -> Cast:
     data = json_dict(raw)
     stars: list[Star] = []
@@ -252,6 +270,9 @@ def _parse_cast(raw: str, n_sents: int) -> Cast:
         stars.append(Star(sid, name, str(s.get("latin") or name).strip(), str(s.get("search") or name).strip(),
                           kind, str(s.get("years") or "").strip(), str(s.get("who") or "").strip(),
                           str(s.get("doubt") or "").strip(), works[:5], s.get("celebrity") is not False))
+    if not any(x.celebrity for x in stars):  # «звёзд нет», а герой — актриса: ролик про неё, стокам дороги нет
+        for x in stars:
+            x.celebrity = _is_artist(x.who)
     known = {s.id for s in stars}
     parts: list[Part] = []
     for p in data.get("parts") or []:
@@ -1068,8 +1089,11 @@ def collect_people_timeline(
     # вещь + её создатель (изобретение, здание): блоков по героям нет, люди идут в общем подборе по теме. Но так же LLM
     # метит и скандалы со звёздами («выгнали из театра», «тайна группы») — решает разметка: есть звезда — только она
     thing = focus_of(ctx) == "mixed" and len(ctx.key_people) <= 3
-    if subject != "person" and not named and not ctx.key_people:
-        return None  # ролик не про людей — разметка по героям не нужна (и LLM не спрашиваем)
+    # план темы имена иногда теряет: ролик о Ларисе Долиной с темой «другое» и пустым списком людей ушёл в сток.
+    # Поэтому «не про людей» — только если и текст не держится на артистах; иначе решает разметка по героям
+    unnamed = subject != "person" and not named and not ctx.key_people
+    if unnamed and not _star_words(script):
+        return None  # виды, животные, техника — разметка по героям не нужна (и LLM не спрашиваем)
 
     cast_file = run_dir / STARS_NAME
     cached = _load_cast(cast_file, len(sents))
@@ -1081,7 +1105,8 @@ def collect_people_timeline(
         hint = " ".join(x for x in (cover, (
             "По теме ролика возможные герои: " + ", ".join(named[:12]) + "." if named else "")) if x)
         try:
-            cast = plan_cast(llm, sents, duration=end, hint=hint, confirm_empty=subject == "person" or bool(ctx.key_people) or "ПОДСКАЗКА" in cover)
+            cast = plan_cast(llm, sents, duration=end, hint=hint, confirm_empty=subject == "person" or bool(ctx.key_people)
+                             or "ПОДСКАЗКА" in cover or _star_words(script))
         except CastDoubt:
             raise
         except MediaError as exc:
@@ -1090,8 +1115,13 @@ def collect_people_timeline(
                 # Останавливаемся с понятной причиной; «Продолжить» повторит разметку.
                 raise MediaError(f"Ролик про людей, но не удалось разметить героев ({exc}). Нажми «Продолжить» — "
                                  "разметка повторится; ролик по теме без героев не собираю.") from exc
+            if _star_words(script):
+                raise MediaError(f"Ролик, похоже, про артистов, но разметить героев не удалось ({exc}). Нажми «Продолжить» — "
+                                 "разметка повторится; ролик по теме без героев не собираю.") from exc
             log(f"Люди: разметка по героям не вышла ({exc}) — подбираю по выбранному режиму")
             return None
+        if unnamed and not cast.strict:
+            cast = Cast([], [], people=False)
         if not cast.strict and (thing or subject != "person") and (thing or not cast.people or sum(s.kind == "photo" for s in cast.stars) < 2):
             log("Люди: ролик не про личностей нескольких людей — подбираю по выбранному режиму")
             cast = Cast([], [], people=False)
@@ -1231,19 +1261,12 @@ def collect_people_timeline(
 
     unique = (sum(1 for v in media.values() for it in v) + len(neutral))
     need_unique = frames_floor(end)
-    if strict and unique < min_star_frames(end):
-        raise no_photos(f"разных фото и видео героев всего {unique} — похоже, поиск не сработал")
-    if strict and unique < need_unique:
-        # 80 — ориентир, а не запрет: больше хороших кадров звезды нет — ролик выходит с тем, что есть
+    if strict and unique < pool_floor.MIN_STAR_FRAMES:
+        raise no_photos(f"разных фото и видео героев всего {unique}, нужно хотя бы {pool_floor.MIN_STAR_FRAMES}")
+    if unique < need_unique:
+        # 80 — ориентир, а не запрет: больше хороших кадров нет — ролик выходит с тем, что есть. Найденные фото героя
+        # не выбрасываем НИКОГДА: ролики о Дымной (78 фото) и Болтневой (77) из-за этого целиком ушли в сток
         log(f"Люди: разных фото и видео героев {unique} из желаемых {need_unique} — больше не нашлось, собираю из того, что есть")
-    elif unique < need_unique:
-        log(f"Люди: разных кадров всего {unique} (нужно не меньше {need_unique}) — "
-            "подбираю по теме, как обычно")
-        shutil.rmtree(run_dir / "pool", ignore_errors=True)
-        cast_file.write_text(json.dumps(
-            {"v": CAST_VERSION, "stars": [], "parts": [], "n": len(sents), "people": False}, ensure_ascii=False),
-            encoding="utf-8")
-        return None
     slots = build_slots(show, media, stars, rng=random.Random(req.seed), neutral=neutral,
                         speech=speech)
     wrong = foreign_slots(slots, show, stars)

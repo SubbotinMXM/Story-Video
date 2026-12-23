@@ -1362,6 +1362,34 @@ class AcceptListLoadsLateTest(unittest.TestCase):
         with click, mock.patch.object(youtube, "_act", lambda c=None: None):
             self.assertIsNone(youtube._accept_one(page, "https://studio/x", None, skip=["Ролик А"]))
 
+    def test_interrupted_opening_is_not_taken_for_no_invites(self):
+        """22.12: Studio прервала загрузку ссылки и осталась на главной — приглашения записались принятыми, а висели."""
+        page, state, click = self._page(rows_after=0, names=["Ролик А"])
+        listing = page.locator(youtube._COLLAB_LIST).first
+        opened = []
+
+        def goto(p, url, **kw):
+            opened.append(url)
+            listing.count.return_value = 1 if len(opened) >= shown_at else 0
+            return len(opened) >= shown_at
+
+        for shown_at, times in ((2, 2), (99, youtube.INVITE_OPENS)):
+            opened.clear()
+            state["confirmed"] = state["clicked"] = False
+            with click, mock.patch.object(youtube, "_act", lambda c=None: None), mock.patch.object(youtube, "goto", goto):
+                if shown_at == 2:
+                    self.assertEqual(youtube._accept_one(page, "https://studio/x", None), "Ролик А")
+                else:
+                    with self.assertRaises(youtube.StudioError):
+                        youtube._accept_one(page, "https://studio/x", None)
+            self.assertEqual(len(opened), times)
+
+    def test_goto_reports_interrupted_loading(self):
+        page = mock.MagicMock(url="https://studio.youtube.com/channel/UC1")
+        self.assertIsNot(youtube.goto(page, "https://studio/x"), False)
+        page.goto.side_effect = Exception("Page.goto: net::ERR_ABORTED at https://studio/x")
+        self.assertIs(youtube.goto(page, "https://studio/x"), False)
+
     def test_click_blocked_by_google_verify_names_the_real_cause(self):
         """«Verify it's you» поверх «Accept»: клик падает по таймауту, а причиной должно стать окно Google."""
         page, state, _click = self._page(rows_after=0, names=["Ролик А"])
