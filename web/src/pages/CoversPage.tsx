@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FolderOpen, ImagePlus, Sparkles, Trash2, X } from "lucide-react";
 import { Badge, Button, Card, Field, PageHeader, TextInput } from "../components/ui";
 import { CoverSettingsFields } from "../components/CoverSettings";
+import { WishField } from "../components/WishField";
 import { goTo } from "../lib/nav";
 import { LANGS } from "../lib/langs";
 import { api } from "../lib/api";
@@ -25,6 +26,7 @@ export function CoversPage() {
   const [url, setUrl] = useState("");
   const [language, setLanguage] = useState("");
   const [translations, setTranslations] = useState<string[]>([]);
+  const [wish, setWish] = useState("");
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [drag, setDrag] = useState(false);
@@ -73,12 +75,13 @@ export function CoversPage() {
   const start = async () => {
     setBusy(true);
     const ok = await enqueue([
-      { kind: "cover", params: { image: image || "", url: image ? "" : url.trim(), language, translations } },
+      { kind: "cover", params: { image: image || "", url: image ? "" : url.trim(), language, translations, wish: wish.trim() } },
     ]);
     setBusy(false);
     if (ok) {
       setImage("");
       setUrl("");
+      setWish("");
     }
   };
 
@@ -176,6 +179,12 @@ export function CoversPage() {
               ))}
             </div>
           </Field>
+          <WishField
+            value={wish}
+            onChange={setWish}
+            coverOnly
+            hint="Обложка переделывается по образцу как обычно, но с этой правкой. Действует только на этот запуск."
+          />
           <CoverSettingsFields />
           <div className="muted small">
             По каким промптам делаются обложки:{" "}

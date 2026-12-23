@@ -289,8 +289,66 @@ class ClaudeTests(unittest.TestCase):
         self.assertGreaterEqual(res.words, 7000)
         self.assertEqual(len(calls), 3)
         self.assertIn("ИСХОДНИК", calls[0])
-        self.assertIn("ПЛАН ИСТОРИИ:\n1. Завязка", calls[1])
-        self.assertNotIn("ИСХОДНИК:", calls[1], "продолжения — по плану и написанному, исходник второй раз не шлём")
+        self.assertNotIn("ИСХОДНИК:\n", calls[1], "беседа та же: исходник уже виден, второй раз не шлём")
+        self.assertIn("Перечитай в исходнике", calls[1])
+
+    def test_broken_talk_gets_source_again(self) -> None:
+        """Беседа оборвалась — следующая часть получает исходник, план и написанное целиком, а не пишется по памяти."""
+        asks, starts = [], []
+        fake, _ = self._parts([2500, 2500, 2400])
+
+        def flaky(ask, **kw):
+            asks.append(ask)
+            starts.append(kw["talk"].alive)
+            if len(asks) == 2:
+                raise en.RewriteError("No conversation found")
+            return fake(ask)
+
+        with mock.patch.object(en, "run_claude", flaky):
+            res = en.rewrite_claude("ЗАДАНИЕ", "исходник", words="7000–8000")
+        self.assertTrue(res.complete)
+        self.assertEqual(starts, [False, True, False, True])
+        self.assertIn("ИСХОДНИК:\nисходник", asks[2])
+        self.assertIn("ПЛАН ИСТОРИИ:\n1. Завязка", asks[2])
+        self.assertIn("УЖЕ НАПИСАНО:\nслово", asks[2])
+
+    def test_documentary_is_not_asked_for_invented_scenes(self) -> None:
+        for documentary in (True, False):
+            fake, calls = self._parts([2500, 2500, 2400])
+            with mock.patch.object(en, "run_claude", fake):
+                en.rewrite_claude("ЗАДАНИЕ", "исходник", words="7000–8000", documentary=documentary)
+            for ask in calls:
+                self.assertEqual("сценами с диалогами" in ask, not documentary)
+                self.assertEqual("Рассказ документальный" in " ".join(ask.split()), documentary)
+
+    def test_talk_ids_and_cleanup(self) -> None:
+        """Claude: первая часть открывает беседу, следующие её продолжают; записи беседы потом убираются, чужие — нет."""
+        with tempfile.TemporaryDirectory() as tmp:
+            seen, home = [], Path(tmp)
+            sizes = iter([2500, 2500, 2400])
+
+            class FakeProc:
+                returncode = 0
+
+                def __init__(self, cmd, cwd=None, **kw):
+                    seen.append((cmd, cwd))
+
+                def communicate(self, prompt, timeout=None):
+                    cmd = seen[-1][0]
+                    sid = cmd[cmd.index("--session-id" if "--session-id" in cmd else "--resume") + 1]
+                    (home / "projects/x").mkdir(parents=True, exist_ok=True)
+                    (home / f"projects/x/{sid}.jsonl").write_text("{}")
+                    (home / "projects/x/chuzhoy.jsonl").write_text("{}")
+                    text = f"{en.PLAN_MARK}\nП\n{en.STORY_MARK}\n" + "слово " * next(sizes) + f"\n{en.PACKAGE_MARK}\nН"
+                    return json.dumps({"result": text, "usage": {"input_tokens": 1}}), ""
+
+            with mock.patch.object(en, "claude_binary", lambda: "/bin/claude"), \
+                 mock.patch.object(en.subprocess, "Popen", FakeProc), \
+                 mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp, "CODEX_HOME": tmp}):
+                en.rewrite_claude("ЗАДАНИЕ", "исходник", words="7000–8000")
+            self.assertEqual([("--session-id" in c, "--resume" in c) for c, _ in seen], [(True, False), (False, True), (False, True)])
+            self.assertEqual(len({cwd for _, cwd in seen}), 1, "беседа живёт в одной папке")
+            self.assertEqual([p.name for p in (home / "projects/x").iterdir()], ["chuzhoy.jsonl"])
 
     def test_codex_resumes_saved_part_with_full_context(self) -> None:
         from engine.core.cancel import CancelledError
@@ -359,11 +417,11 @@ class ClaudeTests(unittest.TestCase):
         self.assertTrue(6300 <= res.words <= 8800, res.words)
 
     def test_static_context_first_for_cache(self) -> None:
-        """Промпт, план и написанное — в начале запроса, указания части — в конце (кеш у Claude)."""
+        """Полный запрос (беседы нет): задание, исходник, план и написанное — в начале, указания части — в конце."""
         fake, calls = self._parts([2500, 2500, 2500])
-        with mock.patch.object(en, "run_claude", fake):
-            en.rewrite_claude("ЗАДАНИЕ", "исходник", words="7000–8000")
-        self.assertTrue(calls[1].startswith("ЗАДАНИЕ\n\nПЛАН ИСТОРИИ"))
+        with mock.patch.object(en, "run_codex", fake):  # номер беседы не пришёл — каждый запрос полный
+            en.rewrite_claude("ЗАДАНИЕ", "исходник", words="7000–8000", engine="codex")
+        self.assertTrue(calls[1].startswith("ЗАДАНИЕ\n\nИСХОДНИК:\nисходник\n\nПЛАН ИСТОРИИ"))
         self.assertLess(calls[1].index("УЖЕ НАПИСАНО"), calls[1].index("ФОРМАТ ОТВЕТА"))
         written_2 = calls[1].split("УЖЕ НАПИСАНО:\n", 1)[1].split("\n\n━", 1)[0]
         self.assertTrue(calls[2].split("УЖЕ НАПИСАНО:\n", 1)[1].startswith(written_2), "начало запроса 3 = запрос 2")
@@ -901,6 +959,28 @@ while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then echo "готовый текст"
         self.assertEqual(text, "готовый текст")
         for part in ("exec", "--sandbox read-only", "--ephemeral", "--skip-git-repo-check", "-m gpt-6.1-sol"):
             self.assertIn(part, args)
+
+    def test_talk_is_resumed_by_id(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            log_file = tmp / "args.txt"
+            binary = self._fake_bin(tmp, f"""
+if [ "$1" = "login" ]; then echo "Logged in using ChatGPT"; exit 0; fi
+echo "$@" >> {log_file}
+cat > /dev/null
+echo '{{"type":"thread.started","thread_id":"abc-1"}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":10,"cached_input_tokens":8,"output_tokens":2}}}}'
+while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then echo "текст" > "$2"; fi; shift; done
+""")
+            with mock.patch.object(en, "codex_binary", lambda: binary), mock.patch.dict(os.environ, {"CODEX_HOME": t}):
+                talk = en.Talk("codex", "", None)
+                self.assertEqual([talk.ask("полный", "короткий") for _ in range(2)], ["текст", "текст"])
+                talk.close()
+            first, second = log_file.read_text().splitlines()
+        self.assertNotIn("--ephemeral", first)
+        self.assertNotIn("resume", first)
+        self.assertIn("--sandbox read-only", second)
+        self.assertTrue(second.endswith("resume abc-1 -"), second)
 
     def test_not_logged_in_fails_fast(self) -> None:
         with tempfile.TemporaryDirectory() as t:

@@ -387,6 +387,14 @@ export function StepsPage() {
                   }
                   onEdit={() => go("look")}
                 />
+                {(section === "slides" || settings.broll_publish_materials === "competitor") &&
+                  (settings[`${section}_publish_wish`] ?? "").trim() && (
+                    <Row
+                      label="Пожелание"
+                      value={settings[`${section}_publish_wish`].trim()}
+                      onEdit={() => go("look")}
+                    />
+                  )}
                 <Row
                   label="Когда выходят"
                   value={`${dates.length ? `даты: ${dates.map((d) => d.split("-").reverse().join(".")).join(", ")}` : pubStep === 1 ? "каждый день после последнего запланированного" : pubStep === 2 ? "через день после последнего запланированного" : `раз в ${pubStep} дн. после последнего запланированного`}` +

@@ -83,6 +83,9 @@ def patch_for(cfg: dict[str, Any], tpl: dict[str, Any]) -> dict[str, Any]:
     # шаблон, сохранённый до того, как вид исходника стал частью шаблона: каналы-доноры есть — значит, был «По каналам»
     if "source_kind" not in overlay and section and str((overlay.get("rewrite_channels") or {}).get(section) or "").strip():
         overlay["source_kind"] = {section: "channels"}
+    # шаблон, сохранённый до появления поля: общее пожелание («поставь 25 декабря») не должно утечь в его ролики
+    if section:
+        overlay.setdefault(f"{section}_publish_wish", "")
     for k in PER_SECTION:
         if k in overlay:
             overlay[k] = {**(cfg.get(k) or {}), **overlay[k]}

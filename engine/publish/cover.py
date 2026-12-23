@@ -36,7 +36,7 @@ from engine.core.jsonish import json_object
 from engine.core.cancel import CancelledError, CancelToken
 from engine.core.logutil import log
 from engine.publish import hedging
-from engine.publish.cover_prompts import NO_HEDGE_RU, PROFANITY_RU
+from engine.publish.cover_prompts import NO_HEDGE_RU, PROFANITY_RU, WISH_CHECK, WISH_PICK, wish_note
 from engine.publish.cover_prompts import render as _P
 
 ProgressCb = Callable[[float, str], None]
@@ -100,6 +100,7 @@ class CoverSettings:
     llm: tuple[str, str, str] | None = None  # (ключ, адрес, модель)
     prompts: dict[str, str] = field(default_factory=dict)  # роль → свой текст промпта (пусто — стандартный)
     title_variants: int = 3  # сколько вариантов названия писать (выбирается лучший)
+    wish: str = ""  # пожелание автора своими словами: что точечно изменить в обложке и названии (необязательно)
 
     def __post_init__(self) -> None:
         self.variants = max(1, min(MAX_VARIANTS, int(self.variants or DEFAULT_VARIANTS)))
@@ -218,7 +219,7 @@ def copied_lines(text: list[str], original: list[str]) -> list[str]:
     return [t for t in text if len(t.split()) >= 2 and any(_same_line(t, o) for o in original)]
 
 
-def fresh_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
+def fresh_text(llm, text: list[str], original: list[str], language: str, *, wish: str = "") -> list[str]:
     """Надпись не может остаться слово в слово как у образца (правило пользователя 10.12.2026: «Прижали к стенке /
     Бунт на Первом» перенесли дословно). Совпавшие строки нейросеть переписывает другими словами с тем же смыслом
     и градусом; строка только из имён может остаться (имена — в другом порядке). Не вышло — надпись как была."""
@@ -235,7 +236,7 @@ def fresh_text(llm, text: list[str], original: list[str], language: str) -> list
             "регистр. Мат остаётся матом. Строки — переносы одной фразы: вся фраза через строки должна звучать естественно для "
             "носителя языка, без повторов слов. Строка, где только имена людей, может остаться, но поставь имена в другом "
             "порядке (её перечисли в names_only). Остальные строки не меняй. Число строк то же. Ответ — только JSON: "
-            '{"text": ["строка 1", …], "names_only": ["строка из одних имён", …]}')
+            '{"text": ["строка 1", …], "names_only": ["строка из одних имён", …]}' + wish_note(wish))
     for _ in range(2):
         try:
             data = _ask_text(llm, "cover_fresh_text", "Ты редактор надписей на YouTube-обложках." + NO_HEDGE_RU, user)
@@ -270,7 +271,7 @@ _STRONG = """Ты — редактор надписей на YouTube-облож�
 Ответ — только JSON: {"weaker": true/false, "why": "коротко", "text": ["строка 1", …]}"""
 
 
-def strong_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
+def strong_text(llm, text: list[str], original: list[str], language: str, *, wish: str = "") -> list[str]:
     """Надпись не может выйти слабее образца (правило пользователя 10.12.2026: у Киркорова вместо «СДАЛА КИРКОРОВА /
     ВСКРЫЛАСЬ ПРАВДА» вышло «ГОЛОСА ЭПОХИ», у Долиной — «В ОБЪЕКТИВЕ / ЗА КУЛИСАМИ»): нейросеть сверяет градус
     с образцом и, если надпись смягчена, возвращает ей резкость другими словами. Не вышло — надпись как была."""
@@ -278,7 +279,7 @@ def strong_text(llm, text: list[str], original: list[str], language: str) -> lis
         return text
     user = ("Надписи образца (JSON): " + json.dumps(original, ensure_ascii=False)
             + "\nНадписи нашей обложки (JSON): " + json.dumps(text, ensure_ascii=False))
-    system = _STRONG.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU
+    system = _STRONG.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU + wish_note(wish)
     for _ in range(2):
         try:
             data = _ask_text(llm, "cover_strength", system, user)
@@ -359,14 +360,14 @@ _NATURAL = """Ты — носитель языка и опытный редак�
 NATURAL_TRIES = 4
 
 
-def natural_text(llm, text: list[str], original: list[str], language: str) -> list[str]:
+def natural_text(llm, text: list[str], original: list[str], language: str, *, wish: str = "") -> list[str]:
     """Надпись звучит как живая речь носителя — на любом языке (правило пользователя 22.12.2026: «как будто
     переводил человек, который языка не понимает»). Нейросеть читает фразы ЦЕЛИКОМ, через переносы строк (построчная
     проверка 21.12 сама дописала второе «СЕКРЕТ»), и переписывает негодные. Исправленное читается заново, пока все
     фразы не признаны годными. Не вышло — последний вариант без явных ошибок, иначе надпись как была."""
     if not text:
         return text
-    system = _NATURAL.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU
+    system = _NATURAL.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU + wish_note(wish)
     current, spare, remark = text, text, ""
     for _ in range(NATURAL_TRIES):
         repeats = repeated_words(current, original)
@@ -403,6 +404,27 @@ def natural_text(llm, text: list[str], original: list[str], language: str) -> li
         current, spare, remark = new, new, ""
     log(f"Обложка: редактор так и не признал надпись естественной — беру: {' / '.join(spare)}")
     return spare
+
+
+def keep_wish(llm, what: str, lines: list[str], wish: str, language: str) -> list[str]:
+    """Последняя сверка с пожеланием автора: после всех переделок старая дата (число, имя) могла вернуться из образца.
+    what — «надписи обложки» / «название ролика». Не вышло — текст как был."""
+    if not lines or not wish.strip():
+        return lines
+    system = wish_note(wish, WISH_CHECK).replace("{что}", what).replace("{язык}", lang_label(language))
+    current = lines
+    for _ in range(2):  # исправленное сверяется ещё раз
+        try:
+            data = _ask_text(llm, "cover_wish", system, "Текст (JSON): " + json.dumps(current, ensure_ascii=False))
+        except Exception as exc:
+            log(f"Обложка: сверить {what} с пожеланием не вышло ({str(exc)[:100]})")
+            return current
+        new = _lines(data.get("text"))
+        if data.get("ok") is not False or not new or new == current or len(new) != len(lines) or hedging.found(new):
+            return current
+        log(f"Обложка: {what} — учтено пожелание ({str(data.get('why') or '')[:120]}): {' / '.join(new)}")
+        current = new
+    return current
 
 
 def hide_faces(jpeg: bytes) -> bytes:
@@ -601,7 +623,7 @@ def _people(value: Any) -> list[dict[str, str]]:
 
 
 def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None = None,
-                 context: str = "") -> dict[str, Any]:
+                 context: str = "", wish: str = "") -> dict[str, Any]:
     """Образец → {prompt, text, original_text, people}. context — название/начало текста ролика: по нему
     нейросеть узнаёт, кто из известных людей на обложке."""
     user = "Вот обложка-образец. Составь промпт по правилам: перерисуй именно этот образец."
@@ -609,6 +631,9 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
         user += ("\n\nО чём ролик — ТОЛЬКО чтобы понять, кто на обложке известный человек (ролик про конкретную "
                  "звезду, преступника, политика и т.п. — значит, его лицо на обложке, называй его по имени), а кто "
                  "случайный; обложку строй по образцу, а не по тексту ролика:\n" + context.strip()[:1500])
+    if wish.strip():
+        user += wish_note(wish) + ('\nДобавь в JSON поле "wish_en": коротко по-английски, что по пожеланию меняется В КАДРЕ '
+                                   "(предметы, фон, цвета, люди), без текста надписей; ничего — пустая строка.")
     system = _P(prompts, "analyze", язык=lang_label(language))
     try:
         data = _ask_image(llm, "cover_analyze", system, user, reference)
@@ -628,13 +653,15 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
         prompt = hedging.drop_fiction(prompt)
     text = _lines(data.get("text"))
     original = _lines(data.get("original_text"))
-    clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language)
-    clean = natural_text(llm, strong_text(llm, clean, original, language), original, language)
+    clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language, wish=wish)
+    clean = natural_text(llm, strong_text(llm, clean, original, language, wish=wish), original, language, wish=wish)
+    clean = keep_wish(llm, "надписи обложки", clean, wish, language)
     prompt = _apply_text(prompt, text, clean)
     people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
     background = [b for b in _background(data.get("background_changes")) if not hedging.fiction(b)]
     return {"prompt": prompt, "text": clean, "original_text": original,
-            "people": people, "background": _background(background)}
+            "people": people, "background": _background(background),
+            "wish_en": " ".join(str(data.get("wish_en") or "").split())[:600] if wish.strip() else ""}
 
 
 def people_block(people: list[dict], photos: dict[str, Path | None], *, header: str = "",
@@ -659,15 +686,16 @@ def people_block(people: list[dict], photos: dict[str, Path | None], *, header: 
     return (header or REAL_PEOPLE_EN) + "\n" + "\n".join(lines), files
 
 
-def concept(llm, story: str, language: str, *, prompts: dict | None = None) -> tuple[str, list[str]]:
+def concept(llm, story: str, language: str, *, prompts: dict | None = None, wish: str = "") -> tuple[str, list[str]]:
     """Без образца: обложку придумывает нейросеть по тексту ролика."""
     sample = " ".join(story.split()[:900])
-    data = _ask_text(llm, "cover_concept", _P(prompts, "concept", язык=lang_label(language)), f"Текст ролика:\n{sample}")
+    data = _ask_text(llm, "cover_concept", _P(prompts, "concept", язык=lang_label(language)), f"Текст ролика:\n{sample}" + wish_note(wish))
     prompt = hedging.drop_fiction(str(data.get("prompt") or "").strip())
     if len(prompt) < 60:
         raise CoverError("нейросеть не придумала обложку")
     text = _lines(data.get("text"))
-    clean = natural_text(llm, clean_hedging(llm, text, language), [], language)
+    clean = natural_text(llm, clean_hedging(llm, text, language), [], language, wish=wish)
+    clean = keep_wish(llm, "надписи обложки", clean, wish, language)
     return _apply_text(prompt, text, clean), clean
 
 
@@ -675,28 +703,29 @@ DEFAULT_TITLE_VARIANTS = 3
 
 
 def rewrite_title(llm, title: str, language: str, *, story: str = "", variants: int = DEFAULT_TITLE_VARIANTS,
-                  prompts: dict | None = None, notes: list[str] | None = None) -> str:
+                  prompts: dict | None = None, notes: list[str] | None = None, wish: str = "") -> str:
     """Название оригинала → наше: несколько вариантов (та же суть и градус, но другими словами — не больше двух
     слов донора подряд; кликбейт, SEO), нейросеть выбирает лучший. notes — сюда строки для итогов."""
     # только название донора: текст рерайта перетягивает тему на детали («мотоциклы»), а формула донора
     # уже сработала — её и обыгрываем (наш ролик — переписанный донор, суть та же)
     user = f"Название ролика-донора (оно уже сработало — переделываем его): {title}"
     return _make_title(llm, "title", user, language, variants=variants, original=title, story="",
-                       prompts=prompts, notes=notes) or title
+                       prompts=prompts, notes=notes, wish=wish) or title
 
 
 def title_from_story(llm, story: str, language: str, *, variants: int = DEFAULT_TITLE_VARIANTS,
-                     prompts: dict | None = None, notes: list[str] | None = None) -> str:
+                     prompts: dict | None = None, notes: list[str] | None = None, wish: str = "") -> str:
     out = _make_title(llm, "title_story", "Текст ролика:\n" + " ".join(story.split()[:900]), language,
-                      variants=variants, original="", story=story, prompts=prompts, notes=notes)
+                      variants=variants, original="", story=story, prompts=prompts, notes=notes, wish=wish)
     if not out:
         raise CoverError("нейросеть не придумала название")
     return out
 
 
 def _make_title(llm, role: str, user: str, language: str, *, variants: int, original: str, story: str,
-                prompts: dict | None, notes: list[str] | None) -> str:
+                prompts: dict | None, notes: list[str] | None, wish: str = "") -> str:
     n = max(1, min(8, int(variants or 1)))
+    user += wish_note(wish)
     data = _ask_text(llm, "cover_title", _P(prompts, role, язык=lang_label(language), вариантов=str(n)), user)
     found = _title_variants(data)
     if not found:
@@ -705,8 +734,10 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
     found = _fresh_titles(llm, found, role, user, language, n, prompts, original)
     best, why = 0, ""
     if len(found) > 1:
-        best, why = _pick_title(llm, found, original=original, story=story, language=language, prompts=prompts)
+        best, why = _pick_title(llm, found, original=original, story=story, language=language, prompts=prompts,
+                                wish=wish)
     title, keys = found[best]
+    title = _clean_title((keep_wish(llm, "название ролика", [title], wish, language) or [title])[0]) or title
     log(f"Название: «{title}» ({len(title)} симв.)" + (f", ключевые слова: {', '.join(keys)}" if keys else "")
         + (f" — лучший из {len(found)}: {why}" if len(found) > 1 else ""))
     if notes is not None and len(found) > 1:
@@ -815,12 +846,13 @@ def _title_variants(data: dict) -> list[tuple[str, list[str]]]:
 
 
 def _pick_title(llm, found: list[tuple[str, list[str]]], *, original: str, story: str, language: str,
-                prompts: dict | None) -> tuple[int, str]:
+                prompts: dict | None, wish: str = "") -> tuple[int, str]:
     """Нейросеть выбирает лучший вариант названия. Не вышло — первый."""
     lines = [f"{k}. {t} ({len(t)} симв.)" for k, (t, _) in enumerate(found, 1)]
     user = (f"Название ролика-донора: {original}\n\n" if original else "") + "Варианты:\n" + "\n".join(lines)
     if story.strip():
         user += "\n\nНачало текста ролика:\n" + " ".join(story.split()[:400])
+    user += wish_note(wish, WISH_PICK)
     try:
         data = _ask_text(llm, "cover_title_pick", _P(prompts, "title_pick", язык=lang_label(language)), user)
         best = int(data.get("best")) - 1
@@ -1124,7 +1156,7 @@ def move_text_off_face(cs: "CoverSettings", image: Path, text: list[str], langua
 
 
 def pick_best(llm, original: bytes | None, variants: list[Path], text: list[str], language: str, *,
-              prompts: dict | None = None, calm: bool = False) -> tuple[int, bool, str]:
+              prompts: dict | None = None, calm: bool = False, wish: str = "") -> tuple[int, bool, str]:
     """→ (индекс лучшего, годится ли, почему). Нейросеть без «глаз» / недоступна — первый, «годится»."""
     from engine.publish.cover_prompts import CALM_PICK
 
@@ -1134,7 +1166,7 @@ def pick_best(llm, original: bytes | None, variants: list[Path], text: list[str]
     try:
         data = _ask_image(llm, "cover_pick", _P(prompts, "pick", лист=layout, язык=lang_label(language),
                                                     надписи=" / ".join(text) or "—")
-                          + (CALM_PICK if calm else ""),
+                          + (CALM_PICK if calm else "") + wish_note(wish, WISH_PICK),
                           "Выбери лучший вариант.", sheet)
     except Exception as exc:
         log(f"Обложка: выбрать лучший не вышло ({exc}) — беру вариант 1")
@@ -1617,6 +1649,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     # описание обложки из прошлой попытки годится, только если сделано по ТОЙ ЖЕ картинке-образцу: 22.11 ночью
     # обложку донора не скачали и придумали по тексту, а доделка взяла это описание вместо разбора настоящего образца
     source_key = hashlib.sha1(ref).hexdigest() if ref else "concept"
+    if cs.wish.strip():  # другое пожелание — другая обложка: прошлый разбор и картинки не годятся
+        source_key += ":" + hashlib.sha1(cs.wish.strip().encode()).hexdigest()[:10]
     if info.get("prompt") and info.get("source") != source_key:
         info = {}
     if not info.get("prompt"):
@@ -1627,16 +1661,16 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                 context += ("\n\nПРОШЛАЯ ПОПЫТКА ЗАБРАКОВАНА редактором (обложка не похожа на образец / слабее): "
                             f"{_redo[:600]}\nПерерисуй образец точнее: те же люди по типу, фигурам и откровенности "
                             "нарядов, та же сцена и подача.")
-            a = analyze_full(cs.llm, ref, language, prompts=cs.prompts, context=context)
+            a = analyze_full(cs.llm, ref, language, prompts=cs.prompts, context=context, wish=cs.wish)
             keep(prompt=a["prompt"], text=a["text"], original_text=a["original_text"], people=a["people"],
-                 background=a.get("background") or [],
+                 background=a.get("background") or [], wish_en=a.get("wish_en") or "",
                  language=language, source=source_key, natural=True)
         else:
-            prompt, text = concept(cs.llm, story, language, prompts=cs.prompts)
+            prompt, text = concept(cs.llm, story, language, prompts=cs.prompts, wish=cs.wish)
             keep(prompt=prompt, text=text, language=language, source=source_key, natural=True)
     prompt, text = str(info["prompt"]), list(info.get("text") or [])
     if text and not info.get("natural"):  # разбор сохранён до проверки речи (22.12) — проверяем перед генерацией
-        fixed = natural_text(cs.llm, text, list(info.get("original_text") or []), language)
+        fixed = natural_text(cs.llm, text, list(info.get("original_text") or []), language, wish=cs.wish)
         prompt, text = _apply_text(prompt, text, fixed), fixed
         keep(prompt=prompt, text=text, natural=True, calm_prompt="" if fixed != info.get("text") else info.get("calm_prompt", ""))
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
@@ -1678,6 +1712,9 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     back = list(info.get("background") or [])
     if ref and back:  # фон: конкретный список отличий, иначе генератор копирует фон с картинки образца
         block = background_block(back) + ("\n\n" + block if block else "")
+    asked = str(info.get("wish_en") or "").strip()
+    if asked:  # иначе генератор перерисует прежнюю деталь (старую дату на календаре) с картинки образца
+        block = (block + "\n\n" if block else "") + "REQUESTED CHANGE (overrides the reference): " + asked
     full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
     refs = ([data_uri(gen_ref)] if gen_ref else []) + [data_uri(f.read_bytes()) for f in people_files]
     ref_faces: list = []
@@ -1705,6 +1742,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         with_ref = bool(ref) and any(not photos.get(p["name"]) for p in people)
         calm_block, calm_files = people_block(people, photos, header=REAL_PEOPLE_CALM_EN, with_ref=with_ref)
         parts = [SAFE_RETRY_EN, str(info["calm_prompt"]), calm_block,
+                 "REQUESTED CHANGE (overrides the reference): " + asked if asked else "",
                  "Text on the thumbnail, line by line, spelled exactly: " + shown,
                  DIFFER_EN, PROFANITY_EN, SAFETY_EN, THUMB_RULES_EN]
         images = ([data_uri(gen_ref)] if with_ref else []) + [data_uri(f.read_bytes()) for f in calm_files]
@@ -1767,7 +1805,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             clean = ([v for v in variants if not copied.get(v) and not face_hit.get(v)]
                      or [v for v in variants if not copied.get(v)] or variants)
         step(0.5, "Обложка: нейросеть выбирает лучший вариант…")
-        k, ok, why = pick_best(cs.llm, ref, clean, text, language, prompts=cs.prompts, calm=calmed)
+        k, ok, why = pick_best(cs.llm, ref, clean, text, language, prompts=cs.prompts, calm=calmed, wish=cs.wish)
         best = variants.index(clean[k])
         log(f"Обложка: лучший — {variants[best].name}{'' if ok else ' (с замечаниями)'}: {why}")
         if ok and text_ok.get(variants[best], (True, ""))[0] and not face_hit.get(variants[best]):
@@ -1825,7 +1863,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             # и новый вариант с замечаниями — редактор выбирает лучший из всех сделанных
             # варианты, где надпись на лице, в выбор не идут вовсе
             pool = [variants[best], *(v for v in again.variants if not text_on_face(v, language, again.text))]
-            k, ok2, why2 = pick_best(cs.llm, ref, pool, again.text, language, prompts=cs.prompts)
+            k, ok2, why2 = pick_best(cs.llm, ref, pool, again.text, language, prompts=cs.prompts, wish=cs.wish)
             if k == 0:
                 keep(**{**before, "chosen": variants[best].name})
                 notes.append(f"повторный вариант не лучше первого ({why2[:120]}) — взял вариант первой попытки")

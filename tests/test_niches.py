@@ -16,6 +16,21 @@ from engine.research import niches
 
 DAY = 86400
 
+_NO_FREE = mock.patch("engine.research.free_search.search_ids", lambda *a, **k: [])
+
+
+# только основные критерии роста, без добора каналами послабее
+strict_only = mock.patch.object(niches, "SOFT_VIEWS", 10**12)
+
+
+def setUpModule() -> None:
+    _NO_FREE.start()  # добор идёт бесплатным поиском — в тестах без сети
+
+
+def tearDownModule() -> None:
+    _NO_FREE.stop()
+
+
 
 def iso(ts: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
@@ -100,7 +115,8 @@ class NicheTests(unittest.TestCase):
                 mock.patch("engine.publish.polls.ask", lambda *a, **k: "{}"):
             return niches.find("Жизненные истории", list(keywords), f, ["key"], None)
 
-    def test_steady_views_far_above_subscribers_pass_any_age(self) -> None:
+    @strict_only
+    def test_steady_views_far_above_subscribers_pass_any_age(self, *_m) -> None:
         res = self._find(FakeApi())
         got = {c["id"]: c for c in res["channels"]}
         self.assertEqual(set(got), {"UCyoung", "UCrevived", "UCsteady"})  # UCsteady ведётся годами — неважно
@@ -111,7 +127,8 @@ class NicheTests(unittest.TestCase):
         self.assertNotIn("fit", got["UCyoung"])  # формат не оцениваем
         self.assertEqual(niches.runs()[0]["niche"], "Жизненные истории")
 
-    def test_dropped_reasons(self) -> None:
+    @strict_only
+    def test_dropped_reasons(self, *_m) -> None:
         d = self._find(FakeApi())["stats"]["dropped"]
         self.assertEqual(d["short"], 1)  # шортс не берём вовсе
         self.assertNotIn("old", d)
@@ -121,7 +138,8 @@ class NicheTests(unittest.TestCase):
         self.assertNotIn("big", d)
         self.assertGreaterEqual(d["low_ratio"], 1)
 
-    def test_views_must_beat_subscribers_three_times(self) -> None:
+    @strict_only
+    def test_views_must_beat_subscribers_three_times(self, *_m) -> None:
         api = FakeApi()
         api.channels = {"UCx": {"subs": 9_000, "created": 30, "found": (300_000, 20), "uploads": every(10, 3, 25_000)}}
         self.assertEqual(self._find(api)["channels"], [])  # 25 тыс. при 9 тыс. подписчиков — всего ×2,8
@@ -138,7 +156,8 @@ class NicheTests(unittest.TestCase):
         self.assertEqual({c["id"] for c in self._find(api, max_subs=20_000)["channels"]}, {"UC10k", "UC11k", "UC20k"})
         self.assertEqual(len(self._find(api, max_subs=0)["channels"]), 3)  # 0 — без потолка
 
-    def test_breakout_videos_pass_with_modest_median(self) -> None:
+    @strict_only
+    def test_breakout_videos_pass_with_modest_median(self, *_m) -> None:
         # как @TrofeiniyArhiv: 2,7 тыс. подписчиков, медиана ~26 тыс., но ролики по 280 и 270 тыс.
         api = FakeApi()
         ups = every(14, 4, 20_000)
@@ -162,13 +181,63 @@ class NicheTests(unittest.TestCase):
         b = niches.Found("b", "B", subs=1000, videos=900, recent_median=200_000, hit_share=1.0)
         self.assertGreater(niches.score(a), niches.score(b))
 
-    def test_results_capped_at_15(self) -> None:
+    def test_results_capped_at_20(self) -> None:
+        api = FakeApi()
+        api.channels = {f"UC{k}": {"subs": 500, "created": 20, "found": (200_000, 20), "uploads": every(6, 3, 200_000)}
+                        for k in range(26)}
+        res = self._find(api)
+        self.assertEqual(len(res["channels"]), 20)
+        self.assertEqual(res["stats"]["passed"], 26)
+
+    def test_short_list_is_extended_by_free_search_from_found_channels(self) -> None:
+        api = FakeApi()
+        api.channels = {"UCa": {"subs": 500, "created": 20, "found": (200_000, 20), "uploads": every(6, 3, 200_000)}}
+        asked: list[str] = []
+
+        def free(q, order, duration, **kw):
+            asked.append(q)
+            api.channels["UCnew"] = {"subs": 700, "created": 20, "found": (90_000, 20), "uploads": every(6, 3, 90_000)}
+            return ["UCnew:found", "UCa:found"]
+
+        with mock.patch("engine.research.free_search.search_ids", free):
+            res = self._find(api)
+        self.assertEqual({c["id"] for c in res["channels"]}, {"UCa", "UCnew"})
+        self.assertIn("Ролик UCa:found", asked, "ищем по названию лучшего ролика найденного канала")
+        paid = {p["q"] for path, p in api.calls if path == "search"}
+        self.assertNotIn("Ролик UCa:found", paid, "добор не тратит квоту поиска")
+
+    def test_extension_asks_for_other_queries_and_keeps_language(self) -> None:
+        ask = mock.MagicMock(return_value='{"queries": {"ru": ["новый запрос", "СТАРЫЙ"], "en": ["other"]}}')
+        with mock.patch("engine.publish.polls.ask", ask):
+            self.assertEqual(niches.more_queries("тема", ["ru"], ["старый"], None, None), {"ru": ["новый запрос"]})
+        with mock.patch("engine.publish.polls.ask", side_effect=RuntimeError("нет")):
+            self.assertEqual(niches.more_queries("другая тема", ["ru"], [], None, None), {})
+
+    def test_failed_extension_keeps_what_was_found(self) -> None:
+        api = FakeApi()
+        with mock.patch("engine.research.free_search.search_ids", side_effect=RuntimeError("сеть")):
+            res = self._find(api)
+        self.assertIn("UCyoung", [c["id"] for c in res["channels"]])
+
+    def test_weaker_growth_fills_the_tail_and_is_marked(self) -> None:
+        def ch(subs, views, start=4):
+            return {"subs": subs, "created": 20, "found": (20_000, 20), "uploads": every(8, 3, views, start_days=start)}
+
+        api = FakeApi()
+        api.channels = {"UCstrong": {**ch(500, 200_000), "found": (200_000, 20)}, "UCsoft": ch(3000, 9000),
+                        "UCweak": ch(300, 1500), "UCbelow": ch(9000, 4000), "UCgone": ch(3000, 9000, start=60)}
+        res = self._find(api)
+        self.assertEqual([(c["id"], c["soft"]) for c in res["channels"]], [("UCstrong", False), ("UCsoft", True)])
+        self.assertTrue(any("рост слабее" in n for n in res["notes"]))
+        self.assertEqual((res["stats"]["passed"], res["stats"]["soft"]), (1, 1))
+
+    def test_weaker_channels_do_not_displace_strong_ones(self) -> None:
         api = FakeApi()
         api.channels = {f"UC{k}": {"subs": 500, "created": 20, "found": (200_000, 20), "uploads": every(6, 3, 200_000)}
                         for k in range(20)}
+        api.channels["UCsoft"] = {"subs": 3000, "created": 20, "found": (20_000, 20), "uploads": every(8, 3, 9000)}
         res = self._find(api)
-        self.assertEqual(len(res["channels"]), 15)
-        self.assertEqual(res["stats"]["passed"], 20)
+        self.assertNotIn("UCsoft", [c["id"] for c in res["channels"]])
 
     def test_search_uses_language_region_window_and_both_orders(self) -> None:
         api = FakeApi()
@@ -233,7 +302,7 @@ class NicheTests(unittest.TestCase):
         f = niches.Filters.of({"max_subs": "5000", "results": 99, "judge": "false", "language": "en"})
         self.assertEqual((f.results, f.language, f.max_subs), (30, "en", 5000))  # лишние поля просто игнорируются
         self.assertEqual(f.subs_limit, 5750)
-        self.assertEqual((niches.Filters().results, niches.Filters().max_subs), (15, 10_000))
+        self.assertEqual((niches.Filters().results, niches.Filters().max_subs), (20, 10_000))
         self.assertEqual(niches.Filters.of({"max_subs": -5}).subs_limit, 0)
 
     def test_new_search_languages_have_regions(self) -> None:
@@ -576,7 +645,8 @@ class GrowthTests(unittest.TestCase):
         res = self._find({"UCok": chan("Ролик {vid}", 2000, ups)})
         self.assertEqual([c["id"] for c in res["channels"]], ["UCok"])
 
-    def test_old_hits_beyond_ten_videos_do_not_count(self) -> None:
+    @strict_only
+    def test_old_hits_beyond_ten_videos_do_not_count(self, *_m) -> None:
         # два залёта на 11-м и 12-м месте от свежего — в «последние 10» не входят
         ups = every(10, 3, 2000) + [(60, 400_000, 20), (64, 380_000, 20)] + every(5, 4, 2000, start_days=70)
         res = self._find({"UCx": chan("Ролик {vid}", 2000, ups)})
@@ -655,7 +725,7 @@ class QuotaSavingTests(unittest.TestCase):
             asked.append((q, order, duration))
             return [f"{cid}:found" for cid in api.channels]
 
-        with mock.patch("engine.research.free_search.search_ids", free):
+        with mock.patch("engine.research.free_search.search_ids", free), mock.patch.object(niches, "EXPAND_ROUNDS", 0):
             res = self._find(api)
         self.assertEqual(len(asked), 3, "по одному запросу — три прохода, без обращений к API-поиску")
         self.assertTrue(res["channels"], "каналы найдены без квоты")

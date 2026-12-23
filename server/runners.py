@@ -542,6 +542,8 @@ def fixes_for(params: dict, results: dict, done: list[str], assign: dict | None 
                            if str(v.get("language") or "") == lang), None) or params.get("folder")
             cover = {"source_url": params.get("source_url") or "", "folder": folder, "language": lang or "ru",
                      "run_dir": params.get("run_dir") or ""}
+            if params.get("wish"):
+                cover["wish"] = params["wish"]
         elif no_cover and r.get("thumbnail"):
             cover = {"file": r["thumbnail"]}  # обложка была готовая (рассказы) — ставим тот же файл
         if no_playlist:
@@ -598,7 +600,7 @@ def _slides_materials(cfg: dict, params: dict):
 
     make_cover = bool(params.get("make_cover", True))
     # без ключа генератора задача не падает: обложка не сделается — ролик выйдет без неё, с предупреждением
-    cover = _cover_settings(cfg, need_generator=False)
+    cover = _cover_settings(cfg, need_generator=False, wish=params.get("wish"))
     run_dir = Path(str(params.get("run_dir") or ""))
 
     def run(version, base, *, cancel=None, progress=None) -> dict[str, Any]:
@@ -658,7 +660,8 @@ def _broll_competitor(cfg: dict, params: dict, req):
     from engine.publish.localize import translate_text
     from engine.publish.slides_materials import COVER_DIR, title_and_cover
 
-    cover = _cover_settings(cfg, need_generator=False)  # нет ключа генератора — ролик выйдет без обложки
+    # нет ключа генератора — ролик выйдет без обложки
+    cover = _cover_settings(cfg, need_generator=False, wish=params.get("wish"))
 
     def run(version, base, *, cancel=None, progress=None) -> dict[str, Any]:
         folder = version.folder
@@ -702,7 +705,7 @@ def _fixvideo_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     new_title = " ".join(str(params.get("title") or "").split())
     if not (cover or want_playlist or new_title):
         raise ValueError("Нечего доделывать: нужна обложка, плейлист или новое название")
-    settings = _cover_settings(cfg) if cover and not cover.get("file") else None
+    settings = _cover_settings(cfg, wish=cover.get("wish")) if cover and not cover.get("file") else None
     adspower = (_s(cfg, "adspower_api_key"), _s(cfg, "adspower_url"))
     t = targets[0]
 
@@ -834,7 +837,7 @@ def _polls_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
 
 
 def _niches_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
-    """«Поиск ниш»: каналы-ориентиры по ключевым словам (YouTube API) → до 15 каналов на ручной разбор."""
+    """«Поиск ниш»: каналы-ориентиры по ключевым словам (YouTube API) → до 20 каналов на ручной разбор."""
     from engine.research import niches
     from engine.slides.stocks_base import parse_keys
 
@@ -984,6 +987,8 @@ def _publish_opts(cfg: dict, section: str = "broll") -> dict | None:
         # «Рассказы» → «Переделать конкурента»: обложка и название генерируются, описание — из файла
         opts["materials"] = "competitor"
         _cover_settings(cfg, need_generator=False)  # без ключа генератора — ролики выйдут без обложки
+    if own or competitor:
+        opts["wish"] = _s(cfg, f"{k}_wish")
     validate(opts["channels"], opts["coauthors"], opts["thumbs_dir"], opts["titles_file"], opts["descs_file"],
              own_materials=own or competitor)
     if competitor:
@@ -1095,7 +1100,7 @@ def _int(value, default: int, lo: int, hi: int) -> int:
         return default
 
 
-def _cover_settings(cfg: dict, *, need_generator: bool = True):
+def _cover_settings(cfg: dict, *, need_generator: bool = True, wish: Any = ""):
     """Обложки по образцу: генератор RoyalTechno + нейросеть с «глазами». Нет ключей — сразу понятная ошибка.
     need_generator=False — обложку не генерируем (нужна только нейросеть для названия)."""
     from engine.publish.cover import DEFAULT_MODEL, DEFAULT_VARIANTS, CoverSettings
@@ -1108,7 +1113,8 @@ def _cover_settings(cfg: dict, *, need_generator: bool = True):
     # из настроек, шаблонов и старых задач очереди не действуют
     return CoverSettings(api_key=_s(cfg, "royaltechno_api_key"), model=DEFAULT_MODEL,
                          variants=DEFAULT_VARIANTS, llm=_llm(cfg), prompts=active(cfg),
-                         title_variants=_int(cfg.get("slides_publish_title_variants"), 3, 1, 8))
+                         title_variants=_int(cfg.get("slides_publish_title_variants"), 3, 1, 8),
+                         wish=str(wish or "").strip())
 
 
 def _broll(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
@@ -1447,7 +1453,7 @@ def _cover_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         raise ValueError(f"Нет файла образца: {image}")
     if image is None and not url:
         raise ValueError("Дай образец: картинку или ссылку на ролик YouTube")
-    cs = _cover_settings(cfg)  # 2 варианта жёстко: params["variants"] из старых задач не действует
+    cs = _cover_settings(cfg, wish=params.get("wish"))  # 2 варианта жёстко: params["variants"] из старых задач не действует
     language = str(params.get("language") or "").strip()
     translations = [str(x) for x in params.get("translations") or [] if str(x).strip()]
 
@@ -1469,6 +1475,7 @@ def _cover_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
             "images": images,
             "variants": out["variants"],
             "lines": [*( [f"Оригинал: {out['title']}"] if out["title"] else []),
+                      *([f"Пожелание: {cs.wish}"] if cs.wish else []),
                       "Надпись: " + " / ".join(out["text"]) if out["text"] else "Без надписей",
                       f"Модель: {out['model_label']}", f"Папка: {work}"],
             "warnings": out["notes"],

@@ -18,7 +18,7 @@ from engine.core.config import DATA_DIR, PICKABLE_ENGINES
 from engine.core.logutil import log
 from engine.rewrite.engines import SUB_ENGINES, Result, RewriteError, rewrite_claude, rewrite_llm
 from engine.rewrite import length
-from engine.rewrite.prompts import DEFAULT_WORDS, fill, word_range
+from engine.rewrite.prompts import DEFAULT_WORDS, FACTS_RULE, fill, word_range
 from engine.rewrite.source import Source, fetch_source
 
 ProgressCb = Callable[[float, str], None]
@@ -134,6 +134,8 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
                         codex_model=req.codex_model, fallback=req.fallback, cancel=cancel)
         prompt = with_analysis(prompt, found)
         step(0.22, f"Шаг 2: рерайт с учётом разбора ({ANALYSIS_FILE})" if found else "Шаг 2: рерайт (разбор не получился)")
+    if req.section == "slides":
+        prompt = prompt.rstrip() + "\n\n" + FACTS_RULE
     plan_check = None
     if req.section == "broll":
         # «Рассказы»: рерайт — та же история в другой обёртке. Каркас оригинала (жанр, роли, повороты, финал) —
@@ -364,7 +366,7 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
         try:
             res = rewrite_claude(prompt, source, words=req.words, model=_model_for(req, engine), cancel=cancel,
                                  progress=lambda p, m: step(0.2 + 0.75 * p, m), engine=engine, plan_check=plan_check,
-                                 state_file=_parts_file(folder, engine, sig))
+                                 state_file=_parts_file(folder, engine, sig), documentary=req.section == "slides")
         except RewriteError as exc:
             if exc.kind == "limit":
                 _block_claude(exc.until, engine)

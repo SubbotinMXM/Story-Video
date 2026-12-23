@@ -77,6 +77,8 @@ export type Settings = {
   slides_publish_comment: string;
   slides_publish_desc_cta: string;
   slides_publish_cover: boolean;
+  slides_publish_wish: string;
+  broll_publish_wish: string;
   slides_publish_title_variants: number;
   cover_model: string;
   cover_variants: number;
@@ -469,6 +471,7 @@ export const api = {
   whatsNew: () => request<WhatsNew>("GET", "/api/whats-new"),
   whatsNewSeen: () => request<{ version: string }>("POST", "/api/whats-new/seen"),
   coverUpload: (data: string, name = "") => request<{ path: string }>("POST", "/api/covers/upload", { data, name }),
+  dictation: (action: "start" | "stop" | "cancel") => request<{ text: string }>("POST", `/api/dictation/${action}`, {}),
   coverImageUrl: (path: string) => `/api/cover-image?path=${encodeURIComponent(path)}`,
   ping: (service: string) =>
     request<{ ok: boolean; message: string }>("POST", `/api/ping/${service}`),

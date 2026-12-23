@@ -25,7 +25,9 @@
    к сегодня, тем выше), просмотры на подписчика, ускорение (trend); небольшой плюс — недавний старт.
 6. Тематика и язык: нейросеть смотрит названия роликов лучших каналов и выкидывает каналы другой ниши и другого
    языка — по образцу («похожие на канал») или по теме поиска.
-→ до 15 каналов.
+→ до 20 каналов. Прошедших меньше — ищем дальше сами: ещё до EXPAND_ROUNDS кругов: нейросеть пишет другие
+   запросы той же ниши, плюс названия лучших роликов найденных каналов; поиск бесплатный (квота поиска не тратится). Всё ещё мало — добираем похожими с ростом послабее
+   (Found.soft, пометка в выдаче): язык, тема, потолок подписчиков и свежесть те же, мягче только просмотры.
 
 «Похожие на канал» (find_similar): вместо ключевых слов — ссылка на канал-образец. Программа читает его (описание,
 ключевые слова, самые просматриваемые и свежие ролики), нейросеть выводит тему и язык аудитории и пишет запросы,
@@ -39,6 +41,7 @@ import hashlib
 import math
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -87,7 +90,16 @@ MAX_SUBS = 10_000  # потолок подписчиков по умолчани
 SUBS_SLACK = 0.15  # сверх потолка ещё берём столько (10 тыс. → до 11,5 тыс.)
 MIN_RATIO = 3.0  # медиана просмотров / подписчики — не меньше (просмотры сильно перевешивают)
 MIN_LONG = 3  # хотя бы столько длинных роликов — иначе «стабильно» не про него
-RESULTS = 15
+RESULTS = 20
+EXPAND_ROUNDS = 2  # каналов меньше, чем нужно, — столько дополнительных кругов поиска
+EXPAND_QUERIES = 10  # новых запросов в круге от нейросети (на все языки поиска вместе)…
+EXPAND_TITLES = 3  # …и столько названий лучших роликов найденных каналов
+PARALLEL = 4  # бесплатный поиск и разбор каналов — во столько потоков
+EXPAND_DEEP = 60  # у скольких новых каналов за круг смотреть последние ролики
+EXPAND_PASSES = (("relevance", "long"), ("relevance", "medium"))
+SOFT_VIEWS = 2_000  # добор: медиана последних и свежих роликов — от стольких…
+SOFT_RATIO = 0.5  # …и свежие набирают не меньше половины числа подписчиков
+SOFT_PRE_VIEWS = 3_000  # добор: найденный ролик набрал хотя бы столько (основной порог — PRE_MIN_VIEWS)
 
 CACHE_FILE = "niche_cache.json"  # ответы нейросети и вердикты по каналам: повтор не тратит токены
 ASK_TTL = 12 * 3600  # запросы от нейросети живут как кэш поиска YouTube: тот же запрос — и поиск из кэша, без квоты
@@ -185,6 +197,7 @@ class Found:
     complete: bool = False  # загрузки канала прочитаны целиком — active_days точный
     score: float = 0.0
     anomaly: bool = False
+    soft: bool = False  # добор: похожий канал, но рост слабее основных критериев
     uploads: str = ""  # плейлист «все ролики» канала (служебное)
     hidden: bool = False  # канал скрыл число подписчиков — соотношение не посчитать, в выдачу не берём
 
@@ -409,8 +422,9 @@ def _int(v) -> int:
 def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
            cancel: CancelToken | None = None, progress=None,
            passes: tuple[tuple, ...] = SEARCH_PASSES,
-           window_days: int = WINDOW_DAYS) -> tuple[dict[str, Found], dict[str, dict]]:
+           window_days: int = WINDOW_DAYS, free: bool = False) -> tuple[dict[str, Found], dict[str, dict]]:
     """Ролики по запросам (последние window_days) → (каналы, ролики {id: {...}}).
+    free — сразу искать бесплатно, без квоты поиска.
     passes — проходы поиска на каждый запрос (порядок, длительность[, окно в днях]): каждый стоит 100 единиц квоты."""
     from engine.rewrite.channels import KeysExhausted, _iso_duration, _iso_time, heat
 
@@ -421,8 +435,17 @@ def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
     region = f.region or LANG_REGION.get(f.language, "")
     video_q: dict[str, set[str]] = {}
     free_ids: set[str] = set()  # найденные без квоты: дату публикации проверяем сами (ниже)
-    free = False  # квота поиска кончилась — дальше ищем бесплатно
+    # free становится True и сам: квота поиска кончилась — дальше ищем бесплатно
     api_error: Exception | None = None
+    ready: dict[tuple, list[str]] = {}
+    if free and queries:  # заранее известно, что ищем бесплатно, — сразу в несколько потоков
+        from engine.research.free_search import search_ids
+
+        if progress:
+            progress(0.05, f"Поиск: ещё {len(queries)} запросов")
+        jobs = [(q, order, duration) for q in queries for order, duration, *_own in passes]
+        with ThreadPoolExecutor(PARALLEL) as pool:
+            ready = dict(zip(jobs, pool.map(lambda j: search_ids(*j, region=region), jobs)))
     for n, q in enumerate(queries, 1):
         if cancel:
             cancel.check()
@@ -446,7 +469,9 @@ def search(api, queries: list[str], f: Filters, *, now: datetime | None = None,
 
                 # своего окна по новинкам бесплатный поиск не умеет (повторил бы соседний проход) — вместо него
                 # по просмотрам: квоту это не тратит
-                ids = search_ids(q, "viewCount" if own else order, duration, region=region)
+                order = "viewCount" if own else order
+                ids = ready[(q, order, duration)] if (q, order, duration) in ready else \
+                    search_ids(q, order, duration, region=region)
                 free_ids.update(ids)
             for vid in ids:
                 video_q.setdefault(vid, set()).add(q)
@@ -571,6 +596,45 @@ def alive(c: Found) -> bool:
     return c.newest_hit or (c.newest_median >= ALIVE_VIEWS and c.newest_median >= ALIVE_RATIO * max(1, c.subs))
 
 
+def soft_fit(c: Found, why: list[str]) -> bool:
+    """Годится в добор: не хватило только силы просмотров, а канал живой — выкладывает сейчас, и ролики смотрят
+    (SOFT_VIEWS, SOFT_RATIO). Язык, потолок подписчиков и давность последнего ролика не смягчаются."""
+    return (bool(why) and set(why) <= {"unstable", "low_ratio", "stale", "small_views", "skew"}
+            and c.recent_count >= MIN_LONG and c.last_days <= ACTIVE_DAYS
+            and min(c.recent_median, c.newest_median) >= SOFT_VIEWS and c.newest_median >= SOFT_RATIO * c.subs)
+
+
+_MORE = """Ты аналитик YouTube. Ищем каналы той же ниши, что образец; по первым запросам каналов нашлось мало.
+Составь ДРУГИЕ короткие (2–5 слов) поисковые запросы, которые приведут к другим каналам этой же ниши: другие герои,
+соседние подтемы, другие формулировки. Уже использованные не повторяй. Если в образце есть «ОБЯЗАТЕЛЬНОЕ УТОЧНЕНИЕ» —
+все запросы только вокруг него. Для каждого языка из списка — {n} запросов строго на этом языке.
+Ответ — только JSON: {"queries": {"en": ["…", "…"]}}"""
+
+
+def more_queries(topic: str, langs: list[str], used: list[str], llm, cancel) -> dict[str, list[str]]:
+    """Ещё запросы той же ниши → {язык: [запросы]}; нейросеть не ответила — пусто."""
+    n = max(2, math.ceil(EXPAND_QUERIES / max(1, len(langs))))
+    seen = {q.casefold() for q in used}
+    try:
+        raw = cached_ask(_MORE.replace("{n}", str(n)), f"ОБРАЗЕЦ: {topic}\nЯзыки: {', '.join(langs)}\n"
+                         f"Использованы: {'; '.join(used)}", llm, cancel, "niche_queries")
+        qmap = json_dict(raw).get("queries")
+    except Exception as exc:
+        if cancel is not None:
+            cancel.check()
+        log(f"Ниши: новые запросы от нейросети не получены ({str(exc)[:120]})")
+        return {}
+    if isinstance(qmap, list) and len(langs) == 1:
+        qmap = {langs[0]: qmap}
+    out: dict[str, list[str]] = {}
+    for code in langs if isinstance(qmap, dict) else []:
+        rows = qmap.get(code)
+        qs = [q for x in (rows if isinstance(rows, list) else []) if (q := str(x).strip()) and q.casefold() not in seen]
+        if qs:
+            out[code] = list(dict.fromkeys(qs))[:n]
+    return out
+
+
 def is_hit(views: int, subs: int) -> bool:
     return views >= HIT_VIEWS and views >= HIT_RATIO * max(1, subs)
 
@@ -659,9 +723,9 @@ def score(c: Found, f: Filters | None = None) -> float:
 
 
 def rank_key(c: Found) -> tuple:
-    """Порядок выдачи: сначала каналы «в волне» (активны последние месяцы, свежие ролики идут сейчас) — любого
+    """Порядок выдачи: добор (soft) — всегда после прошедших все критерии; сначала каналы «в волне» (активны последние месяцы, свежие ролики идут сейчас) — любого
     размера и возраста; потом остальные подходящие. Внутри — по score."""
-    return (not c.wave, -c.score)
+    return (c.soft, not c.wave, -c.score)
 
 
 def find(niche: str, keywords: list[str], f: Filters, keys: list[str], llm: tuple[str, str, str] | None, *,
@@ -683,7 +747,8 @@ def find(niche: str, keywords: list[str], f: Filters, keys: list[str], llm: tupl
 
 
 def search_languages(api, by_lang: dict[str, list[str]], f: Filters, *, cancel: CancelToken | None = None,
-                     progress=None) -> tuple[dict[str, Found], dict[str, dict]]:
+                     progress=None, passes: tuple[tuple, ...] = SEARCH_PASSES,
+                     free: bool = False) -> tuple[dict[str, Found], dict[str, dict]]:
     """Поиск по каждому языку своими запросами (relevanceLanguage и регион — языка) → общий набор каналов и роликов."""
     channels: dict[str, Found] = {}
     videos: dict[str, dict] = {}
@@ -691,7 +756,7 @@ def search_languages(api, by_lang: dict[str, list[str]], f: Filters, *, cancel: 
     for n, code in enumerate(langs):
         fl = replace(f, language=code, languages=[code] if code else [], region=f.region if len(langs) == 1 else "")
         part = (lambda p, m, n=n: progress((n + p) / len(langs), m)) if progress else None
-        found, vids = search(api, by_lang[code], fl, cancel=cancel, progress=part)
+        found, vids = search(api, by_lang[code], fl, cancel=cancel, progress=part, passes=passes, free=free)
         for cid, c in found.items():
             old = channels.get(cid)
             if old is None:
@@ -746,7 +811,8 @@ _VERIFY = """Ты отбираешь каналы YouTube для конкуре�
 - on_topic — true, если канал в целом снимает ту же тему и для той же аудитории, что образец. Другой формат и
   соседние подниши допустимы (образец — судьбы звёзд, канал — личная жизнь и тайны звёзд: подходит). Канал про
   другую область (игры, новости, политика, обучение, спорт, музыка, обзоры товаров и т.п.) — false, даже если
-  один-два ролика случайно пересекаются с темой образца.
+  один-два ролика случайно пересекаются с темой образца. Совпало только слово, а канал для других зрителей (проповеди
+  местной церкви, политика и новости другой страны) — тоже false.
   Если в образце есть «ОБЯЗАТЕЛЬНОЕ УТОЧНЕНИЕ» — канал подходит, только если большая часть его роликов именно про
   это уточнение; канал на общую тему образца без этого акцента — false.
 Ответ — только JSON: {"channels": [{"n": 1, "lang": "pl", "on_topic": true}]}"""
@@ -764,7 +830,7 @@ def verify(ranked: list[Found], topic: str, langs: list[str], llm, cancel, want:
     names = ", ".join(LANG_NAMES.get(code, code) for code in langs) if langs else "любой"
     prompt = _VERIFY.replace("{topic}", topic or "—").replace("{langs}", names if len(langs) < 6 else
                                                                "любой из: " + names)
-    tkey = hashlib.sha1(f"{topic}|{names}".encode()).hexdigest()[:12]  # вердикт — для этой темы и этих языков
+    tkey = hashlib.sha1(f"{_VERIFY}|{topic}|{names}".encode()).hexdigest()[:12]  # вердикт — для этих правил, темы и языков
     for k in range(0, min(len(ranked), limit), VERIFY_BATCH):
         if len(kept) >= want:
             break
@@ -835,50 +901,122 @@ def _search_and_rank(label: str, keywords: list[str], by_lang: dict[str, list[st
                                             progress=(lambda p, m: progress(0.05 + 0.4 * p, m)) if progress else None)
         for cid in exclude:
             channels.pop(cid, None)
-        dropped["short"] = sum(1 for v in videos.values() if v["minutes"] < MIN_MINUTES)
-        cands = []
-        for c in channels.values():
-            why = prefilter(c, f)
-            if why:
-                dropped[why[0]] = dropped.get(why[0], 0) + 1
-            else:
-                cands.append(c)
-        # самые перспективные — первыми: много просмотров найденного ролика на подписчика, меньше роликов на канале
-        cands.sort(key=lambda c: -(math.log10(1 + c.found_heat) + math.log10(1 + c.best_views)
-                                   + math.log10(1 + c.best_views / max(1, c.subs)) - 0.15 * math.log10(1 + c.videos / 50)))
-        dropped["not_checked"] = max(0, len(cands) - DEEP_MAX)
-        deep = cands[:DEEP_MAX]
-        for n, c in enumerate(deep, 1):
+        reasons: dict[str, list[str]] = {}  # канал → почему не прошёл
+        deep: list[Found] = []
+
+        def look(c: Found) -> None:
             if cancel:
                 cancel.check()
-            if progress:
-                progress(0.5 + 0.3 * (n - 1) / max(1, len(deep)), f"Каналы: {n}/{len(deep)} — {c.title}")
             try:
                 deepen(api, c, f)
             except Exception as exc:
                 log(f"Ниши: последние ролики «{c.title}» не получены ({str(exc)[:120]})")
+
+        def dig(batch: list[Found], lo: float, hi: float) -> None:
+            """Последние ролики каналов — в несколько потоков."""
+            with ThreadPoolExecutor(PARALLEL) as pool:
+                for n, (c, _none) in enumerate(zip(batch, pool.map(look, batch)), 1):
+                    if progress:
+                        progress(lo + (hi - lo) * n / len(batch), f"Каналы: {n}/{len(batch)} — {c.title}")
+            for c in batch:
+                # в 10+ раз больше подписчиков стабильно, или ролик-миллионник
+                c.anomaly = c.recent_median >= 10 * max(1, c.subs) or c.top_views >= 1_000_000
+                c.score = score(c, f)
+
+        def examine(found: dict[str, Found], limit: int, lo: float, hi: float) -> list[Found]:
+            """Отсев и разбор последних роликов новых каналов → прошедшие все критерии, лучшие первыми."""
+            cands = []
+            for c in found.values():
+                why = prefilter(c, f)
+                if why:
+                    reasons[c.id] = why[:1]
+                else:
+                    cands.append(c)
+            # самые перспективные — первыми: много просмотров найденного ролика на подписчика, меньше роликов на канале
+            cands.sort(key=lambda c: -(math.log10(1 + c.found_heat) + math.log10(1 + c.best_views)
+                                       + math.log10(1 + c.best_views / max(1, c.subs)) - 0.15 * math.log10(1 + c.videos / 50)))
+            for c in cands[limit:]:
+                reasons[c.id] = ["not_checked"]
+            batch, passed = cands[:limit], []
+            dig(batch, lo, hi)
+            for c in batch:
+                why = rejects(c, f)
+                if why:
+                    reasons[c.id] = why
+                else:
+                    passed.append(c)
+            deep.extend(batch)
+            return sorted(passed, key=rank_key)
+
+        def check(chs: list[Found], want: int) -> list[Found]:
+            return verify(chs, topic, f.langs, llm, cancel, want, dropped, notes, ANY_VERIFY_MAX if spread else VERIFY_MAX)
+
+        good = examine(channels, DEEP_MAX, 0.5, 0.65)
+        if progress:
+            progress(0.65, "Проверяю язык и тему каналов…")
+        kept = check(good, f.results * 2 if spread else f.results)
+        added: list[str] = []
+        for step in range(EXPAND_ROUNDS):
+            if spread or len(kept) >= f.results:
+                break  # «любой язык» и так ищет широко
+            more = more_queries(topic, f.langs or [f.language], [*queries, *added], llm, cancel)
+            used = {q.casefold() for q in [*queries, *added]}
+            titles = [c for c in kept if c.best_title.strip() and c.best_title.strip().casefold() not in used]
+            for c in titles[:EXPAND_TITLES]:  # ролик с таким названием приводит к соседям по теме
+                lang = guess_language(c)
+                more.setdefault(lang if lang in f.langs else f.language, []).append(c.best_title.strip())
+            if not more:
+                break
+            log(f"Ниши: подошло {len(kept)} из {f.results} — ищу ещё, круг {step + 1}: "
+                f"{'; '.join(q for qs in more.values() for q in qs)}")
+            lo = 0.66 + 0.12 * step
+            try:
+                found, vids = search_languages(api, more, f, cancel=cancel, passes=EXPAND_PASSES, free=True, progress=(
+                    lambda p, m, lo=lo: progress(lo + 0.06 * p, m)) if progress else None)
+            except Exception as exc:
+                if cancel is not None:
+                    cancel.check()
+                log(f"Ниши: дополнительный поиск не удался ({str(exc)[:120]})")
+                break
+            videos.update(vids)
+            added += [q for qs in more.values() for q in qs]
+            fresh = {cid: c for cid, c in found.items()
+                     if cid not in exclude and (cid not in channels or reasons.get(cid) == ["small_views"])}
+            for cid in fresh:
+                reasons.pop(cid, None)
+            channels.update(fresh)
+            new = examine(fresh, EXPAND_DEEP, lo + 0.06, lo + 0.12)
+            good += new
+            kept = sorted([*kept, *check(new, f.results - len(kept))], key=rank_key)
+        strict = len(kept)
+        if strict < f.results:
+            # добор: тем, у кого не хватило только просмотров найденного ролика, тоже смотрим последние
+            weak = sorted((c for c in channels.values() if reasons.get(c.id) in (["small_views"], ["skew"])
+                           and c.best_views >= max(SOFT_PRE_VIEWS, SOFT_RATIO * c.subs)),
+                          key=lambda c: -c.best_views / max(1, c.subs))[:EXPAND_DEEP]
+            dig(weak, 0.9, 0.94)
+            deep += weak
+            soft = [c for c in deep if soft_fit(c, reasons.get(c.id) or [])]
+            for c in soft:
+                c.soft = True
+                reasons.pop(c.id, None)
+            if progress:
+                progress(0.95, "Проверяю язык и тему каналов…")
+            kept += check(sorted(soft, key=rank_key), f.results - strict)
     finally:
         spent, from_cache = getattr(api, "units", 0), getattr(api, "cached", 0)
         api.close()
-    good = []
-    for c in deep:
-        why = rejects(c, f)
+    dropped["short"] = sum(1 for v in videos.values() if v["minutes"] < MIN_MINUTES)
+    for why in reasons.values():
         for k in why:
             dropped[k] = dropped.get(k, 0) + 1
-        if not why:
-            good.append(c)
-    for c in good:
-        # в 10+ раз больше подписчиков стабильно, или ролик-миллионник
-        c.anomaly = c.recent_median >= 10 * max(1, c.subs) or c.top_views >= 1_000_000
-        c.score = score(c, f)
-    good.sort(key=rank_key)
-    if progress:
-        progress(0.85, "Проверяю язык и тему каналов…")
-    kept = verify(good, topic, f.langs, llm, cancel, f.results * 2 if spread else f.results, dropped, notes,
-                  ANY_VERIFY_MAX if spread else VERIFY_MAX)
     for c in kept:
         c.lang = guess_language(c)  # у каждого канала в выдаче подписан язык
     top = spread_languages(kept, f.results) if spread else kept[:f.results]
+    extra_n = sum(1 for c in top if c.soft)
+    if extra_n:
+        notes.append(f"Все критерии роста прошли каналов: {len(top) - extra_n}. Ещё {extra_n} — похожие, но рост у них "
+                     "слабее: они в конце списка с пометкой «рост слабее».")
     dropped = {k: n for k, n in dropped.items() if n}
     log(f"Ниши: роликов {len(videos)}, каналов {len(channels)}, разобрано {len(deep)}, подошли {len(good)}, "
         f"в выдаче {len(top)}, отсеяно {dropped}")
@@ -888,8 +1026,9 @@ def _search_and_rank(label: str, keywords: list[str], by_lang: dict[str, list[st
                      "акцента отсеяны. Нужно больше — сформулируй уточнение шире.")
     out_extra = {**(extra or {}), **({"notes": notes} if notes else {})}
     result = {"id": f"{time.time():.6f}", "niche": label, "keywords": list(keywords), "queries": queries,
+              **({"more_queries": added} if added else {}),
               "filters": asdict(f), "at": time.time(), **out_extra,
-              "stats": {"videos": len(videos), "channels": len(channels), "checked": len(deep), "passed": len(good),
+              "stats": {"videos": len(videos), "channels": len(channels), "checked": len(deep), "passed": len(good), "soft": extra_n,
                         "dropped": dropped, "quota": spent, "cached_searches": from_cache},
               "channels": [c.as_dict() for c in top]}
     save(result)

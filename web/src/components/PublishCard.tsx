@@ -24,6 +24,7 @@ import {
 import { goTo } from "../lib/nav";
 import { LANGS } from "../lib/langs";
 import { CoverSettingsFields } from "./CoverSettings";
+import { WishField } from "./WishField";
 import { GroupFilter, inFilter, useGroupFilter } from "./GroupFilter";
 import { useProvider } from "./TtsFields";
 
@@ -834,6 +835,9 @@ export function PublishCard({
   );
 }
 
+const WISH_HINT =
+  "Обложка и название переделываются как обычно, но с этой правкой. Действует на все новые ролики, пока поле не очищено (в шаблоне — на ролики этого шаблона). Текст самого ролика не меняется.";
+
 /** Обложка и название ролика (как готовятся при выкладке). В «Генерации по шагам» — на шаге «Оформление»,
  *  на страницах разделов — внутри карточки выкладки. Ключи настроек те же, шаблоны не меняются. */
 export function PublishMaterials({ section = "broll" }: { section?: PublishSection }) {
@@ -850,6 +854,11 @@ export function PublishMaterials({ section = "broll" }: { section?: PublishSecti
           onChange={(v) => updateAll({ slides_publish_cover: v })}
           label="Генерировать обложку"
           description="Выключено — ролик выкладывается без обложки, поставишь её сам в Studio. Название и описание готовятся всё равно."
+        />
+        <WishField
+          value={all.slides_publish_wish ?? ""}
+          onChange={(v) => updateAll({ slides_publish_wish: v })}
+          hint={WISH_HINT}
         />
         <Disclosure
           id="slides-publish-materials"
@@ -949,6 +958,11 @@ export function PublishMaterials({ section = "broll" }: { section?: PublishSecti
         </Field>
         {all.broll_publish_materials === "competitor" ? (
           <>
+            <WishField
+              value={all.broll_publish_wish ?? ""}
+              onChange={(v) => updateAll({ broll_publish_wish: v })}
+              hint={WISH_HINT}
+            />
             <Field
               label="Файл описаний"
               hint="Описания универсальные — берутся из файла: пункты «1. Описание…», по кругу без повторов. На другом языке ролика — переводятся."

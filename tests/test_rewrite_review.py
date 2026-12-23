@@ -92,11 +92,59 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(res.text, STORY)
         self.assertEqual(FakeClient.calls, [])
 
-    def test_slides_get_source_and_fact_rules(self) -> None:
-        self.run_review({"fixes": [], "hook_score": 9}, section="slides", source="Грузия, Тбилиси, исходник.")
-        _label, system, user = FakeClient.calls[0]
-        self.assertIn("фактические ошибки", system)
-        self.assertIn("ИСХОДНИК", user)
+    def test_slides_are_checked_against_whole_source(self) -> None:
+        source = "слово " * 9000 + "ДочьТакИНеПришла."
+        self.run_review({"fixes": [], "hook_score": 9}, section="slides", source=source)
+        label, system, user = FakeClient.calls[0]
+        self.assertEqual(label, "rewrite_facts")
+        self.assertIn("ВЫДУМКА", system)
+        self.assertIn("ДочьТакИНеПришла", user, "сверяется и самый конец длинного исходника")
+        self.assertIn("\n2. Было холодно.", user)
+        self.assertNotIn("ДочьТакИНеПришла", FakeClient.calls[1][2], "вторая проверка исходник не получает — лишние токены")
+
+    def test_stories_are_not_fact_checked(self) -> None:
+        self.run_review({"fixes": [], "hook_score": 9}, source="исходник")
+        self.assertNotIn("rewrite_facts", [c[0] for c in FakeClient.calls])
+
+    def test_copied_sentences_are_retold(self) -> None:
+        """Списанное у донора находит программа; нейросеть получает только эти предложения с соседями."""
+        source = "Мальчику переписали отчество прямо в школьном журнале тем же вечером. «Я никогда его не любила», сказала она сыну вечером."
+        own = [f"Свое предложение номер {i} про совсем другое." for i in range(40)]
+        copy = "Мальчику переписали отчество прямо в школьном журнале тем же вечером."
+        quote = "«Я никогда его не любила», сказала она сыну вечером."
+        story = " ".join([*own[:20], copy, *own[20:], quote])
+        sents = [*own[:20], copy, *own[20:], quote]
+        self.assertEqual(rv.copied_sentences(sents, source), [21], "реплика — не копия")
+        FakeClient.answer = {"fixes": [{"from": 21, "text": "Новое отчество вписали сразу."}, {"from": 22, "text": "Чужое."}]}
+        res = rv.Review(story)
+        out = rv._review_copied(story, res, llm=LLM, subs=[], source=source, cancel=None)
+        self.assertEqual(out, story.replace(copy, "Новое отчество вписали сразу."), "соседние предложения не тронуты")
+        user = FakeClient.calls[0][2]
+        self.assertEqual(user.count("[СПИСАНО]"), 1)
+        self.assertNotIn("номер 5 ", user, "весь текст не отправляется")
+        FakeClient.calls = []
+        rv._review_copied(" ".join(own), rv.Review(""), llm=LLM, subs=[], source=source, cancel=None)
+        self.assertEqual(FakeClient.calls, [], "списанного нет — запроса нет")
+
+    def test_all_copied_sentences_are_sent(self) -> None:
+        """Списано больше, чем влезает в один запрос, — остальное уходит следующим, а не остаётся копией (23.12.2026)."""
+        story = " ".join(f"Номер {i} дословно взят из чужого текста целиком." for i in range(rv.MAX_COPIED + 25))
+        FakeClient.answer = {"fixes": [{"from": k, "text": f"Пересказ {k}."} for k in range(1, rv.MAX_COPIED + 26)]}
+        res = rv.Review(story)
+        out = rv._review_copied(story, res, llm=LLM, subs=[], source=story, cancel=None)
+        self.assertEqual(len(FakeClient.calls), 2)
+        self.assertEqual(res.fixed, rv.MAX_COPIED + 25)
+        self.assertNotIn("дословно", out)
+
+    def test_numbered_fixes(self) -> None:
+        text = "Раз. Два! «Три?» Четыре.\n\nПять. Шесть."
+        spans = [m.span() for m in rv._SENTENCE.finditer(text) if m.group().strip()]
+        self.assertEqual(len(spans), 6)
+        fixes = [{"from": 2, "to": 3, "text": "Новое."}, {"from": 6, "text": ""}, {"from": 3, "to": 4, "text": "перекрытие"},
+                 {"from": 9, "text": "мимо"}, {"from": "x"}, "мусор"]
+        out, n = rv._apply_numbered(text, spans, fixes)
+        self.assertEqual(out, "Раз. Новое. Четыре.\n\nПять.")
+        self.assertEqual(n, 2)
 
     def test_slides_author_and_review_use_the_same_hook_rule(self) -> None:
         from engine.rewrite.analysis import split_steps
@@ -212,7 +260,7 @@ class ReviewOrderTests(unittest.TestCase):
             out = rv_mod.review_story(self.STORY, section="slides", llm=("k", "https://x/v1", ""), source="Донор. " * 50,
                                       subs=[], hook_subs=[("claude_code", "opus"), ("codex", "")])
         self.assertEqual(asked, ["claude_code"])
-        self.assertEqual(builtin, ["rewrite_review"])
+        self.assertEqual(builtin, ["rewrite_facts", "rewrite_review"])
         self.assertEqual(out.hook_score, 9)
 
     def test_text_check_fixes_opening_and_hook_keeps_rewrite_names(self) -> None:

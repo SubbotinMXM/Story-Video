@@ -392,8 +392,13 @@ class JobManagerEdgeTests(_ManagerCase):
             m = jobs_mod.JobManager(lambda *a: ("T", lambda *b: {}))
             jobs = [m.add(m.create("x", {})) for _ in range(4)]
             _wait(lambda: all(j.status == jobs_mod.DONE for j in jobs))
-            time.sleep(0.1)
-            stored = json.loads((self.root / "jobs.json").read_text(encoding="utf-8"))
+            # последняя запись файла идёт чуть позже статуса; под полной нагрузкой 0,1 с не хватало
+            stored = []
+            for _ in range(100):
+                stored = json.loads((self.root / "jobs.json").read_text(encoding="utf-8"))
+                if len(stored) == 2:
+                    break
+                time.sleep(0.05)
             self.assertEqual(len(stored), 2)
 
     def test_user_error_vs_crash_message(self) -> None:

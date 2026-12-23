@@ -193,11 +193,13 @@ def title_and_cover(*, folder: Path, source_url: str, language: str, story: str,
         donor_cover_missing = image is None
     if orig_title:
         title = cv.rewrite_title(cover.llm, orig_title, lang, story=story, variants=cover.title_variants,
-                                 prompts=cover.prompts, notes=lines)
+                                 prompts=cover.prompts, notes=lines, wish=cover.wish)
         lines.append(f"Название оригинала: {orig_title}")
     else:
         title = cv.title_from_story(cover.llm, story, lang, variants=cover.title_variants, prompts=cover.prompts,
-                                     notes=lines)
+                                     notes=lines, wish=cover.wish)
+    if cover.wish.strip():
+        lines.append(f"Пожелание к обложке и названию: {cover.wish.strip()}")
     log(f"Выкладка: название — {title}")
     thumbnail, cover_text = "", []
     if base is not None:

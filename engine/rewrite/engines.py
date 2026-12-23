@@ -23,9 +23,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from engine.core.jsonish import json_dict
 from engine.core.cancel import CancelToken
@@ -115,8 +117,60 @@ CLAUDE_SYSTEM = ("Ты — помощник программы Story Video. Вы
                  "и markdown-обёртки, если формат её не требует. Файлы не создавай.")
 
 
+class Talk:
+    """Одна беседа с подпиской на весь рассказ. Части пишутся продолжением беседы: задание, исходник и написанное
+    модель уже видит и берёт из кеша, заново их не шлём. Замер 23.12.2026: отдельные запросы с одинаковым началом Claude
+    из кеша НЕ берёт (30 тыс. токенов заново), продолжение беседы — 249 новых, остальное из кеша.
+    Беседа оборвалась — следующий вопрос уходит полным запросом в новой."""
+
+    def __init__(self, engine: str, model: str, cancel: CancelToken | None) -> None:
+        self.engine, self.model, self.cancel = engine, model, cancel
+        self.id = ""  # Claude — задаём сами; Codex — сообщает в первом ответе
+        self.alive = False
+        self._ids: list[str] = []
+        self._dir = tempfile.TemporaryDirectory()
+        self.folder = Path(self._dir.name)
+
+    def ask(self, full: str, short: str) -> str:
+        """full — всё задание целиком (начало беседы), short — только новое указание (продолжение)."""
+        if self.alive:
+            try:
+                return self._send(short)
+            except RewriteError as exc:
+                if exc.kind in ("limit", "auth", "install"):
+                    raise
+                log(f"{SUB_ENGINES.get(self.engine, self.engine)}: беседа прервалась ({str(exc)[:120]}) — начинаю новую")
+        self.alive, self.id = False, str(uuid.uuid4()) if self.engine != "codex" else ""
+        return self._send(full)
+
+    def _send(self, text: str) -> str:
+        out = run_sub(self.engine, text, model=self.model, cancel=self.cancel, talk=self)
+        self.alive = bool(self.id)
+        if self.id and self.id not in self._ids:
+            self._ids.append(self.id)
+        return out
+
+    def close(self) -> None:
+        """Записи беседы в папках Claude Code и Codex больше не нужны — только свои, по их номерам."""
+        roots = (Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects",
+                 Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions")
+        for sid in {*self._ids, *([self.id] if self.id else [])}:
+            for path in (*roots[0].glob(f"*/{sid}.jsonl"), *roots[1].glob(f"*/*/*/*{sid}.jsonl")):
+                try:
+                    path.unlink()
+                    if path.parent.parent == roots[0]:
+                        path.parent.rmdir()  # папка временной беседы; не пустая — останется
+                except OSError:
+                    pass
+        self._dir.cleanup()
+
+
+def _log_tokens(engine: str, fresh: Any, cached: Any, out: Any) -> None:
+    log(f"{SUB_ENGINES.get(engine, engine)}: токены — новых {int(fresh or 0)}, из кеша {int(cached or 0)}, ответ {int(out or 0)}")
+
+
 def run_claude(prompt: str, *, model: str = "", timeout: float = CLAUDE_TIMEOUT, cancel: CancelToken | None = None,
-               images: list[tuple[bytes, str]] | None = None) -> str:
+               images: list[tuple[bytes, str]] | None = None, talk: Talk | None = None) -> str:
     """Один запрос к Claude Code в фоновом режиме (claude -p) → текст ответа. images — [(байты, расширение)]:
     картинки кладутся во временную папку, Claude смотрит их инструментом чтения (только он и разрешён)."""
     binary = claude_binary()
@@ -134,6 +188,8 @@ def run_claude(prompt: str, *, model: str = "", timeout: float = CLAUDE_TIMEOUT,
     cmd += ["--system-prompt", CLAUDE_SYSTEM]
     # MCP-серверы из личных настроек Claude Code не подключаем: их инструменты в каждом запросе — лишние токены
     cmd += ["--strict-mcp-config"]
+    if talk is not None:
+        cmd += ["--resume" if talk.alive else "--session-id", talk.id]
     env = {**os.environ, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000"}
     # пустая временная папка: Claude Code не видит файлов проекта и ничего не трогает
     with tempfile.TemporaryDirectory() as tmp:
@@ -141,7 +197,8 @@ def run_claude(prompt: str, *, model: str = "", timeout: float = CLAUDE_TIMEOUT,
         if names:
             prompt = ("Сначала посмотри картинки (прочитай файлы): " + ", ".join(names) + ". Потом выполни задание.\n\n"
                       + prompt)
-        proc = subprocess.Popen(cmd, cwd=tmp, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        # беседа привязана к папке: все её запросы — из одной и той же
+        proc = subprocess.Popen(cmd, cwd=talk.folder if talk is not None else tmp, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True)
         if cancel is not None:
             cancel.register(_Killer(proc))
@@ -167,6 +224,10 @@ def run_claude(prompt: str, *, model: str = "", timeout: float = CLAUDE_TIMEOUT,
         if "login" in low or "auth" in low or "not logged" in low or "invalid api key" in low:
             raise RewriteError("Claude Code: не выполнен вход в аккаунт — Настройки → Переписывание → «Войти»", kind="auth")
         raise RewriteError(f"Claude Code: {why[:300] or 'пустой ответ'}")
+    if talk is not None:
+        u = data.get("usage") or {}
+        _log_tokens("claude_code", (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
+                    u.get("cache_read_input_tokens"), u.get("output_tokens"))
     return text
 
 
@@ -260,8 +321,23 @@ def _save_images(folder: Path, images: list[tuple[bytes, str]] | None) -> list[s
     return names
 
 
+def _codex_events(out: str) -> tuple[str, dict]:
+    """Журнал codex exec --json → (номер беседы, расход токенов)."""
+    sid, usage = "", {}
+    for line in (out or "").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            sid = str(ev.get("thread_id") or sid)
+            if isinstance(ev.get("usage"), dict):
+                usage = ev["usage"]
+    return sid, usage
+
+
 def run_codex(prompt: str, *, model: str = "", timeout: float = CODEX_TIMEOUT, cancel: CancelToken | None = None,
-              images: list[tuple[bytes, str]] | None = None) -> str:
+              images: list[tuple[bytes, str]] | None = None, talk: Talk | None = None) -> str:
     """Один запрос к Codex CLI в фоновом режиме (codex exec) от аккаунта ChatGPT → текст ответа.
     Пустая временная папка и песочница «только чтение»: Codex не видит файлов проекта и ничего не меняет."""
     binary = codex_binary()
@@ -275,12 +351,16 @@ def run_codex(prompt: str, *, model: str = "", timeout: float = CODEX_TIMEOUT, c
         out_file = Path(tmp) / "answer.txt"
         work = Path(tmp) / "work"
         work.mkdir()
-        cmd = [binary, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--color", "never",
-               "-C", str(work), "-o", str(out_file)]
+        if talk is not None:  # беседа привязана к папке
+            work = talk.folder
+        cmd = [binary, "exec", "--skip-git-repo-check", "--sandbox", "read-only",
+               "--json" if talk is not None else "--ephemeral", "--color", "never", "-C", str(work), "-o", str(out_file)]
         if model:
             cmd += ["-m", model]
         for name in _save_images(Path(tmp), images):
             cmd += ["-i", str(Path(tmp) / name)]
+        if talk is not None and talk.alive:
+            cmd += ["resume", talk.id]
         cmd.append("-")  # задание — из stdin (длинный промпт не влезает в аргументы)
         proc = subprocess.Popen(cmd, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
@@ -298,6 +378,11 @@ def run_codex(prompt: str, *, model: str = "", timeout: float = CODEX_TIMEOUT, c
         except OSError:
             text = ""
     if proc.returncode == 0 and text:
+        if talk is not None:
+            sid, u = _codex_events(out)
+            talk.id = sid or talk.id
+            cached = int(u.get("cached_input_tokens") or 0)
+            _log_tokens("codex", int(u.get("input_tokens") or 0) - cached, cached, u.get("output_tokens"))
         return text
     why = "\n".join(ln for ln in f"{err}\n{out}".splitlines() if ln.strip() and "Reconnecting" not in ln)[-500:].strip()
     low = why.lower()
@@ -321,9 +406,10 @@ def _codex_reset(text: str) -> float | None:
 
 
 def run_sub(engine: str, prompt: str, *, model: str = "", cancel: CancelToken | None = None,
-            timeout: float | None = None, images: list[tuple[bytes, str]] | None = None) -> str:
+            timeout: float | None = None, images: list[tuple[bytes, str]] | None = None, talk: Talk | None = None) -> str:
     """Запрос к сервису по подписке: Claude Code или Codex (images — картинки к заданию)."""
-    extra = {**({"timeout": timeout} if timeout else {}), **({"images": images} if images else {})}
+    extra = {**({"timeout": timeout} if timeout else {}), **({"images": images} if images else {}),
+             **({"talk": talk} if talk is not None else {})}
     if engine == "codex":
         return run_codex(prompt, model=model, cancel=cancel, **extra)
     return run_claude(prompt, model=model, cancel=cancel, **extra)
@@ -443,9 +529,14 @@ _FORMAT_HEAD = """
 ФОРМАТ ОТВЕТА ДЛЯ ПРОГРАММЫ (важнее любых слов выше про файлы, ссылки, объём и формат итогового ответа)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Рассказ пишется по частям за несколько ответов, объём считает программа — сам слова не считай и не пиши их число.
-Файлы не создавай и ссылок не давай — всё прямо в ответе. Пиши полноценными сценами с диалогами и деталями,
-а не пересказом: краткое содержание или план вместо текста не годятся.
+Файлы не создавай и ссылок не давай — всё прямо в ответе. {how}
 """
+_HOW_STORY = ("Пиши полноценными сценами с диалогами и деталями, а не пересказом: краткое содержание или план вместо "
+              "текста не годятся.")
+# стоки — о реальных людях и событиях: «сцены с диалогами» толкали выдумывать (23.12.2026)
+_HOW_FACTS = ("Пиши полноценный развёрнутый текст: краткое содержание или план вместо него не годятся. Рассказ "
+              "документальный: перед каждой частью найди в исходнике место, о котором пишешь: факты бери оттуда, а фразы — "
+              "свои. Списанные или слегка переставленные предложения исходника — брак.")
 _CLAUDE_FIRST = _FORMAT_HEAD + """Сейчас:
 1) короткий план ВСЕЙ истории (10–15 строк: герои с именами и возрастом, место, предмет конфликта, повороты
 по порядку, финал) — по нему будут написаны следующие части;
@@ -463,6 +554,12 @@ _CLAUDE_NEXT = _FORMAT_HEAD + """Продолжи рассказ ровно с �
 Ровно так:
 {story_mark}
 <текст этой части>{package}
+"""
+# продолжение беседы: задание, исходник, план и написанное модель уже видит — шлём только указание и место стыка
+_CLAUDE_GO_ON = """Продолжаем: задание, ИСХОДНИК, план и уже написанные части — выше в этой беседе. Перечитай в исходнике
+то, что по плану идёт дальше, и пиши с опорой на него.
+Уже написанное кончается так:
+…{tail}
 """
 _CLAUDE_MIDDLE = "Историю пока не заканчивай: веди её дальше по плану и остановись на естественной паузе."
 _CLAUDE_LAST = ("Это последняя часть: доведи историю по плану до завершённого финала. После рассказа — весь "
@@ -496,30 +593,43 @@ def _split_marks(raw: str) -> tuple[str, str, str]:
 
 def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = "", cancel: CancelToken | None = None,
                    progress: ProgressCb | None = None, engine: str = "claude_code",
-                   plan_check: Callable[[str], str] | None = None, state_file: Path | None = None) -> Result:
+                   plan_check: Callable[[str], str] | None = None, state_file: Path | None = None,
+                   documentary: bool = False) -> Result:
+    """Рассказ через подписку (см. _write_parts): вся работа — одна беседа, после неё её записи убираются."""
+    talk = Talk(engine, model, cancel)
+    try:
+        return _write_parts(prompt, source, talk, words=words, progress=progress, plan_check=plan_check,
+                            state_file=state_file, how=_HOW_FACTS if documentary else _HOW_STORY)
+    finally:
+        talk.close()
+
+
+def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: ProgressCb | None,
+                 plan_check: Callable[[str], str] | None, state_file: Path | None, how: str) -> Result:
     """Claude по частям ~CLAUDE_PART_WORDS слов: план + первая часть, дальше продолжения. Объём следующей части —
     по остатку до цели (недобор/перебор выравнивают следующие части — без переписывания), последняя часть —
     повтор, только если итог вне ±10%. Пересказ вместо текста — повтор. Срыв посреди (лимит, сеть) —
     возвращаем написанное (complete=False, error): дописывает встроенная.
 
-    Неизменное (промпт, исходник/план, уже написанное) — в начале запроса, указания этой части — в конце:
-    одинаковое начало Claude берёт из кеша, лимит подписки тратится меньше."""
+    Исходник виден при написании КАЖДОЙ части: раньше его получала только первая, остальные писались по плану и
+    додумывали факты (23.12.2026). Дёшево это потому, что части — продолжение одной беседы (см. Talk)."""
+    engine, model, cancel = talk.engine, talk.model, talk.cancel
     lo, hi = word_range(words)
     target = (lo + hi) // 2
     state = _State(state_file) if state_file is not None else None
     who = SUB_ENGINES.get(engine, engine)
 
-    def part(ask: str, want: int) -> tuple[str, str, str]:
+    def part(ask: str, want: int, short: str) -> tuple[str, str, str]:
         if cancel is not None:
             cancel.check()
         if state is None:
-            return _claude_part(ask, want, model, cancel, engine)
+            return _claude_part(ask, want, talk, short)
         key = hashlib.sha256(json.dumps([ask, want, model], ensure_ascii=False).encode("utf-8")).hexdigest()
         cached = state.data.get(key)
         if isinstance(cached, list) and len(cached) == 3 and all(isinstance(s, str) for s in cached):
             log(f"{who}: часть сценария восстановлена из сохранённого ответа")
             return cached[0], cached[1], cached[2]
-        result = _claude_part(ask, want, model, cancel, engine)
+        result = _claude_part(ask, want, talk, short)
         state.data[key] = result
         try:
             state.save()
@@ -528,7 +638,7 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
         return result
 
     if target <= CLAUDE_PART_WORDS * 1.3:
-        return _claude_whole(prompt, source, lo, hi, part, progress, engine)
+        return _claude_whole(prompt, source, lo, hi, part, progress, engine, how)
     plan, written, package = "", "", ""
     n_parts = max(2, math.ceil(target / CLAUDE_PART_WORDS))
     # сколько Claude реально пишет от просимого: пишет меньше/больше — следующие части просим с поправкой
@@ -551,21 +661,23 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
         if call == 0:
             head = f"{prompt}\n\nИСХОДНИК:\n{source}"
             fmt = _CLAUDE_FIRST.format(want=ask_words, min=int(ask_words * 0.85), max=int(ask_words * 1.15),
-                                       plan_mark=PLAN_MARK, story_mark=STORY_MARK)
+                                       plan_mark=PLAN_MARK, story_mark=STORY_MARK, how=how)
+            short = fmt
         else:
-            head = f"{prompt}\n\nПЛАН ИСТОРИИ:\n{plan}\n\nУЖЕ НАПИСАНО:\n{written}"
+            head = f"{prompt}\n\nИСХОДНИК:\n{source}\n\nПЛАН ИСТОРИИ:\n{plan}\n\nУЖЕ НАПИСАНО:\n{written}"
             fmt = _CLAUDE_NEXT.format(want=ask_words, min=int(ask_words * 0.85), max=int(ask_words * 1.15), story_mark=STORY_MARK,
                                       ending=_CLAUDE_LAST if last else _CLAUDE_MIDDLE,
-                                      package=f"\n{PACKAGE_MARK}\n<пакет>" if last else "")
+                                      package=f"\n{PACKAGE_MARK}\n<пакет>" if last else "", how=how)
+            short = _CLAUDE_GO_ON.format(tail=" ".join(written.split()[-60:])) + fmt
         try:
-            part_plan, text, pkg = part(head + fmt, ask_words)
+            part_plan, text, pkg = part(head + fmt, ask_words, short)
             if last and not _within(done + count_words(text), lo, hi):
                 # финал: компенсировать уже нечем — один повтор с точным объёмом
                 fix = max(400, int((target - done) / ratio))
                 log(f"Claude: итог {done + count_words(text)} слов вне цели {lo}–{hi} — переписываю финал на ~{fix}")
                 note = (f"\n\nПРОШЛЫЙ ВАРИАНТ ЭТОЙ ЧАСТИ БЫЛ {count_words(text)} СЛОВ — нужно около {fix} "
                         f"(от {int(fix * 0.9)} до {int(fix * 1.1)}). Напиши её заново полностью.")
-                _p2, text2, pkg2 = part(head + fmt + note, fix)
+                _p2, text2, pkg2 = part(head + fmt + note, fix, short + note)
                 if abs(done + count_words(text2) - target) < abs(done + count_words(text) - target):
                     text, pkg = text2, pkg2 or pkg
         except RewriteError as exc:
@@ -582,7 +694,7 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
                         "Составь план и напиши первую часть заново: тот же жанр, те же роли героев, предмет конфликта и ВСЕ "
                         "повороты каркаса в том же порядке; меняй только имена, город, профессии, предметы и сами сцены.")
                 try:
-                    part_plan2, text2, _pkg2 = part(head + fmt + note, ask_words)
+                    part_plan2, text2, _pkg2 = part(head + fmt + note, ask_words, short + note)
                     part_plan, text = part_plan2 or part_plan, text2
                 except RewriteError as exc:
                     log(f"Переделка плана не получилась ({str(exc)[:120]}) — оставляю прежний")
@@ -599,40 +711,38 @@ def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = ""
     return Result(written, package, complete=bool(package))
 
 
-def _claude_part(ask: str, want: int, model: str, cancel: CancelToken | None,
-                 engine: str = "claude_code") -> tuple[str, str, str]:
+def _claude_part(ask: str, want: int, talk: Talk, short: str) -> tuple[str, str, str]:
     """Один ответ Claude; пересказ/план вместо текста или почти пусто — один повтор с замечанием.
     Объём здесь не правим: его выравнивают следующие части (а финал — rewrite_claude)."""
-    plan, text, pkg = _split_marks(run_sub(engine, ask, model=model, cancel=cancel))
+    plan, text, pkg = _split_marks(talk.ask(ask, short))
     if count_words(text) < want * 0.4 or looks_like_outline(text):
         why = "это пересказ/план, а нужен полноценный текст сценами" if looks_like_outline(text) else \
             f"вышло всего {count_words(text)} слов, а нужно около {want}"
         log(f"Claude: часть не подошла ({why}) — прошу переписать")
-        plan2, text2, pkg2 = _split_marks(run_sub(
-            engine, f"{ask}\n\nПРОШЛЫЙ ОТВЕТ НЕ ПОДОШЁЛ: {why}. Напиши эту часть заново полностью, около {want} слов.",
-            model=model, cancel=cancel))
+        note = f"\n\nПРОШЛЫЙ ОТВЕТ НЕ ПОДОШЁЛ: {why}. Напиши эту часть заново полностью, около {want} слов."
+        plan2, text2, pkg2 = _split_marks(talk.ask(ask + note, short + note))
         if count_words(text2) > count_words(text) and not looks_like_outline(text2):
             plan, text, pkg = plan2 or plan, text2, pkg2 or pkg
     if count_words(text) < 150 or looks_like_outline(text):
-        raise RewriteError(f"{SUB_ENGINES.get(engine, 'Claude')} вместо рассказа вернул пересказ или слишком короткий текст")
+        raise RewriteError(f"{SUB_ENGINES.get(talk.engine, 'Claude')} вместо рассказа вернул пересказ или слишком короткий текст")
     return plan, text, pkg
 
 
-def _claude_whole(prompt: str, source: str, lo: int, hi: int, part: Callable[[str, int], tuple[str, str, str]],
-                  progress: ProgressCb | None, engine: str = "claude_code") -> Result:
+def _claude_whole(prompt: str, source: str, lo: int, hi: int, part: Callable[[str, int, str], tuple[str, str, str]],
+                  progress: ProgressCb | None, engine: str = "claude_code", how: str = _HOW_STORY) -> Result:
     """Короткий рассказ (до ~3,5 тыс. слов) — одним ответом; вне ±10% цели — один повтор с точным объёмом."""
     target = (lo + hi) // 2
     if progress:
         progress(0.3, f"{SUB_ENGINES.get(engine, 'Claude')} пишет рассказ (~{target} слов)…")
     head = f"{prompt}\n\nИСХОДНИК:\n{source}"
     fmt = _CLAUDE_WHOLE.format(want=target, min=int(target * 0.85), max=int(target * 1.1), story_mark=STORY_MARK,
-                               package_mark=PACKAGE_MARK)
-    _plan, text, pkg = part(head + fmt, target)
+                               package_mark=PACKAGE_MARK, how=how)
+    _plan, text, pkg = part(head + fmt, target, fmt)
     if not _within(count_words(text), lo, hi):
         log(f"Claude: {count_words(text)} слов вне цели {lo}–{hi} — прошу переписать в нужном объёме")
         note = (f"\n\nПРОШЛЫЙ ВАРИАНТ БЫЛ {count_words(text)} СЛОВ — нужно около {target} "
                 f"(от {int(target * 0.9)} до {int(target * 1.1)}). Напиши заново полностью.")
-        _p2, text2, pkg2 = part(head + fmt + note, target)
+        _p2, text2, pkg2 = part(head + fmt + note, target, fmt + note)
         if abs(count_words(text2) - target) < abs(count_words(text) - target):
             text, pkg = text2, pkg2 or pkg
     return Result(text, pkg, complete=bool(pkg))

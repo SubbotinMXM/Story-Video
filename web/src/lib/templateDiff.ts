@@ -158,11 +158,13 @@ function defs(section: TemplateSection): Def[] {
       { key: "broll_publish_thumbs", step: "look", label: "Папка обложек", fmt: (v) => (String(v ?? "").trim() ? path(v) : "не указана — без обложки") },
       { key: "broll_publish_titles", step: "look", label: "Файл названий", fmt: path },
       { key: "broll_publish_descs", step: "look", label: "Файл описаний", fmt: path },
+      { key: "broll_publish_wish", step: "look", label: "Пожелание к обложке и названию", fmt: text },
     );
   } else {
     out.push(
       { key: "slides_publish_cover", step: "look", label: "Обложка генерируется", fmt: onOff },
       { key: "slides_publish_title_variants", step: "look", label: "Вариантов названия", fmt: num },
+      { key: "slides_publish_wish", step: "look", label: "Пожелание к обложке и названию", fmt: text },
       { key: "slides_publish_desc_cta", step: "look", label: "Призыв в описании", fmt: text },
     );
   }

@@ -9,7 +9,7 @@ type Channel = {
   id: string; title: string; url: string; subs: number; videos: number; age_days: number;
   best_title: string; best_url: string; best_views: number; ratio: number; recent_median: number;
   recent_count: number; country?: string; hit_share?: number; hit_count?: number; top_views?: number; hot_views?: number; hot_days?: number; per_week: number; avg_minutes: number; anomaly: boolean;
-  newest_median?: number; last_days?: number; trend?: number; wave?: boolean; newcomer?: boolean; active_days?: number; complete?: boolean; lang?: string;
+  newest_median?: number; last_days?: number; trend?: number; wave?: boolean; newcomer?: boolean; active_days?: number; complete?: boolean; lang?: string; soft?: boolean;
 };
 type Favorite = Channel & { saved_at: number; found_in?: string; language?: string; found_at?: number };
 type Run = {
@@ -157,7 +157,12 @@ function ChannelCard({ c, actions, note }: { c: Channel; actions: ReactNode; not
               <Badge tone="ok">новичок</Badge>
             </span>
           )}
-          {c.anomaly && <Badge tone="warn"><Flame size={12} /> аномалия</Badge>}
+          {c.soft && (
+            <span title="Канал похож по теме и языку и выкладывает сейчас, но просмотры ниже основных критериев — добавлен, чтобы список был полнее">
+              <Badge tone="warn">рост слабее</Badge>
+            </span>
+          )}
+          {c.anomaly && !c.soft && <Badge tone="warn"><Flame size={12} /> аномалия</Badge>}
           {actions}
         </span>
       </div>
@@ -421,7 +426,7 @@ export function NichesPage({ active }: { active: boolean }) {
     <div className="page">
       <PageHeader
         title="Поиск ниш"
-        subtitle="Каналы-ориентиры: небольшие каналы, ролики которых набирают десятки и сотни тысяч просмотров — в разы больше, чем у канала подписчиков. До 15 каналов — формат оцениваешь сам. Ищи по нише или по ссылке на канал, на который хочешь быть похожим."
+        subtitle="Каналы-ориентиры: небольшие каналы, ролики которых набирают десятки и сотни тысяч просмотров — в разы больше, чем у канала подписчиков. До 20 каналов — формат оцениваешь сам. Ищи по нише или по ссылке на канал, на который хочешь быть похожим."
       />
       <div className="tabs niche-views" role="tablist">
         <button type="button" role="tab" aria-selected={view === "search"} className={view === "search" ? "active" : ""} onClick={() => setView("search")}>
@@ -612,6 +617,7 @@ export function NichesPage({ active }: { active: boolean }) {
               <li>И канал «жив»: среди 5 самых свежих роликов есть залёт или их медиана от 10 тыс. и вдвое больше подписчиков, а последний ролик вышел не позже 45 дней назад. Если миллион был 20 роликов назад, а сейчас по тысяче, или канал бросили — не подходит. Кто набирает обороты (свежие ролики лучше прежних) — выше.</li>
               <li>Порядок: сначала каналы «в волне» — ведутся активно последние месяцы (3+ длинных ролика за 90 дней) и свежие ролики идут прямо сейчас. Число роликов и дата создания канала не важны: 50 роликов, из которых последние 20 залетают, — тоже в волне. Потом остальные подходящие. Внутри — у кого ролики набрали больше и ближе к сегодня, ускорение, просмотры на подписчика.</li>
               <li>Тема: нейросеть смотрит названия роликов и убирает каналы из другой ниши — остаются те же темы (другой формат и соседние подниши допустимы).</li>
+              <li>Если каналов меньше 20, программа ищет ещё по другим запросам той же темы, а потом дополняет конец списка похожими каналами с пометкой «рост слабее»: просмотры у них скромнее (медиана от 2 тыс.), но язык, тема, потолок подписчиков и свежесть роликов проверены так же.</li>
               <li>Только длинные ролики (от 5 минут), Shorts не считаются. Сложность формата не учитывается.</li>
             </ul>
           </Disclosure>

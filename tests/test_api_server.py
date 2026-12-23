@@ -225,10 +225,14 @@ class QueueApiTests(ApiTestCase):
         self.assertEqual(self.client.get("/api/jobs").json(), [])
 
     def test_clear_removes_only_done(self) -> None:
+        from server import jobs as jobs_mod
+
         with mock.patch.object(runners_mod, "write_speed_copies", return_value=[]):
             done = self._copies_job()
             self._wait(done, "done")
-        with mock.patch.object(runners_mod, "write_speed_copies", side_effect=RuntimeError("x")):
+        # автоповторы выключены: иначе «failed» держится мгновение, и под нагрузкой проверка его не застаёт
+        with mock.patch.object(runners_mod, "write_speed_copies", side_effect=RuntimeError("x")), \
+                mock.patch.object(jobs_mod, "AUTO_RETRY_MIN", ()):
             failed = self._copies_job()
             self._wait(failed, "failed")
         self.client.post("/api/jobs/clear")

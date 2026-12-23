@@ -119,6 +119,9 @@ DEFAULTS: dict[str, Any] = {
     "slides_publish_visible": True,
     "slides_publish_keep": True,
     "slides_publish_cover": True,
+    # пожелание автора своими словами: что точечно изменить при переделке обложки и названия; пусто — без него
+    "slides_publish_wish": "",
+    "broll_publish_wish": "",
     "slides_publish_title_variants": 3,  # сколько вариантов названия пишет нейросеть (выбирается лучший)  # генерировать обложку под ролик; выключено — без обложки (ставишь сам)
     "slides_publish_comment": "Подписывайтесь на канал, чтобы не пропустить новые выпуски, а также включайте "
                               "колокольчик уведомлений 🔔",

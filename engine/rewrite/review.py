@@ -21,7 +21,10 @@ HOOK_MIN_WORDS, HOOK_MAX_WORDS = 35, 75
 OPENING_WORDS = 70  # сколько слов начала показываем как «текущий хук»
 HOOK_GOOD = 8  # оценка хука, при которой начало не трогаем
 MAX_FIXES = 30
-SOURCE_WORDS = 6000  # исходник для сверки фактов (стоки) — не больше этого
+# сверка фактов стоков: исходник — ЦЕЛИКОМ (раньше первые 6000 слов — конец длинного оригинала не сверялся, 23.12.2026)
+FACTS_PART_WORDS = 4000  # рерайта за один запрос
+MAX_FACT_FIXES = 40
+MAX_FACT_SPAN = 14  # предложений в одной правке: больше — это уже переписывание, а не правка
 REVIEW_BUSY_WAIT = 3 * 60  # сервис перегружен — ждём недолго: проверка необязательна
 REVIEW_SUB_TIMEOUT = 10 * 60  # Claude/Codex на проверку (ответ — короткий список правок)
 
@@ -102,9 +105,9 @@ _CHECKS = {
 - грубая бессмыслица: оборванная мысль, фраза не по смыслу, противоречие в соседних предложениях.""",
     "slides": """- грубые фактические ошибки: не та страна, столица, эпоха или век, перепутанные даты ключевых событий,
   известный человек назван не тем, кем был (профессия, страна, роль), перепутанные люди;
-  сверяйся с ИСХОДНИКОМ, а где его нет — правь только то, в чём уверен полностью; не уверен — не трогай;
+  правь только то, в чём уверен полностью; не уверен — не трогай (с исходником текст уже сверен отдельно);
 - путаница имён и пола одного и того же человека в разных местах текста;
-- оговорки о достоверности, которых нет в ИСХОДНИКЕ («в пересказе», «официально не подтверждено», «известно со
+- оговорки о достоверности («в пересказе», «официально не подтверждено», «известно со
   слов», «не стану придумывать»), и любой намёк, что история вымышлена или сомнительна («инсценировка», «события
   воссозданы», «по мотивам», «совпадения случайны», «это лишь версия»): убери оговорку, остальное во фразе не меняй;
 - грубая бессмыслица: оборванная мысль, противоречие в соседних предложениях.""",
@@ -313,7 +316,7 @@ def review_story(
     subs: list[tuple[str, str]] | None = None,
     hook_subs: list[tuple[str, str]] | None = None,
 ) -> Review:
-    """Две проверки (решение владельца 10.12.2026):
+    """Проверки (решение владельца 10.12.2026; для стоков первой идёт сверка фактов со всем исходником):
     1) текст — встроенной нейросетью, частями по REVIEW_PART_WORDS слов, с полными размышлениями: имена, факты,
        повторы, ударения и оговорки (последние два списка находит программа и отдаёт ей);
     2) хук — отдельным коротким запросом: подписки hook_subs по порядку (Claude → Codex), не смогли — встроенная.
@@ -324,14 +327,142 @@ def review_story(
         return Review(story)
     rv = Review(story)
     text = story
+    if (has_llm or subs) and section == "slides" and source.strip():
+        text = _review_facts(text, rv, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []), source=source,
+                             cancel=cancel)
+    if (has_llm or subs) and source.strip():
+        text = _review_copied(text, rv, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []), source=source,
+                              cancel=cancel)
     if has_llm or subs:
-        text = _review_text(story, rv, section=section, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []),
+        text = _review_text(text, rv, section=section, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []),
                             source=source, cast=cast, cancel=cancel)
     text = _review_hook(text, rv, section=section, llm=llm if has_llm else None, subs=hook_chain or [],
                         source=source, cancel=cancel)
     rv.text = text.strip()
     log(rv.summary() + (f" ({'; '.join(n for n in rv.notes if n)})" if rv.notes else ""))
     return rv
+
+
+_FACTS = """Ты — редактор отдела проверки фактов. ИСХОДНИК — текст документального ролика о реальных людях и событиях, РЕРАЙТ — наш
+авторский пересказ. Предложения рерайта пронумерованы. Сверь КАЖДОЕ конкретное утверждение рерайта с исходником.
+
+Ошибка — это:
+1. ПРОТИВОРЕЧИЕ: в исходнике иначе (не виделись до смерти ↔ помирились; узнал впервые ↔ давно знал; другое число, место,
+   порядок событий, другой человек сказал или сделал).
+2. ВЫДУМКА о реальных людях: событие, встреча, звонок, реплика, свидетель, знакомый, предмет, число или поступок, которых нет
+   в исходнике и которые не являются твёрдо и широко известным фактом.
+3. Мысль, чувство или мотив героя, поданные как факт, когда исходник говорит другое или о них молчит и это меняет смысл.
+НЕ ошибка: другие слова, образы, сравнения, порядок подачи, острые формулировки, вопросы зрителю, выводы автора, объяснение
+эпохи, общеизвестные факты; исправление явной ошибки исходника или автоматической расшифровки (имена, даты, термины).
+
+Каждую ошибку исправь: дай новый текст вместо предложений с «from» по «to». Противоречие — напиши, как в исходнике.
+Выдумку замени подходящей к этому месту подробностью ИЗ ИСХОДНИКА, которой в рерайте ещё нет, или авторским объяснением
+причин и последствий, близким по длине; нечем заменить — сократи, а лишнее предложение убери (пустая строка).
+Новый текст гладко стыкуется с соседними предложениями, того же накала и стиля, числа словами. Не смягчай и НИКОГДА не пиши,
+что сведения не подтверждены, неизвестны или рассказаны с чьих-то слов. На то, что ты убрал, не должно остаться ссылок в других
+предложениях — исправь и их. Правка — не длиннее {span} предложений подряд. Ошибок нет — пустой список.
+Ответь только JSON: {{"fixes": [{{"from": 12, "to": 13, "text": "новый текст", "why": "очень коротко"}}]}}, правок не больше {maxfix},
+сначала самые грубые."""
+
+_SENTENCE = re.compile(r"[^\n]*?[.!?…]+[»\")]*(?=\s|$)|[^\n]+")
+
+
+def _review_facts(story: str, rv: Review, *, llm, subs, source: str, cancel) -> str:
+    """Стоки: рерайт против ВСЕГО исходника — противоречия и выдумки. Предложения под номерами: правка указывает номера,
+    а не цитирует (ответ короче, и цитату не исказить). Исходник — в начале запроса: второй раз сервис берёт его из кеша."""
+    system = _FACTS.format(span=MAX_FACT_SPAN, maxfix=MAX_FACT_FIXES)
+    parts, n = _parts(story, FACTS_PART_WORDS), 0
+    for i, part in enumerate(parts):
+        spans = [m.span() for m in _SENTENCE.finditer(part) if m.group().strip()]
+        listed = "\n".join(f"{k}. {part[a:b].strip()}" for k, (a, b) in enumerate(spans, 1))
+        raw = _ask(system, f"ИСХОДНИК:\n{source}\n\nРЕРАЙТ, ЧАСТЬ {i + 1} ИЗ {len(parts)}:\n{listed}", llm, subs, cancel,
+                   label="rewrite_facts")
+        if raw is None:
+            rv.notes.append("сверка фактов с исходником пропущена")
+            continue
+        parts[i], done = _apply_numbered(part, spans, _parse(raw).get("fixes") or [])
+        n += done
+    if n:
+        rv.fixed += n
+        log(f"Рерайт: сверил факты с исходником — исправлено мест: {n}")
+    return "\n\n".join(parts)
+
+
+COPY_RUN = 6  # столько слов подряд, как в исходнике, — уже списано
+COPY_SHARE = 0.5  # списана такая доля предложения — пересказываем его заново
+MAX_COPIED = 60  # предложений за один запрос; больше — следующим запросом
+
+_COPIED = """Ты — автор документальных текстов. Предложения с пометкой [СПИСАНО] почти дословно взяты из чужого текста. Перескажи КАЖДОЕ
+из них по-своему: другой строй фразы, другие слова, другой заход — чтобы ни пяти слов подряд не совпадало с прежним. Смысл,
+имена, числа, даты и отношения людей не меняй, новых фактов не добавляй, остроту не смягчай, длина близкая. Фраза живая,
+естественная для языка текста, для чтения вслух, и гладко стыкуется с соседними. Предложения без пометки даны для связи, их не меняй.
+Ответь только JSON: {"fixes": [{"from": 12, "text": "новый текст предложения"}]}"""
+
+
+def copied_sentences(sentences: list[str], source: str) -> list[int]:
+    """Номера (с 1) предложений, списанных из исходника. Считает программа, без нейросети; прямые реплики — не в счёт."""
+    def words(t: str) -> list[str]:
+        return re.findall(r"\w+", t.lower())
+
+    src = words(source)
+    grams = {tuple(src[i:i + COPY_RUN]) for i in range(len(src) - COPY_RUN + 1)}
+    out = []
+    for k, sent in enumerate(sentences, 1):
+        w = words(sent)
+        if "«" in sent or sent.lstrip().startswith(("—", "–")) or len(w) < COPY_RUN:
+            continue
+        hit = [False] * len(w)
+        for i in range(len(w) - COPY_RUN + 1):
+            if tuple(w[i:i + COPY_RUN]) in grams:
+                hit[i:i + COPY_RUN] = [True] * COPY_RUN
+        if sum(hit) >= len(w) * COPY_SHARE:
+            out.append(k)
+    return out
+
+
+def _review_copied(story: str, rv: Review, *, llm, subs, source: str, cancel) -> str:
+    """Списанные у донора предложения → пересказ своими словами. Уходят только они и соседние; списанного нет — без запроса."""
+    parts, n, found = _parts(story, FACTS_PART_WORDS), 0, 0
+    for i, part in enumerate(parts):
+        spans = [m.span() for m in _SENTENCE.finditer(part) if m.group().strip()]
+        sents = [part[a:b].strip() for a, b in spans]
+        bad, fixes = copied_sentences(sents, source), []
+        found += len(bad)
+        for at in range(0, len(bad), MAX_COPIED):
+            marked = set(bad[at:at + MAX_COPIED])
+            near = sorted({k + d for k in marked for d in (-1, 0, 1) if 1 <= k + d <= len(sents)})
+            listed = "\n".join(f"{k}. {'[СПИСАНО] ' if k in marked else ''}{sents[k - 1]}" for k in near)
+            raw = _ask(_COPIED, f"ПРЕДЛОЖЕНИЯ:\n{listed}", llm, subs, cancel, label="rewrite_copied")
+            if raw is None:
+                rv.notes.append("пересказ списанных фраз пропущен")
+                continue
+            fixes += [{"from": fx["from"], "text": fx["text"]} for fx in _parse(raw).get("fixes") or []
+                      if isinstance(fx, dict) and fx.get("from") in marked and str(fx.get("text") or "").strip()]
+        if not fixes:
+            continue
+        parts[i], done = _apply_numbered(part, spans, fixes, len(fixes))
+        n += done
+    if found:
+        rv.fixed += n
+        log(f"Рерайт: фраз, списанных у донора, — {found}, пересказано своими словами: {n}")
+    return "\n\n".join(parts)
+
+
+def _apply_numbered(text: str, spans: list[tuple[int, int]], fixes: list, limit: int = MAX_FACT_FIXES) -> tuple[str, int]:
+    """Правки по номерам предложений, с конца к началу; перекрывающиеся и слишком длинные пропускаются."""
+    good: list[tuple[int, int, str]] = []
+    for fx in fixes[:limit]:
+        try:
+            a, b, new = int(fx["from"]), int(fx.get("to") or fx["from"]), " ".join(str(fx.get("text") or "").split())
+        except (TypeError, ValueError, KeyError, AttributeError):
+            continue
+        if 1 <= a <= b <= len(spans) and b - a < MAX_FACT_SPAN and all(b < x or a > y for x, y, _ in good):
+            good.append((a, b, new))
+    for a, b, new in sorted(good, reverse=True):
+        lo, hi = spans[a - 1][0], spans[b - 1][1]
+        text = text[:lo] + (new if not new or text[lo:lo + 1] != " " else " " + new) + text[hi:]
+    text = re.sub(r"[ \t]{2,}", " ", re.sub(r"\n{3,}", "\n\n", text))
+    return text.strip(), len(good)
 
 
 def _review_text(story: str, rv: Review, *, section: str, llm, subs, source: str, cast, cancel) -> str:
@@ -343,9 +474,6 @@ def _review_text(story: str, rv: Review, *, section: str, llm, subs, source: str
     common = ""
     if cast:
         common += "ГЕРОИ ПО ПЛАНУ (имена должны совпадать везде):\n" + "\n".join(f"- {c}" for c in cast[:20]) + "\n\n"
-    if section == "slides" and source.strip():
-        src = " ".join(source.split()[:SOURCE_WORDS])
-        common += f"ИСХОДНИК (факты сверяй с ним):\n{src}\n\n"
     text = story
     parts = _parts(story)
     asked = 0

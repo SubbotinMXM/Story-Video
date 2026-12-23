@@ -1428,6 +1428,35 @@ def cover_upload(body: CoverUploadIn) -> dict[str, str]:
     return {"path": str(path)}
 
 
+def _own_page(request: Request) -> None:
+    """Микрофон включает только сама программа, а не посторонний сайт, открытый в браузере."""
+    from urllib.parse import urlparse
+
+    origin = request.headers.get("origin")
+    if origin and urlparse(origin).netloc != request.headers.get("host"):
+        raise HTTPException(403, "Запись включается только из программы")
+
+
+@app.post("/api/dictation/{action}")
+def dictation(action: str, request: Request) -> dict[str, str]:
+    """Голосовой ввод: start — запись пошла, stop — распознанный текст, cancel — запись выброшена."""
+    from engine.core import dictation as d
+
+    _own_page(request)
+    try:
+        if action == "start":
+            d.start()
+        elif action == "stop":
+            return {"text": d.stop()}
+        elif action == "cancel":
+            d.cancel()
+        else:
+            raise HTTPException(404, "Нет такого действия")
+    except d.DictationError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"text": ""}
+
+
 @app.get("/api/cover-image")
 def cover_image(path: str) -> FileResponse:
     """Картинки раздела «Обложки» и обложки выкладки — только из папки Desktop/Обложки и папок обложек роликов."""
