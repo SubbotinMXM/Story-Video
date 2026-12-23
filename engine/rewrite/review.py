@@ -315,11 +315,14 @@ def review_story(
     cancel: CancelToken | None = None,
     subs: list[tuple[str, str]] | None = None,
     hook_subs: list[tuple[str, str]] | None = None,
+    truth: str | None = None,
 ) -> Review:
     """Проверки (решение владельца 10.12.2026; для стоков первой идёт сверка фактов со всем исходником):
     1) текст — встроенной нейросетью, частями по REVIEW_PART_WORDS слов, с полными размышлениями: имена, факты,
        повторы, ударения и оговорки (последние два списка находит программа и отдаёт ей);
     2) хук — отдельным коротким запросом: подписки hook_subs по порядку (Claude → Codex), не смогли — встроенная.
+    truth — факты донора в рерайте заменены настоящими: сверяем с этими фактами («» — сверять не с чем), а не с донором, иначе
+    проверка вернула бы его выдумки. Списанное ищем всё равно у донора.
     subs — подписки для текста, только если ключа встроенной нет. Без ключа и подписок или при сбое — текст как был."""
     has_llm = bool(llm and llm[0])
     hook_chain = subs if hook_subs is None else hook_subs
@@ -327,11 +330,12 @@ def review_story(
         return Review(story)
     rv = Review(story)
     text = story
+    donor, source = source, source if truth is None else truth
     if (has_llm or subs) and section == "slides" and source.strip():
         text = _review_facts(text, rv, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []), source=source,
                              cancel=cancel)
-    if (has_llm or subs) and source.strip():
-        text = _review_copied(text, rv, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []), source=source,
+    if (has_llm or subs) and donor.strip():
+        text = _review_copied(text, rv, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []), source=donor,
                               cancel=cancel)
     if has_llm or subs:
         text = _review_text(text, rv, section=section, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []),

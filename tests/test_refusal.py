@@ -102,6 +102,21 @@ class RewriteStopsTests(unittest.TestCase):
         self.assertTrue(out.corrected)
         self.assertTrue(again.corrected, "готовый текст при повторе помнит, что факты заменены")
 
+    def test_review_does_not_bring_donor_fiction_back(self) -> None:
+        """Факты донора заменены: сверка идёт с проверенными фактами, донор в неё не попадает — только в поиск списанного."""
+        from engine.rewrite import review
+
+        donor, facts = "Ночью вскрыли сейф с бриллиантами.", "Коллекцию задержали на таможне."
+        for truth, shown in ((facts, True), ("", False)):
+            asked, copied = [], []
+            with mock.patch.object(review, "_ask", lambda system, user, *a, **kw: asked.append(user) or None), \
+                 mock.patch.object(review, "_review_copied", lambda t, rv, *, source, **kw: copied.append(source) or t):
+                review.review_story("Коллекция застряла на границе. " * 100, section="slides", llm=("k", "u", "m"), source=donor, truth=truth)
+            self.assertTrue(asked)
+            self.assertFalse([a for a in asked if "бриллиант" in a])
+            self.assertEqual(any(facts in a for a in asked), shown)
+            self.assertEqual(copied, [donor])
+
     def test_reviewer_talk_does_not_reach_the_voice(self) -> None:
         """Правки проверки тоже пишет нейросеть: её рассуждения ловит вторая проверка — уже готового текста."""
         folder = self.root / "f"

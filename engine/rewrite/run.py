@@ -186,8 +186,9 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     from engine.rewrite.review import review_story
 
     step(0.96, "Проверяю рерайт: имена, смысл, хук…")
+    corrected = bool(req.facts.strip()) or res.corrected
     rv = review_story(res.story, section=req.section, llm=req.llm, source=src.text, cast=_cast(folder), cancel=cancel,
-                      subs=_review_subs(req), hook_subs=_hook_subs(req))
+                      subs=_review_subs(req), hook_subs=_hook_subs(req), truth=req.facts.strip() if corrected else None)
     res.story = rv.text
     from engine.rewrite.review import fix_foreign
 
@@ -211,7 +212,6 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     if res.package.strip():
         package_file = package_path
         package_file.write_text(res.package.strip() + "\n", encoding="utf-8")
-    corrected = bool(req.facts.strip()) or res.corrected
     done.write_text(json.dumps({"sig": sig, "corrected": corrected}), encoding="utf-8")
     for eng in SUB_ENGINES:
         try:
