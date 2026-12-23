@@ -38,6 +38,32 @@ class WishTests(unittest.TestCase):
         self.assertEqual({x for x, _ in seen}, {"cover_title", "cover_title_pick", "cover_wish"})
         self.assertTrue(all(WISH in text for _, text in seen))
 
+    def test_replaced_facts_title_is_about_our_text(self) -> None:
+        """23.12.2026: в тексте потоп вместо обыска, нейросеть не ответила — вышло название донора про обыск."""
+        donor = "Обыск в мастерской Никаса Сафронова, нашли страшное!"
+        story = "Мастерскую Никаса Сафронова затопило ночью. " * 40
+        ours = "Никас Сафронов: мастерскую затопило, картины погибли!"
+        for first in ({"titles": []}, {"titles": [{"title": "Обыск у Сафронова: полиция вошла ночью"}]}, {"titles": [{"title": ours}]}):
+            asked = []
+
+            def ask(llm, label, system, user):
+                if label == "cover_title":
+                    asked.append(user)
+                    return first if len(asked) == 1 else {"titles": [{"title": ours}]}
+                return {"ok": True}
+
+            with mock.patch.object(cv, "_ask_text", ask):
+                title = cv.rewrite_title(("k", "u", "m"), donor, "ru", story=story, variants=1, wish=cv.BY_TEXT_WISH)
+            self.assertEqual(title, ours)
+            self.assertIn("затопило", asked[0], "нейросеть видит наш текст")
+
+    def test_replaced_facts_never_fall_back_to_donor_title(self) -> None:
+        donor, story = "Обыск в мастерской Сафронова", "Мастерскую Сафронова затопило. " * 40
+        for answer in ({}, {"titles": [{"title": "Обыск у художника Сафронова"}]}):
+            with mock.patch.object(cv, "_ask_text", lambda llm, label, system, user: answer if label == "cover_title" else {"ok": True}):
+                with self.assertRaises(cv.CoverError):
+                    cv.rewrite_title(("k", "u", "m"), donor, "ru", story=story, variants=1, wish=cv.BY_TEXT_WISH)
+
     def test_without_wish_nothing_changes(self) -> None:
         seen = []
 

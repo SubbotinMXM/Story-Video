@@ -1630,12 +1630,6 @@ def _donor_variant(cfg: dict, section: str) -> str:
     return hashlib.sha1("|".join(targets).encode()).hexdigest()[:8] if targets else ""
 
 
-# факты донора в тексте заменены настоящими — название и обложка не должны обещать того, чего в ролике нет
-BY_TEXT_WISH = ("Название и надписи на обложке — только о том, что есть в тексте нашего ролика: событие из названия оригинала, "
-                "которого в тексте нет (арест, обыск, задержание, смерть, находка), не упоминай и на картинке не изображай; возьми самый "
-                "острый настоящий поворот из текста. Подача такая же провокационная и цепляющая, герой тот же.")
-
-
 def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
     """Ролик YouTube → уникальный текст по промпту раздела; дальше — проверка текста или сразу сборка."""
     from engine.rewrite.cta import NO_CTA, section_texts, strip_cta
@@ -1766,6 +1760,8 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         if section == "slides":
             follow["media_mode"] = params.get("media_mode")
         if out.corrected:
+            from engine.publish.cover import BY_TEXT_WISH
+
             follow["wish"] = BY_TEXT_WISH
         lines = [*swaps, f"Ролик-донор: {url}",
                  f"Исходник: «{out.source.title}» — {out.source.words} слов",
