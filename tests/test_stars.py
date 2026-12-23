@@ -974,6 +974,30 @@ class AutoPeopleTests(unittest.TestCase):
             with mock.patch("engine.publish.cover.youtube_original", side_effect=AssertionError("второй раз не качаем")):
                 self.assertEqual(st._cover_hint(run, self._req(run)), hint, "обложка разобрана один раз")
 
+    def test_title_is_a_hint_even_when_the_cover_is_not_read(self) -> None:
+        """«Сын Елены Яковлевой…»: обложку нейросеть не разобрала, но название само говорит, о ком ролик."""
+        title = "Выгнали с позором! Сын Елены Яковлевой"
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "source.json").write_text(json.dumps({"url": "https://youtu.be/x"}))
+            with mock.patch("engine.publish.cover.youtube_original", lambda url: (title, b"img", "ru")), \
+                 mock.patch("engine.publish.cover._ask_image", side_effect=RuntimeError("423")):
+                self.assertIn("Елены Яковлевой", st._cover_hint(run, self._req(run)))
+            self.assertFalse((run / "cover_people.json").exists(), "сбой не запоминаем — в следующий раз спросим снова")
+
+    def test_empty_theme_context_is_asked_again(self) -> None:
+        from engine.slides import theme_plan as tp
+        from engine.slides.story_context import StoryContext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            tp.save_theme(run / tp.THEME_NAME, tp.ThemePlan(summary="x", video_queries=["a"], image_queries=["b"], context=StoryContext()))
+            full = StoryContext(subject="person", characters=["Елена Яковлева"])
+            with mock.patch.object(tp, "extract_story_context", return_value=full) as ask:
+                self.assertEqual(tp.ensure_theme_plan(run, "текст", mock.MagicMock()).context.subject, "person")
+                self.assertEqual(tp.ensure_theme_plan(run, "текст", mock.MagicMock()).context.subject, "person")
+            self.assertEqual(ask.call_count, 1, "ответ сохранён")
+
     def test_person_video_without_cast_stops_instead_of_silent_theme_mode(self) -> None:
         from engine.slides.media_pipeline import MediaError
 

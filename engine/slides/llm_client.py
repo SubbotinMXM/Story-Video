@@ -62,7 +62,7 @@ def _is_transient(exc: BaseException) -> bool:
     if "RateLimit" in name:
         return True
     status = getattr(exc, "status_code", None)
-    if status in (408, 429, 500, 502, 503, 504):
+    if status in (408, 423, 429, 500, 502, 503, 504):
         return True
     msg = str(exc).lower()
     return any(
@@ -98,7 +98,8 @@ def _retry_delay(exc: BaseException, attempt: int) -> float:
 def _overloaded(exc: BaseException) -> bool:
     """У сервиса LLM сейчас нет свободных мощностей — пройдёт само, нужно просто подождать."""
     text = str(exc).lower()
-    return (getattr(exc, "status_code", None) == 503 or "pool_empty" in text or "no upstream accounts" in text
+    # 423 Locked «Request failed» (23.12, dindindon): полминуты отказывали все модели, до и после — работали
+    return (getattr(exc, "status_code", None) in (423, 503) or "pool_empty" in text or "no upstream accounts" in text
             or "временно недоступ" in text)  # тот же 503, но пришёл внутри потока — без кода
 
 

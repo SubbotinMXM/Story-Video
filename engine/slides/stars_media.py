@@ -1013,12 +1013,13 @@ def _cover_hint(run_dir: Path, req: MediaRequest) -> str:
             return _cover_line(saved["names"], str(saved.get("title") or ""))
     except (OSError, ValueError, AttributeError):
         pass
+    title = ""
     try:
         from engine.publish.cover import _ask_image, youtube_original
 
         title, image, _lang = youtube_original(url)
         if not image:
-            return ""
+            return _cover_line([], title)
         data = _ask_image(
             (req.llm_api_key, req.llm_base_url or "", req.llm_model or ""), "stars_cover",
             "Ты опознаёшь известных людей на обложке видео. Отвечаешь только JSON.",
@@ -1030,7 +1031,7 @@ def _cover_hint(run_dir: Path, req: MediaRequest) -> str:
         return _cover_line(names, title)
     except Exception as exc:  # подсказка — не повод ронять подбор
         log(f"Люди: обложку оригинала не разобрал ({str(exc)[:120]})")
-        return ""
+        return _cover_line([], title)  # «Сын Елены Яковлевой…»: название само говорит, о ком ролик
 
 
 def _cover_line(names: list, title: str = "") -> str:

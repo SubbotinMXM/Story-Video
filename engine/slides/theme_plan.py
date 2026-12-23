@@ -155,6 +155,12 @@ def ensure_theme_plan(run_dir: Path, script_text: str, client: LLMClient) -> The
     path = run_dir / THEME_NAME
     plan = load_theme(path)
     if plan is not None:
+        if plan.context == StoryContext.from_dict(StoryContext().to_dict()):  # пустой, каким он читается с диска
+            # нейросеть тогда не ответила: о ком ролик, эпоха и место пустые — спрашиваем ещё раз, а не живём с пустым
+            ctx = extract_story_context(script_text, client, label="theme_context")
+            if ctx != StoryContext():
+                plan.context = ctx
+                save_theme(path, plan)
         return plan
     plan = build_theme_plan(script_text, client)
     save_theme(path, plan)

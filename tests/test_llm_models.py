@@ -172,6 +172,21 @@ class ClientFallbackTests(unittest.TestCase):
         self.assertEqual(seen, ["gpt-6-luna", "gpt-5.6-luna"])
         self.assertEqual(out, "gpt-5.6-luna")
 
+    def test_locked_model_goes_to_next_too(self) -> None:
+        """23.12.2026: Haiku — 503, Terra — 423 Locked. На 423 программа сдавалась, хотя следующие модели работали."""
+        seen = []
+
+        def handler(req):
+            m = __import__("json").loads(req.content)["model"]
+            seen.append(m)
+            if len(seen) <= 2:
+                return httpx.Response((503, 423)[len(seen) - 1], json={"error": {"message": "Request failed", "code": "http_423"}})
+            return self._ok(m)
+
+        out = self._client(handler).complete(label="beat_queries_0", system="s", user="u")
+        self.assertEqual(len(set(seen)), 3, "три разные модели подряд")
+        self.assertEqual(out, seen[2])
+
     def test_overloaded_model_skipped_for_15_minutes(self) -> None:
         """21.12.2026: Haiku отвечала «перегружена» на каждом кадре — 15 минут её не спрашиваем."""
         from engine.slides import llm_client as lc
