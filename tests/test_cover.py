@@ -896,6 +896,23 @@ class CoverPromptsTest(unittest.TestCase):
         self.assertIn("ИЗВЕСТНЫЕ РЕАЛЬНЫЕ ЛЮДИ", seen["system"])
         self.assertIn("МАТ НА ОБЛОЖКЕ", seen["system"])
 
+    def test_cover_never_sees_the_story(self) -> None:
+        """Решение 24.12.2026: обложка переделывается из обложки конкурента, содержимое ролика в разбор не идёт."""
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def analyze(llm, ref, language, *, context="", **kw):
+            seen.append(context)
+            raise Stop
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cv, "analyze_full", analyze), \
+             mock.patch.object(cv, "to_jpeg", lambda b, *a: b), self.assertRaises(Stop):
+            cv.make_cover(cv.CoverSettings(api_key="k"), Path(tmp), reference=b"img", language="ru", story="Мастерскую затопило.",
+                          title="Обыск у художника")
+        self.assertEqual(seen, ["Название: Обыск у художника"])
+
     def test_people_and_profanity_rules_apply_to_own_prompts(self) -> None:
         from engine.publish import cover_prompts as cp
 

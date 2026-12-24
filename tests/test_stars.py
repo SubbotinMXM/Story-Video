@@ -31,10 +31,10 @@ CAST = json.dumps({
 }, ensure_ascii=False)
 
 
-# те же герои, но не звёзды (учёные, исторические лица): для них запасной подбор по теме остаётся
+# второй — близкий первого, сам публике не известен: нет его фото — в кадре первый
 _raw = json.loads(CAST)
-_raw["stars"] = [{**s, "celebrity": False} for s in _raw["stars"]]
-NOT_STARS = json.dumps(_raw, ensure_ascii=False)
+_raw["stars"][1]["main"] = False
+WITH_RELATIVE = json.dumps(_raw, ensure_ascii=False)
 
 
 def _person_plan():
@@ -66,7 +66,6 @@ class CastTests(unittest.TestCase):
         self.assertEqual(cast.parts, [(0, ()), (2, (1,)), (5, (2,)), (8, ())], "подряд один состав — один блок; неизвестный id — общее")
         self.assertEqual(cast.stars[0].years, "1921–1997")
         self.assertEqual(cast.stars[0].works, ["Бриллиантовая рука", "Кавказская пленница"])
-        self.assertTrue(cast.people)
 
     def test_parse_old_single_star_format_and_pairs(self) -> None:
         raw = json.dumps({"stars": [{"id": 1, "name": "А Б"}, {"id": 2, "name": "В Г"}],
@@ -197,13 +196,6 @@ class SlotsTests(unittest.TestCase):
             self.assertNotEqual(a["path"], b["path"], "одинаковые кадры подряд")
         self.assertEqual(slots[-1]["end"], 60.0)
 
-    def test_star_without_photos_gets_neutral_frames_not_someone_else(self) -> None:
-        media = {1: self.media[1], 2: []}
-        neutral = [{"path": f"pool/neutral/n{k}.jpg", "kind": "image", "star": 0} for k in range(3)]
-        slots = st.build_slots([(0.0, 30.0, (2,))], media, self.stars, rng=random.Random(1), neutral=neutral)
-        self.assertTrue(slots)
-        self.assertTrue(all(x["path"].startswith("pool/neutral/") for x in slots), "чужое лицо вместо героя — нельзя")
-
     def test_one_own_video_goes_first_then_photos_of_the_hero(self) -> None:
         """Случай Янковского: своё видео нашлось одно — оно первым, дальше сразу его фото, а не стоковые клипы."""
         media = {1: [*self.media[1][:40], {"path": "pool/s01/v0.mp4", "kind": "video", "star": 1, "duration": 6.0}]}
@@ -252,6 +244,17 @@ class SlotsTests(unittest.TestCase):
         for a, b in zip(slots, slots[1:]):
             self.assertAlmostEqual(a["end"], b["start"], places=2, msg="без дыр")
             self.assertNotEqual(a["path"], b["path"])
+        self.assertEqual(slots[-1]["end"], 240.0)
+
+    def test_intro_and_outro_follow_the_story_too(self) -> None:
+        """24.12.2026: во вступлении называли одного героя, а показывали другого — 82% времени на 49 готовых роликах."""
+        sents = [(0.0, "Никулин ждал звонка."), (20.0, "А Миронов уже всё знал."), (40.0, "Никулин вышел на арену."),
+                 (120.0, "Миронова ждал театр."), (200.0, "И Миронов ушёл первым."), (220.0, "Никулин его пережил.")]
+        parts = [(0.0, 40.0, ()), (40.0, 120.0, (1,)), (120.0, 200.0, (2,)), (200.0, 240.0, ())]
+        media = {k: [it for it in v if it["kind"] != "video"] for k, v in self.media.items()}
+        slots = st.build_slots(parts, media, self.stars, rng=random.Random(1), speech=st.who_is_said(sents, self.stars))
+        who = {t: {s["star"] for s in slots if t <= s["start"] < t + 20} for t in (0, 20, 200, 220)}
+        self.assertEqual(who, {0: {"Никулин"}, 20: {"Миронов"}, 200: {"Миронов"}, 220: {"Никулин"}})
         self.assertEqual(slots[-1]["end"], 240.0)
 
     def test_same_surname_is_told_by_first_name(self) -> None:
@@ -475,7 +478,7 @@ class RobustnessTests(unittest.TestCase):
                 raise RuntimeError("Bing упал")
             return [], self.own_photos(run_dir, star)
 
-        run, res = self.stage(fake, cast=NOT_STARS)
+        run, res = self.stage(fake, cast=WITH_RELATIVE)
         self.assertIsNotNone(res, "один герой без фото — ролик всё равно собирается")
         tl = json.loads(res.timeline_file.read_text(encoding="utf-8"))
         names = {s["star"] for s in tl["slots"]}
@@ -520,7 +523,7 @@ class RobustnessTests(unittest.TestCase):
                 self.assertGreaterEqual(check_timeline(run), 10)
         with mock.patch.object(st, "MIN_PHOTOS_PER_VIDEO", 300):  # норма для этой фикстуры — 75, нашлось 60
             _run_dir, res = self.stage(lambda h, c, p, star, *, seconds, run_dir, cancel, heroes=2:
-                                       ([], self.own_photos(run_dir, star, 30)), cast=NOT_STARS)
+                                       ([], self.own_photos(run_dir, star, 30)))
             self.assertIsNotNone(res, "60 фото человека не выбрасываем ради стока")
 
     def test_fewer_than_ten_frames_is_an_error(self) -> None:
@@ -530,8 +533,7 @@ class RobustnessTests(unittest.TestCase):
 
     def test_star_search_never_asks_stocks(self) -> None:
         """Ни один поиск по стокам в ролике про звёзд — ни для начала, ни для блоков, ни вместо недостающих фото."""
-        with mock.patch("engine.slides.media_pipeline._search_source", side_effect=AssertionError("сток в ролике про звёзд")), \
-             mock.patch.object(st, "neutral_media", side_effect=AssertionError("нейтральные кадры в ролике про звёзд")):
+        with mock.patch("engine.slides.media_pipeline._search_source", side_effect=AssertionError("сток в ролике про звёзд")):
             run, _res = self.stage(lambda h, c, p, star, *, seconds, run_dir, cancel, heroes=2: ([], self.own_photos(run_dir, star)))
         self.assertEqual(guard.check(run), [])
 
@@ -574,7 +576,7 @@ class CleanVideosTests(unittest.TestCase):
 class StarGuardTests(unittest.TestCase):
     """Последний контроль: посторонний кадр не проходит в ролик про звёзд, каким бы путём ни попал."""
 
-    CAST = {"v": guard.CAST_VERSION, "stars": [{"id": 1, "name": "Олег Янковский", "celebrity": True}]}
+    CAST = {"v": guard.CAST_VERSION, "stars": [{"id": 1, "name": "Олег Янковский", "main": True}]}
     GOOD = {"path": "pool/s01/photo_00_google.jpg", "provider": "google", "star": "Олег Янковский", "query": "Олег Янковский"}
     # что реально стояло в ролике 21.12 с 6-й по 48-ю секунду
     YANKOVSKY = [("41298", "documentary"), ("17445", "archive footage"), ("1112", "interview"), ("7242", "Soviet actor photo Saratov 1960s"),
@@ -596,7 +598,7 @@ class StarGuardTests(unittest.TestCase):
     def test_not_a_star_video_is_not_touched(self) -> None:
         stock = {"images": [{"path": "pool/a.jpg", "provider": "pexels"}]}
         self.assertEqual(guard.bad_frames(stock, {}), [])
-        self.assertEqual(guard.bad_frames(stock, {"stars": [{"name": "Инженер", "celebrity": False}]}), [])
+        self.assertEqual(guard.bad_frames(stock, {"stars": []}), [], "ролик не о людях")
 
     def test_stage_refuses_alien_frames_from_any_mode(self) -> None:
         from engine.slides import media_pipeline as mp
@@ -629,7 +631,7 @@ class StarGuardTests(unittest.TestCase):
 
 class LendStarTests(unittest.TestCase):
     def test_relative_without_photos_shows_the_star_but_stars_never_mix(self) -> None:
-        a, b, granny = st.Star(1, "А", "A", "А"), st.Star(2, "Б", "B", "Б"), st.Star(3, "Бабушка", "G", "Б", celebrity=False)
+        a, b, granny = st.Star(1, "А", "A", "А"), st.Star(2, "Б", "B", "Б"), st.Star(3, "Бабушка", "G", "Б", main=False)
         shots = [{"path": f"p{k}", "kind": "image"} for k in range(20)]
         times = [(0.0, 60.0, (1,)), (60.0, 90.0, (2,)), (90.0, 120.0, (3,))]
         got = st._lend_star(times, {1: shots, 2: [], 3: []}, [a, b, granny], {1: 60, 2: 30, 3: 30})
@@ -721,7 +723,7 @@ class AutoPeopleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run = _run(tmp)
             script = run / st.SCRIPT_NAME
-            script.write_text(script.read_text(encoding="utf-8") + " Певица вышла на сцену." * 8, encoding="utf-8")
+            script.write_text(script.read_text(encoding="utf-8") + " Лариса Долина вышла на сцену." * 8, encoding="utf-8")
             llm = mock.MagicMock()
             llm.complete.return_value = CAST
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
@@ -732,18 +734,16 @@ class AutoPeopleTests(unittest.TestCase):
                  mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError):
                 st.collect_people_timeline(self._req(run))
 
-    def test_little_known_actress_is_a_star_whatever_the_model_says(self) -> None:
-        """celebrity=false у малоизвестной актрисы открывал бы дорогу стоку; у мужа-инженера пометке верим."""
-        for who, star in (("российская актриса театра", True), ("советская фигуристка", True),
-                          ("муж актрисы, инженер", False), ("советский инженер", False)):
-            raw = json.dumps({"stars": [{"id": 1, "name": "Кто-то", "who": who, "celebrity": False}],
-                              "parts": [{"i": 0, "stars": [1]}]}, ensure_ascii=False)
-            self.assertEqual(st._parse_cast(raw, 3).strict, star, who)
+    def test_profession_and_fame_do_not_matter(self) -> None:
+        """Решение 24.12.2026: художник, гонщик, инженер — реальный назван, в кадре он. Выдуманному персонажу фото не ищут."""
+        def cast(**kw):
+            return st._parse_cast(json.dumps({"people": False, "stars": [{"id": 1, "name": "Кто-то", **kw}],
+                                              "parts": [{"i": 0, "stars": [1]}]}, ensure_ascii=False), 3)
 
-    def test_car_models_are_not_artists(self) -> None:
-        self.assertFalse(st._star_words("Новая модель вышла. Ведущая ось. " * 20))
-        self.assertTrue(st._star_words("Актриса играла в театре. " * 8))
-
+        for who in ("художник-портретист", "гонщик", "советский инженер", "генерал", "муж актрисы", "коллекционер", ""):
+            self.assertEqual([s.name for s in cast(who=who).stars], ["Кто-то"], who)
+        self.assertTrue(cast(main=False).stars[0].main, "один на весь ролик — главный, как бы его ни пометили")
+        self.assertEqual(cast(real=False).stars, [], "герой художественного рассказа")
     def test_thing_and_creator_goes_by_theme(self) -> None:
         """Изобретение + изобретатель: блоков по героям нет, люди идут в общем подборе по теме."""
         from engine.slides.story_context import StoryContext
@@ -755,16 +755,16 @@ class AutoPeopleTests(unittest.TestCase):
                                           "key_people": [{"name": "Hans Camenzind"}]})
             plan = ThemePlan(summary="555", context=ctx)
             llm = mock.MagicMock()
-            llm.complete.return_value = NOT_STARS
+            llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
-            self.assertEqual(llm.complete.call_count, 1)
+            self.assertEqual(llm.complete.call_count, 1, "«ролик не о людях» — ответ, вторую модель не спрашиваем")
 
     def test_star_scandal_marked_as_event_is_still_a_star_video(self) -> None:
         """«Выгнали из театра Бабкину», «Большой театр», «Ласковый май»: LLM метила их «вещь» или «событие»,
-        и ролик уходил на стоки. Звезда в разметке есть — никакого подбора по теме, даже при people=false."""
+        и ролик уходил на стоки. Человек в названии — никакого подбора по теме, даже при people=false."""
         from engine.slides.story_context import StoryContext
         from engine.slides.theme_plan import ThemePlan
 
@@ -772,6 +772,9 @@ class AutoPeopleTests(unittest.TestCase):
         for subject, focus in (("other", "mixed"), ("history", "mixed"), ("other", "topic")):
             with self.subTest(subject=subject, focus=focus), tempfile.TemporaryDirectory() as tmp:
                 run = _run(tmp)
+                (run / "source.json").write_text('{"url": "https://youtu.be/x"}')
+                (run / "cover_people.json").write_text(json.dumps({"names": [], "title": "Никулина выгнали из театра"},
+                                                                  ensure_ascii=False), encoding="utf-8")
                 ctx = StoryContext.from_dict({"subject": subject, "focus": focus, "characters": ["Никулин", "Миронов"],
                                               "key_people": [{"name": "Никулин"}]})
                 llm = mock.MagicMock()
@@ -784,8 +787,40 @@ class AutoPeopleTests(unittest.TestCase):
                      mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError):
                     st.collect_people_timeline(self._req(run))
 
-    def test_star_on_the_cover_needs_second_opinion(self) -> None:
-        """«Толпа окружила Эрнста»: в тексте он назван один раз, а на обложке — он. Одного «героев нет» мало."""
+    def test_chip_with_known_inventor_is_about_the_chip(self) -> None:
+        """24.12.2026, проверка на настоящем ролике о NE555: изобретатель назван, но зритель пришёл смотреть на микросхему."""
+        from engine.slides.story_context import StoryContext
+        from engine.slides.theme_plan import ThemePlan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _run(tmp)
+            ctx = StoryContext.from_dict({"subject": "history", "focus": "topic", "characters": ["Hans Camenzind"]})
+            llm = mock.MagicMock()
+            llm.complete.return_value = json.dumps({**json.loads(CAST), "people": False}, ensure_ascii=False)
+            with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
+                 mock.patch.object(st, "ensure_theme_plan", lambda *a: ThemePlan(summary="", context=ctx)), \
+                 mock.patch.object(st, "probe_duration", lambda p: 300.0):
+                self.assertIsNone(st.collect_people_timeline(self._req(run)))
+
+    def test_war_story_with_named_pilots_is_not_asked_twice(self) -> None:
+        """24.12.2026, настоящий ролик о торпеде «Кайтэн»: «это о событии» — ответ; вторая модель его портила."""
+        from engine.slides.story_context import StoryContext
+        from engine.slides.theme_plan import ThemePlan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = _run(tmp)
+            ctx = StoryContext.from_dict({"subject": "history", "focus": "mixed", "characters": ["Yutaka Yokota"],
+                                          "key_people": [{"name": "Yutaka Yokota", "who": "Kaiten pilot"}]})
+            llm = mock.MagicMock()
+            llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
+            with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
+                 mock.patch.object(st, "ensure_theme_plan", lambda *a: ThemePlan(summary="", context=ctx)), \
+                 mock.patch.object(st, "probe_duration", lambda p: 300.0):
+                self.assertIsNone(st.collect_people_timeline(self._req(run)))
+            self.assertEqual(llm.complete.call_count, 1)
+
+    def test_star_on_the_cover_outweighs_not_about_people(self) -> None:
+        """«Толпа окружила Эрнста»: в тексте он назван один раз, а на обложке — он. Ответ «не о людях» ничего не меняет."""
         from engine.slides.story_context import StoryContext
         from engine.slides.theme_plan import ThemePlan
 
@@ -795,14 +830,17 @@ class AutoPeopleTests(unittest.TestCase):
             (run / "cover_people.json").write_text(json.dumps({"names": ["Константин Эрнст"], "title": "Толпа окружила Эрнста"}, ensure_ascii=False), encoding="utf-8")
             plan = ThemePlan(summary="Митинг", context=StoryContext(subject="other", characters=["Konstantin Ernst"]))
             llm = mock.MagicMock()
-            llm.complete.side_effect = ['{"people": false, "stars": [], "parts": []}', CAST]
+            llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
+            script = (run / "script.txt").read_text(encoding="utf-8")
+            (run / "script.txt").write_text(script + " Из ворот вышел Константин Эрнст.", encoding="utf-8")
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
                  mock.patch.object(st, "collect_star", lambda *a, **kw: ([], [])), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0), \
                  mock.patch("engine.slides.judge.make_judge", lambda *a: None), \
-                 mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError):
+                 mock.patch.object(st, "_build_clients", lambda keys: {}), self.assertRaises(MediaError) as err:
                 st.collect_people_timeline(self._req(run))
+            self.assertIn("Ролик про звёзд", str(err.exception), "герой — Эрнст; фото нет — ошибка, а не стоки")
             self.assertIn("Толпа окружила Эрнста", llm.complete.call_args.kwargs["user"])
 
     def test_star_without_photos_never_falls_back_to_theme(self) -> None:
@@ -840,43 +878,21 @@ class AutoPeopleTests(unittest.TestCase):
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
-                st.collect_people_timeline(self._req(run))
-            self.assertEqual(llm.complete.call_count, 2, "ответ «героев нет» подтвердила вторая модель")
+                with self.assertRaises(MediaError):  # невнятный ответ — не повод ставить стоки
+                    st.collect_people_timeline(self._req(run))
+            self.assertGreater(llm.complete.call_count, 1, "невнятный ответ — спрашиваем следующую модель")
 
     def test_no_heroes_answer_is_cached(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run = _run(tmp)
             llm = mock.MagicMock()
-            llm.complete.return_value = '{"stars": [], "parts": []}'
+            llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: PERSON_PLAN), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
-            self.assertEqual(llm.complete.call_count, 2, "«героев нет» в ролике о человеке подтвердила вторая модель, потом — из stars.json")
-
-    def test_no_photos_falls_back_to_mode(self) -> None:
-        from engine.slides import media_pipeline as mp
-
-        with tempfile.TemporaryDirectory() as tmp:
-            run = _run(tmp)
-            llm = mock.MagicMock()
-            llm.complete.return_value = NOT_STARS
-            seen = {}
-
-            def theme(req, **kw):
-                seen["people"] = req.people
-                return "theme"
-
-            with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
-                 mock.patch.object(st, "ensure_theme_plan", lambda *a: PERSON_PLAN), \
-                 mock.patch.object(st, "collect_star", lambda *a, **kw: ([], [])), \
-                 mock.patch.object(st, "probe_duration", lambda p: 300.0), \
-                 mock.patch("engine.slides.judge.make_judge", lambda *a: None), \
-                 mock.patch.object(st, "_build_clients", lambda keys: {}), \
-                 mock.patch("engine.slides.theme_media.collect_theme_pool", theme):
-                self.assertEqual(mp.run_media_stage(self._req(run)), "theme")
-            self.assertFalse(seen["people"], "те же поиски героя второй раз не повторяем")
+            self.assertEqual(llm.complete.call_count, 1, "второй раз ответ берётся из stars.json")
 
     def test_strict_mode_also_by_heroes(self) -> None:
         from dataclasses import replace
@@ -899,58 +915,44 @@ class AutoPeopleTests(unittest.TestCase):
             run = _run(tmp)
             plan = ThemePlan(summary="Съёмки", context=StoryContext(subject="history", characters=["Боярский", "Смехов", "Дуров"]))
             llm = mock.MagicMock()
-            llm.complete.return_value = json.dumps({"people": False, "stars": [{"id": 1, "name": "Кто-то", "celebrity": False}],
-                                                    "parts": [{"i": 0, "stars": [1]}]}, ensure_ascii=False)
+            llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
                  mock.patch.object(st, "probe_duration", lambda p: 300.0):
                 self.assertIsNone(st.collect_people_timeline(self._req(run)))
             self.assertEqual(llm.complete.call_count, 1)
 
-    def test_hero_by_title_cover_or_text_whatever_the_profession(self) -> None:
-        """23.12.2026: Никас Сафронов — «художник-портретист», пометка «не звезда» — ролик ушёл в виды города.
-        О ком ролик, говорят название, обложка или сам текст — хватает любого признака."""
-        title = st._cover_line([], "Обыск в мастерской Никаса Сафронова, нашли страшное!")
-        cover = st._cover_line(["Никас Сафронов"], "Нашли страшное!")
-        text = "В мастерской Сафронова тихо. Сафронов молчит. К Сафронову пришли. О Сафронове говорят. Сафронов вышел. Фраза."
-
-        def cast(who, hint="", script="Фраза.", name="Никас Сафронов", latin="Nikas Safronov"):
-            c = st.Cast([st.Star(1, name, latin, name, who=who, celebrity=False)], [(0, (1,))], people=False)
-            st.trust_signs(c, hint, script, 6)
-            return c.strict
-
-        self.assertTrue(st._is_artist("российский художник-портретист"))
-        who = "российский коллекционер"  # профессии нет ни в одном списке
-        self.assertTrue(cast(who, title), "только в названии")
-        self.assertTrue(cast(who, cover), "только на обложке")
-        self.assertTrue(cast(who, script=text), "только в тексте")
-        self.assertFalse(cast(who), "нигде не назван")
-        self.assertFalse(cast(who, title, text, "Иван Петров", "Ivan Petrov"), "ролик не о нём")
-        self.assertFalse(cast("инженер-конструктор", title, text), "ролик о технике: нужны и другие кадры")
-
+    def test_name_is_found_in_any_case_and_alphabet(self) -> None:
+        self.assertEqual(st._said("Никас Сафронов", "У Сафронова тихо. Пришли к Сафронову."), 2)
+        self.assertEqual(st._said("Никас Сафронов", "Nikas Safronov abrió la puerta. Safronov calló."), 2)
+        self.assertEqual(st._said("Nadia Comăneci", "Надя вышла. Comaneci won."), 1)
+        self.assertEqual(st._said("Antonio Banderas", "La historia de Banderas"), 1)
+        self.assertEqual(st._said("Иван Петров", "Петербург. Петрушка."), 0)
+        self.assertTrue(st._full_name_in("¿Qué pasó con Antonio Banderas? La verdad", "Antonio Banderas salió. Y Antonio Banderas volvió."))
+        self.assertTrue(st._full_name_in("ОБЫСК У НИКАСА САФРОНОВА", "Никас Сафронов ждал. К Никасу Сафронову пришли."))
+        self.assertFalse(st._full_name_in("Северная Корея изнутри", "В Корее тихо. Север страны."))
     def _lost(self, run, script, **kw):
-        kw = {"subject": "other", "people": [], "known": [], "thing": False, **kw}
-        return st.lost_person(run, script, **kw)
+        return [s.name for s in st.named_heroes(run, script, **{"subject": "other", "people": [], **kw})]
 
-    def test_person_never_leaves_for_stock_silently(self) -> None:
-        """Последний рубеж без нейросети: ролик о человеке, а подбор уходит «по теме» — стоп."""
+    def test_named_person_never_leaves_for_stock(self) -> None:
+        """Разметка промолчала, а человек прямо назван — в кадре он. Любого признака хватает; профессия не спрашивается."""
+        def cover(names, title):
+            (run / "cover_people.json").write_text(json.dumps({"names": names, "title": title}, ensure_ascii=False), encoding="utf-8")
+
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
-            (run / "cover_people.json").write_text(json.dumps(
-                {"names": ["Никас Сафронов"], "title": "Обыск в мастерской Никаса Сафронова"}, ensure_ascii=False), encoding="utf-8")
-            self.assertEqual(self._lost(run, "Квартиры. Художник Сафронов вызвал врачей."), "Никас Сафронов")
-            self.assertEqual(self._lost(run, "Рассказ о квартирах."), "", "в тексте его нет")
-            (run / "cover_people.json").write_text(json.dumps({"names": ["Хайнц Мюллер"], "title": "Как устроен бункер Мюллера"},
-                                                              ensure_ascii=False), encoding="utf-8")
-            engineer = [st.Star(1, "Хайнц Мюллер", "Heinz Muller", "", who="немецкий инженер")]
-            self.assertEqual(self._lost(run, "Бункер строил Мюллер.", known=engineer), "", "ролик о постройке — можно по теме")
+            cover(["Никас Сафронов"], "Обыск в мастерской Никаса Сафронова")
+            self.assertEqual(self._lost(run, "Квартиры. Художник Сафронов вызвал врачей."), ["Никас Сафронов"])
+            self.assertEqual(self._lost(run, "Рассказ о квартирах."), [], "в тексте его нет")
+            self.assertEqual(self._lost(run, "Дом Сафронова.", subject="place"), [], "ролик о месте")
+            cover(["Никас Сафронов", "Максим Галкин"], "Нашли страшное!")
+            self.assertEqual(self._lost(run, "Сафронов молчал. " * 5 + "Галкин ушёл. " * 5), ["Никас Сафронов", "Максим Галкин"], "только на обложке")
+            self.assertEqual(self._lost(run, "Сафронов молчал."), ["Никас Сафронов"], "он на обложке и назван в тексте")
             (run / "cover_people.json").unlink()
-            self.assertTrue(self._lost(run, "Фраза.", subject="person", people=["Anna Dymna, Polish actress and charity founder"]))
-            self.assertEqual(self._lost(run, "Фраза.", subject="place", people=[]), "", "страны, машины, техника — как раньше")
-
-    def test_safronov_run_does_not_go_to_theme(self) -> None:
-        """Весь путь 23.12.2026: тема «другое», нейросеть — «людей нет». Раньше — подбор «по теме», теперь — стоп."""
-        from engine.slides.media_pipeline import MediaError
+            self.assertEqual(self._lost(run, "Dymna milczała. " * 5, subject="person", people=["Anna Dymna, Polish actress", "neighbours"]), ["Anna Dymna"])
+            self.assertEqual(self._lost(run, "Фраза."), [])
+    def test_safronov_run_gets_his_photos(self) -> None:
+        """Весь путь 23.12.2026: тема «другое», обе нейросети — «людей нет». Был подбор «по теме», теперь ищутся фото Сафронова."""
         from engine.slides.story_context import StoryContext
         from engine.slides.theme_plan import ThemePlan
 
@@ -963,14 +965,15 @@ class AutoPeopleTests(unittest.TestCase):
             plan = ThemePlan(summary="Квартиры", context=StoryContext(subject="other", characters=["Nikas Safronov", "relatives"]))
             llm = mock.MagicMock()
             llm.complete.return_value = '{"people": false, "stars": [], "parts": []}'
+            asked = []
             with mock.patch("engine.slides.llm_client.LLMClient", return_value=llm), \
                  mock.patch.object(st, "ensure_theme_plan", lambda *a: plan), \
-                 mock.patch.object(st, "probe_duration", lambda p: 300.0):
-                with self.assertRaises(MediaError) as err:
-                    st.collect_people_timeline(self._req(run))
-            self.assertIn("Никас Сафронов", str(err.exception))
-            self.assertFalse((run / "stars.json").exists(), "повтор размечает заново")
-
+                 mock.patch.object(st, "collect_star", lambda h, c, p, star, **kw: asked.append(star.name) or ([], [])), \
+                 mock.patch("engine.slides.judge.make_judge", lambda *a: None), \
+                 mock.patch.object(st, "_build_clients", lambda keys: {}), \
+                 mock.patch.object(st, "probe_duration", lambda p: 300.0), self.assertRaises(MediaError):
+                st.collect_people_timeline(self._req(run))
+            self.assertEqual(asked, ["Никас Сафронов"])
     def test_one_name_is_enough_to_ask(self) -> None:
         from engine.slides.story_context import StoryContext
         from engine.slides.theme_plan import ThemePlan

@@ -316,6 +316,7 @@ def review_story(
     subs: list[tuple[str, str]] | None = None,
     hook_subs: list[tuple[str, str]] | None = None,
     truth: str | None = None,
+    title: str = "",
 ) -> Review:
     """Проверки (решение владельца 10.12.2026; для стоков первой идёт сверка фактов со всем исходником):
     1) текст — встроенной нейросетью, частями по REVIEW_PART_WORDS слов, с полными размышлениями: имена, факты,
@@ -341,7 +342,7 @@ def review_story(
         text = _review_text(text, rv, section=section, llm=llm if has_llm else None, subs=[] if has_llm else (subs or []),
                             source=source, cast=cast, cancel=cancel)
     text = _review_hook(text, rv, section=section, llm=llm if has_llm else None, subs=hook_chain or [],
-                        source=source, cancel=cancel)
+                        source=source, cancel=cancel, title=title)
     rv.text = text.strip()
     log(rv.summary() + (f" ({'; '.join(n for n in rv.notes if n)})" if rv.notes else ""))
     return rv
@@ -413,7 +414,7 @@ def copied_sentences(sentences: list[str], source: str) -> list[int]:
     out = []
     for k, sent in enumerate(sentences, 1):
         w = words(sent)
-        if "«" in sent or sent.lstrip().startswith(("—", "–")) or len(w) < COPY_RUN:
+        if re.search(r'[«„“"]', sent) or sent.lstrip().startswith(("—", "–")) or len(w) < COPY_RUN:  # реплика на любом языке
             continue
         hit = [False] * len(w)
         for i in range(len(w) - COPY_RUN + 1):
@@ -512,7 +513,7 @@ def _review_text(story: str, rv: Review, *, section: str, llm, subs, source: str
     return text
 
 
-def _review_hook(text: str, rv: Review, *, section: str, llm, subs, source: str, cancel) -> str:
+def _review_hook(text: str, rv: Review, *, section: str, llm, subs, source: str, cancel, title: str = "") -> str:
     """Начало против начала донора: оценка и, если слабее нужного, новое начало."""
     if not llm and not subs:
         return text
@@ -521,7 +522,10 @@ def _review_hook(text: str, rv: Review, *, section: str, llm, subs, source: str,
     style = _HOOK_STYLE.get(section, _HOOK_STYLE["broll"]).format(hmin=hmin, hmax=hmax, good=good)
     system = _HOOK_ONLY.format(hook_style=style, good=good, hmin=hmin, hmax=hmax)
     nxt = rest.split("\n\n")[0] if rest else ""
-    user = ""
+    user = f"НАЗВАНИЕ ИСХОДНИКА: «{title}»\n\n" if title.strip() else ""
+    if section == "slides" and not re.search(r"[?¿？؟]", head):  # считает программа: нейросеть это место пропускает
+        user += ("В НАЧАЛЕ РЕРАЙТА НЕТ НИ ОДНОГО ВОПРОСА ЗРИТЕЛЮ — оценка не выше 7: в новом начале задай два-три интригующих "
+                 "вопроса, ответы на которые есть в этой истории.\n\n")
     if source.strip():
         user += f"НАЧАЛО ИСХОДНИКА:\n{' '.join(source.split()[:HOOK_SOURCE_WORDS])}\n\n"
     user += f"НАЧАЛО (текущий хук рерайта):\n{head}\n\nАБЗАЦ ПОСЛЕ НАЧАЛА:\n{nxt}"

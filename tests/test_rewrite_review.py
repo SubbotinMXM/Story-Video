@@ -263,6 +263,19 @@ class ReviewOrderTests(unittest.TestCase):
         self.assertEqual(builtin, ["rewrite_facts", "rewrite_review"])
         self.assertEqual(out.hook_score, 9)
 
+    def test_hook_must_ask_the_viewer_and_keep_the_title_promise(self) -> None:
+        """Стоки: нет ни одного вопроса в начале — программа говорит об этом проверке хука; название донора она тоже видит."""
+        from engine.rewrite import review as rv_mod
+
+        plain = "Артист вышел из театра и больше туда не вернулся. " * 40
+        for section, story, asked in (("slides", plain, True), ("slides", "Кто его предал? " + plain, False), ("broll", plain, False)):
+            seen = []
+            with mock.patch.object(rv_mod, "_ask", lambda system, user, *a, **kw: seen.append((kw.get("label"), user)) or "{}"):
+                rv_mod.review_story(story, section=section, llm=("k", "u", "m"), source="Донор. " * 50, title="Кто предал артиста")
+            hook = next(u for label, u in seen if label == "rewrite_hook")
+            self.assertEqual("НИ ОДНОГО ВОПРОСА" in hook, asked)
+            self.assertIn("НАЗВАНИЕ ИСХОДНИКА: «Кто предал артиста»", hook)
+
     def test_text_check_fixes_opening_and_hook_keeps_rewrite_names(self) -> None:
         """Проверка текста правит ошибки и в первых абзацах; хук берёт из донора силу, а не имена (у «Рассказов»
         имена другие); список оговорок — только стокам: «слухи» в рассказе — сюжет."""

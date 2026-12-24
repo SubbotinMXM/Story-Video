@@ -15,7 +15,7 @@ from pathlib import Path
 from engine.slides.paths import TIMELINE_NAME
 
 STARS_NAME = "stars.json"
-CAST_VERSION = 4  # формат разметки; старые stars.json пересчитываются (4 — герой из названия ролика всегда звезда)
+CAST_VERSION = 5  # формат разметки; старые stars.json пересчитываются (5 — назван человек — в кадре он, профессия не важна)
 STOCK_PROVIDERS = frozenset({"pexels", "pixabay", "unsplash"})
 _HERO_DIR = re.compile(r"^pool/s\d+\w*/")
 
@@ -29,8 +29,8 @@ def _read(path: Path) -> dict:
 
 
 def is_star_video(cast: dict) -> bool:
-    """В разметке ролика есть хотя бы одна звезда. Пометки нет — считаем звездой (строже)."""
-    return any(isinstance(s, dict) and s.get("celebrity", True) for s in cast.get("stars") or [])
+    """В разметке ролика есть герой — человек, о котором ролик."""
+    return bool(cast.get("stars"))
 
 
 def _frames(raw: dict) -> list[dict]:

@@ -11,7 +11,7 @@
    проверка по лицу: на кадре именно он. Коллажи, водяные знаки и крупный текст отсекает зрячая LLM.
 4. В блоке героя — только его кадры, без повторов во всём ролике (повтор — только если материала
    не хватило, и тогда медленнее смена кадров, а не те же снимки подряд). Видео расставлены ровно.
-5. Стоковых и AI-кадров в роликах про звёзд НЕТ ни при каких условиях (celebrity в разметке, people_guard):
+5. Стоковых и AI-кадров в роликах про звёзд НЕТ ни при каких условиях (назван человек — в кадре он, people_guard):
    начало — видео с самим героем, если они нашлись, нет — сразу его лучшие фото. Не хватило фото — добор, потом
    остановка с понятной причиной, а не подбор «по теме».
 """
@@ -23,6 +23,7 @@ import math
 import random
 import re
 import shutil
+import unicodedata
 from concurrent.futures import as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -69,8 +70,8 @@ Part = tuple[int, tuple[int, ...]]  # (номер фразы, где блок н
 Span = tuple[float, float, tuple[int, ...]]  # (начало, конец, id героев)
 
 _SYSTEM = """\
-Ты редактор документальных роликов о знаменитостях. По тексту ролика с пронумерованными фразами
-определяешь, кто его герои, и делишь ролик на блоки по героям. Отвечаешь только JSON."""
+Ты редактор документальных роликов. По тексту ролика с пронумерованными фразами
+определяешь, о ком он, и делишь ролик на блоки по героям. Отвечаешь только JSON."""
 
 
 def min_block_sec(duration: float) -> float:
@@ -82,20 +83,19 @@ def _prompt(sents: list[tuple[float, str]], *, duration: float, hint: str = "") 
     lines = [f"[{i}] {_clock(t)} {s[:170]}" for i, (t, s) in enumerate(sents)]
     min_sec = round(min_block_sec(duration))
     return (
-        "Ролик о знаменитостях (актёры, певцы, политики, спортсмены…). Надо понять, кто его главные герои, "
-        "и разделить ролик на БЛОКИ — по одному на героя. К каждому блоку потом подбираются фото ТОЛЬКО его героя, "
-        "а названия блоков станут главами в описании видео.\n\n"
-        "1. Герои — люди, которым посвящены отдельные большие куски рассказа (не те, кого упомянули мимоходом). "
-        "Ролик про одного человека — один герой. Если ролик не о людях как личностях (их жизнь, карьера, отношения, "
-        "скандалы), а о событии, войне, стране, открытии, природе — people=false и пустой список stars.\n"
-        "   Скандал, суд, увольнение, закулисье, концерт или театр, где главные действующие лица — известные артисты, "
-        "ведущие, продюсеры, — это ролик О ЛЮДЯХ: people=true, назови этих известных людей героями.\n"
-        "   СОБЫТИЕ ВОКРУГ ИЗВЕСТНОГО ЧЕЛОВЕКА — тоже ролик о нём, даже если в тексте больше говорят о безымянных "
-        "участниках, а его самого называют пару раз: «Толпа окружила Эрнста» — герой Эрнст; митинг, утечка, драка у дома "
-        "звезды — герой эта звезда. Герои тогда — известные люди из названия, с обложки и те, из-за кого всё происходит "
-        "(1–4 человека), и блоки целиком делятся между ними: безымянных людей, зевак и сотрудников героями не делай. "
-        "people=false — только когда ролик вообще не держится на известных людях: страна, город, природа, техника, "
-        "марка машин, война, быт. Знаменитость, упомянутая там для примера, героем не становится.\n"
+        "Реши, о ком или о чём ролик, и если о людях — раздели его на БЛОКИ, по одному на героя. К каждому блоку подбираются "
+        "фото ТОЛЬКО его героя, а названия блоков станут главами в описании видео.\n\n"
+        "1. Что зритель должен видеть на экране весь ролик? Решает то, что обещает название (названия нет — первые фразы): "
+        "историю людей или показ того, как что-то устроено и как это было.\n"
+        "   • ЛЮДЕЙ (people=true): ролик рассказывает, что было с конкретными реальными людьми, — жизнь, карьера, отношения, "
+        "скандал, суд, болезнь, увольнение, событие вокруг известного человека. Профессия не важна. Герои — эти названные по "
+        "имени люди, даже если в тексте больше говорят о безымянных участниках, а самого человека называют пару раз: «Толпа "
+        "окружила Эрнста» — герой Эрнст, драка у дома певицы — герой певица. Зевак, сотрудников и упомянутых мимоходом "
+        "героями не делай.\n"
+        "   • ВЕЩЬ, МЕСТО ИЛИ СОБЫТИЕ (people=false, stars пустой): техника, изобретение, машина, оружие, бой, жизнь и служба "
+        "на войне, страна, город, природа. «Каково было управлять торпедой», «Как солдаты жили в бункере», «Что стало с "
+        "экипажами самолётов» — сюда, даже если весь рассказ идёт через судьбы названных по имени лётчиков, солдат или "
+        "инженеров: зритель пришёл смотреть на самолёты, бункер и войну, а не на их портреты.\n"
         "2. Блок — НЕПРЕРЫВНЫЙ кусок текста, где рассказ именно про этого героя. Всё, что в нём сказано про других людей, "
         "остаётся внутри блока (они — фон, их фото не нужны). Если кусок целиком про отношения двух-трёх людей "
         "(дуэт, вражда, дружба, общая работа) и разделить по героям нельзя — это один блок со списком их id.\n"
@@ -120,16 +120,17 @@ def _prompt(sents: list[tuple[float, str]], *, duration: float, hint: str = "") 
         "- works — до 5 фильмов, ролей, песен, спектаклей или событий, которые в ролике связаны именно с ним "
         "(по ним ищутся кадры из фильмов и со съёмок; названия как их знают зрители: «Д'Артаньян и три мушкетёра»). "
         "Только то, что действительно названо в тексте;\n"
-        "- celebrity — true, если это публичная звезда: актёр, певец, музыкант, танцовщик, режиссёр, писатель, художник, "
-        "телеведущий, продюсер, блогер, модель, спортсмен, современный политик; false — если нет: родственник звезды, "
-        "сам не известный, инженер, учёный, изобретатель, военный, историческая личность;\n"
+        "- real — true, если это реальный человек (профессия и степень известности не важны); false — только если это "
+        "выдуманный персонаж художественного рассказа;\n"
+        "- main — true, если он сам — один из тех, о ком ролик; false — если он появляется только как близкий или знакомый "
+        "главного героя (бабушка, муж, сосед) и сам публике не известен. Сомневаешься — true;\n"
         "- doubt — пусто; заполняй, только если даже по тексту непонятно, какой из двух реальных людей с таким "
         "именем имеется в виду (перечисли обоих коротко).\n"
         "Тёзки и однофамильцы: ролик обычно однороден — если большинство героев советские артисты, то и этот герой "
         "советский артист той же эпохи, а не современный тёзка. Уточнения пользователя (если есть) — главнее всего.\n"
         + (f"{hint}\n" if hint else "")
         + '\nОтвет: {"people": true, "stars": [{"id": 1, "name": "...", "latin": "...", "search": "...", "kind": "photo", '
-        '"years": "...", "who": "...", "works": ["..."], "celebrity": true, "doubt": ""}], '
+        '"years": "...", "who": "...", "works": ["..."], "real": true, "main": true, "doubt": ""}], '
         '"parts": [{"i": номер фразы, где блок начинается, "stars": [id героев блока; [] — вступление или заключение]}]}\n'
         "Блоки идут по порядку, первый — с фразы [0].\n\n"
         f"Фразы ролика (длительность {_clock(duration)}):\n" + "\n".join(lines)
@@ -147,19 +148,14 @@ class Star:
     who: str = ""  # «советский актёр театра и кино» — поиск фото с уточнением (не тёзка)
     doubt: str = ""
     works: list[str] = field(default_factory=list)  # фильмы/роли/песни из рассказа — по ним ищутся кадры
-    celebrity: bool = True  # публичная звезда; не ясно — считаем звездой: тогда никаких стоков
+    main: bool = True  # False — близкий героя, сам публике не известен: нет его фото — в кадре главный герой
 
 
 @dataclass
 class Cast:
     stars: list[Star]
     parts: list[Part]
-    people: bool = True  # ролик о людях как личностях (для тем «история»/«другое» это условие включения)
-
-    @property
-    def strict(self) -> bool:
-        """Ролик про звёзд: только их фото и видео, запасного подбора «по теме» нет."""
-        return any(s.celebrity for s in self.stars)
+    people: bool = True  # False — ролик о вещи, месте, событии: люди в нём к слову
 
 
 def doubt_message(doubts: list[str], where: str) -> str:
@@ -171,10 +167,9 @@ class CastDoubt(MediaError):
     """Непонятно, какой из двух реальных людей имеется в виду — спрашиваем пользователя."""
 
 
-def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, duration: float = 0.0, hint: str = "",
-              confirm_empty: bool = False) -> Cast:
-    """Герои и блоки ролика. Не вышло — MediaError. confirm_empty — ролик точно о человеке: ответ «героев нет»
-    должна подтвердить вторая модель (иначе ролик про звезду ушёл бы в подбор «по теме», со стоками)."""
+def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, duration: float = 0.0, hint: str = "") -> Cast:
+    """Герои и блоки ролика. «Ролик не о людях» — ответ (пустой Cast); невнятный ответ — спрашиваем следующую модель,
+    не вышло — MediaError."""
     from engine.slides import llm_models
     from engine.slides.llm_client import LLMClient
 
@@ -184,7 +179,6 @@ def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, dura
     user = _prompt(sents, duration=duration, hint=hint) + (
         f"\n\nУТОЧНЕНИЯ ПОЛЬЗОВАТЕЛЯ О ГЕРОЯХ (главнее всего):\n{notes[:3000]}" if notes else "")
     last = ""
-    empty = 0
     for use in list(dict.fromkeys([m for m in [model, *llm_models.chain(base, key, "smart")] if m]))[:_MODEL_TRIES]:
         client = None
         try:
@@ -202,14 +196,9 @@ def plan_cast(llm: tuple[str, str, str], sents: list[tuple[float, str]], *, dura
                 cast.stars = [s for s in cast.stars if s.id in used]
                 log("Люди: " + "; ".join(f"{s.name} — {s.who or '?'} ({s.years})" for s in cast.stars))
                 return cast
-            if re.search(r'"stars"\s*:\s*\[\s*\]', raw or ""):
-                empty += 1
-                if confirm_empty and empty < 2:
-                    log("Люди: модель не нашла героев в ролике о человеке — переспрашиваю другую")
-                    last = "LLM не нашёл героев в тексте"
-                    continue
-                log("Люди: в тексте нет героев, которым посвящены части ролика")
-                return Cast([], [], people=False)  # ответ «героев нет» — тоже ответ, другую модель не спрашиваем
+            if not cast.people:
+                log("Люди: ролик не о людях — подбор по теме")
+                return Cast([], [])
             last = "LLM не нашёл героев в тексте"
         except MediaError:
             raise
@@ -234,84 +223,57 @@ def _ids_of(raw, known: set[int]) -> tuple[int, ...]:
     return tuple(out)
 
 
-# Профессия публичного человека в «кто это». Пометке celebrity=false от нейросети у такого героя не верим: малоизвестная
-# актриса без пометки ушла бы в подбор «по теме» — сток вместо неё
-_ARTIST = re.compile(r"\b(?:актёр|актер|актрис|певец|певиц|певц|артист|музыкант|композитор|балерин|танцовщи|режисс[её]р|"
-                     r"телеведущ|радиоведущ|ведущ(?:ий|ая)\b|продюсер|фигурист|спортсмен|футболист|хоккеист|гимнаст|модель\b|блогер|"
-                     r"поэт|писател|юморист|комик|художник|художниц|живопис|портретист|скульптор|модельер|дизайнер|фотограф|журналист|"
-                     r"критик|шоумен|шоувумен|светск|тиктокер|рэпер|диджей|actor|actress|singer|musician|dancer|film director|painter|"
-                     r"artist|journalist|tv host|tv presenter)", re.I)
-_RELATIVE = re.compile(r"^\W*(?:\w+\s+)?(?:муж|жена|сын|дочь|мать|отец|брат|сестра|вдова|вдовец|внук|внучка|супруг|супруга)\b", re.I)
-
-
-def _is_artist(who: str) -> bool:
-    """«российская актриса театра» — да; «муж актрисы, инженер» — нет (известен не он)."""
-    return bool(_ARTIST.search(who)) and not _RELATIVE.search(who)
-
-
-# известны делом, а не как публичные персоны: в роликах о технике, войне и истории нужны и другие кадры
-_NOT_STAR = re.compile(r"инженер|конструктор|изобретат|уч[её]н|физик|химик|математик|биолог|врач|программист|основател|предпринимат|"
-                       r"промышленн|военн|генерал|маршал|адмирал|офицер|солдат|л[её]тчик|пилот|полити|президент|диктатор|император|"
-                       r"корол|царь|цариц|правител|революцион|полковод|ветеран|моряк|матрос|разведчик|вымышлен|fictional|veteran|sailor|soldier|engineer|inventor|scientist|founder|general|officer|pilot|"
-                       r"ingenier|científ|inventor|politi", re.I)
+_NOT_ABOUT_PEOPLE = ("history", "place", "nature")  # тема — событие, страна, природа
 
 
 def _low(text: str) -> str:
     return text.lower().replace("ё", "е")
 
 
+# Имя сверяется с текстом на любом языке: кириллица — латиницей, значки над буквами — прочь (Комэнеч ↔ Comăneci — уже нет,
+# поэтому у героя есть и name, и latin)
+_LATIN_OF = dict(zip("абвгґдеєжзиіїйклмнопрстуфхцчшщъыьэюя", (
+    "a", "b", "v", "g", "g", "d", "e", "e", "zh", "z", "i", "i", "i", "i", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "kh",
+    "ts", "ch", "sh", "shch", "", "y", "", "e", "yu", "ya"), strict=True))
+
+
+def _latin(text: str) -> str:
+    plain = "".join(c for c in unicodedata.normalize("NFD", _low(text).replace("й", "и")) if not unicodedata.combining(c))
+    return "".join(_LATIN_OF.get(c, c) for c in plain)
+
+
+def _stem(word: str) -> tuple[str, int]:
+    """Неизменяемое начало слова латиницей и наибольшая длина его формы: Пугачёва → pugachev (Пугачёвой, Пугачёвых)."""
+    plain = _latin(word)
+    return _latin(_low(word).rstrip("аеиоуыэюяйьіїєaeiouy")) if len(word) > 3 else plain, len(plain) + 2
+
+
 def _said(name: str, text: str) -> int:
-    """Сколько раз фамилия (или единственное имя) звучит в тексте, в любом падеже: Сафронов → Сафронова, Пугачёва → Пугачёвой."""
-    last = (re.findall(r"\w+", _low(name)) or [""])[-1]
-    if len(last) < 4:
-        return 0
-    stem = last[:max(4, len(last) - 2)]
-    return sum(1 for w in re.findall(r"\w+", _low(text)) if w.startswith(stem) and len(w) <= len(last) + 3)
+    """Сколько раз фамилия (или единственное имя) звучит в тексте, в любом падеже и на любом языке: Сафронов → Сафронова,
+    Safronov; Пугачёва → Пугачёвой."""
+    last = (re.findall(r"\w+", name) or [""])[-1]
+    stem, top = _stem(last)
+    return sum(1 for w in re.findall(r"\w+", _latin(text)) if w.startswith(stem) and len(w) <= top) if len(stem) > 2 else 0
 
 
-TEXT_SAID = 5  # столько раз названный в тексте герой, которому отдана заметная часть рассказа, — тот, о ком ролик
-TEXT_SHARE = 0.4
+TEXT_SAID = 5  # имени нет в названии — но в тексте оно звучит столько раз: ролик о нём
 
 
-def trust_signs(cast: Cast, cover: str, script: str, n_sents: int) -> None:
-    """О ком ролик, решают название, обложка и сам текст, а не одна пометка нейросети celebrity. 23.12.2026: «художник-портретист»
-    с пометкой «не звезда» ушёл в виды города. Любой признак — и герой в кадре. Исключение — люди, известные делом
-    (инженеры, учёные, военные, политики): ролик может быть о самом деле, их решает прежнее правило."""
-    share: dict[int, float] = {}
-    starts = [p[0] for p in cast.parts] + [n_sents]
-    for k, (_i, ids) in enumerate(cast.parts):
-        for sid in ids:
-            share[sid] = share.get(sid, 0.0) + max(0, starts[k + 1] - starts[k]) / max(1, n_sents)
-    for s in cast.stars:
-        if s.celebrity or s.kind != "photo" or _NOT_STAR.search(s.who) or _RELATIVE.search(s.who):
-            continue
-        signs = []
-        if any(_said(n, cover) for n in (s.name, s.latin)):
-            signs.append("в названии или на обложке")
-        said = max(_said(s.name, script), _said(s.latin, script))
-        if said >= TEXT_SAID and share.get(s.id, 0) >= TEXT_SHARE:
-            signs.append(f"в тексте назван {said} раз")
-        if signs:
-            log(f"Люди: {s.name} — {', '.join(signs)}: ролик о нём, беру только его фото")
-            s.celebrity = True
-
-
-def lost_person(run_dir: Path, script: str, *, subject: str, people: list[str], known: list[Star], thing: bool) -> str:
-    """Подбор уходит «по теме» (сток, виды), а ролик на деле о человеке? → кто потерялся; пусто — всё верно.
-    Последняя проверка перед стоком, без нейросети: имена с обложки и из названия сверяются с текстом."""
+def named_heroes(run_dir: Path, script: str, *, subject: str, people: list[str]) -> list[Star]:
+    """Разметка ответила «не о людях», а человек назван в названии или на обложке и звучит в тексте (или, по теме ролика,
+    звучит в тексте постоянно) — ролик о нём. Без нейросети, на любом языке."""
     cover = _read_cover(run_dir)
-    by_deed = [s for s in known if _NOT_STAR.search(s.who) and not _ARTIST.search(s.who)]  # инженер, полководец: ролик о самом деле — можно по теме
-    if subject != "history" or _star_words(script):
-        for name in cover.get("names") or []:
-            if any(_said(s.name, name) or _said(s.latin, name) for s in by_deed):
-                continue
-            if _said(name, script) and (_said(name, str(cover.get("title") or "")) or (_said(name, script) >= TEXT_SAID and not thing)):
-                return str(name)
-    if subject == "person" and people and not by_deed:
-        who = people[0]
-        if _ARTIST.search(who) or (not _NOT_STAR.search(who) and _star_words(script)):
-            return who
-    return ""
+    title = str(cover.get("title") or "")
+    names = [str(n) for n in cover.get("names") or []] if subject not in _NOT_ABOUT_PEOPLE else []
+    if subject == "person":
+        names += [n for n in (str(p).split(",")[0].strip() for p in people) if len(n.split()) > 1]  # «Anna Dymna, Polish actress»
+    out: list[Star] = []
+    for name in names:
+        said = _said(name, script)
+        shown = _said(name, title) or name in (cover.get("names") or [])
+        if (said >= TEXT_SAID or said and shown) and not any(_said(s.name, name) for s in out):
+            out.append(Star(len(out) + 1, name, name, name))
+    return out
 
 
 def _read_cover(run_dir: Path) -> dict:
@@ -320,11 +282,6 @@ def _read_cover(run_dir: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return raw if isinstance(raw, dict) else {}
-
-
-def _star_words(script: str) -> bool:
-    """Текст держится на артистах: слова об их профессии встречаются часто."""
-    return sum(1 for w in _ARTIST.findall(script) if not w.lower().startswith(("модель", "ведущ"))) >= 8  # «модель» — и про машины
 
 
 def _parse_cast(raw: str, n_sents: int) -> Cast:
@@ -338,16 +295,16 @@ def _parse_cast(raw: str, n_sents: int) -> Cast:
         except (TypeError, ValueError):
             continue
         name = str(s.get("name") or "").strip()
-        if sid <= 0 or not name or any(x.id == sid for x in stars):
+        if sid <= 0 or not name or any(x.id == sid for x in stars) or s.get("real") is False:
             continue
         kind = "pre_photo" if str(s.get("kind") or "").strip().lower() == "pre_photo" else "photo"
         works = [" ".join(str(w).split())[:80] for w in (s.get("works") or []) if str(w).strip()] if isinstance(s.get("works"), list) else []
         stars.append(Star(sid, name, str(s.get("latin") or name).strip(), str(s.get("search") or name).strip(),
                           kind, str(s.get("years") or "").strip(), str(s.get("who") or "").strip(),
-                          str(s.get("doubt") or "").strip(), works[:5], s.get("celebrity") is not False))
-    if not any(x.celebrity for x in stars):  # «звёзд нет», а герой — актриса: ролик про неё, стокам дороги нет
+                          str(s.get("doubt") or "").strip(), works[:5], s.get("main") is not False))
+    if not any(x.main for x in stars):  # одни «близкие» — значит, о них ролик и есть
         for x in stars:
-            x.celebrity = _is_artist(x.who)
+            x.main = True
     known = {s.id for s in stars}
     parts: list[Part] = []
     for p in data.get("parts") or []:
@@ -372,8 +329,9 @@ def _parse_cast(raw: str, n_sents: int) -> Cast:
         elif not merged or merged[-1][1] != ids:
             merged.append((i, ids))
     used = {sid for _i, ids in merged for sid in ids}
-    people = data.get("people")
-    return Cast([s for s in stars if s.id in used], merged, people=bool(stars) if people is None else bool(people))
+    listed = [s for s in data.get("stars") or [] if isinstance(s, dict)]
+    fiction = bool(listed) and all(s.get("real") is False for s in listed)  # художественный рассказ — тоже не о людях
+    return Cast([s for s in stars if s.id in used], merged, people=data.get("people") is not False and not fiction)
 
 
 # ---------- блоки: сколько их и какой длины ----------
@@ -625,35 +583,6 @@ def _collect_by_name(http, clients, plan: ThemePlan, star: Star, name: str, *, s
         it["path"] = str((pool.parent / it["path"]).relative_to(run_dir))
         it["star"] = star.id
     return videos, images
-
-
-# герой без единого своего фото: кадры без людей по теме «знаменитости», а не чужое лицо
-_NEUTRAL_QUERIES = ("theater stage curtain spotlight", "vintage film camera", "old film reel", "empty cinema hall",
-                    "stage lights concert", "microphone on stage", "film clapperboard", "red carpet event lights")
-
-def neutral_media(http: httpx.Client, clients: dict, run_dir: Path, need: int = 8) -> list[dict]:
-    """Нейтральные кадры без лиц — только для роликов НЕ про звёзд (учёные, исторические лица)."""
-    from engine.slides import faces
-    from engine.slides.media_pipeline import _download, _search_source
-
-    dest = run_dir / "pool" / "neutral"
-    dest.mkdir(parents=True, exist_ok=True)
-    out: list[dict] = []
-    for q in _NEUTRAL_QUERIES:
-        if len(out) >= need:
-            break
-        for cand in _search_source(clients, "stocks", q, prefer_video=False, rng=random.Random(len(out)))[:3]:
-            path = dest / f"n{len(out):02d}.jpg"
-            if not _download(http, cand.download_url, path, retries=2):
-                continue
-            if faces.face_embeddings(path):
-                path.unlink(missing_ok=True)  # на кадре человек — это может быть кто угодно
-                continue
-            out.append({"path": str(path.relative_to(run_dir)), "kind": "image", "provider": cand.provider,
-                        "id": cand.id, "query": q, "star": 0})
-            break
-    log(f"Люди: нейтральных кадров без людей — {len(out)}")
-    return out
 
 
 def _clean_by_judge(judge, star: Star, items: list[dict], run_dir: Path) -> list[dict]:
@@ -946,11 +875,10 @@ def build_slots(
     stars: list[Star],
     *,
     rng: random.Random,
-    neutral: list[dict] | None = None,
     speech: list[Said] | None = None,
 ) -> list[dict]:
     """Блоки героев — только их кадры, ни один не повторяется во всём ролике (если хватило материала);
-    вступление и заключение — из того, что осталось. Герой без своих кадров — нейтральные кадры без людей.
+    вступление и заключение — из того, что осталось.
     Стоковых видео здесь нет вообще. speech — о ком каждая фраза: в общем блоке (Хабенский и Собчак) кадры идут
     за рассказом, а не вперемешку."""
     names = {s.id: s.name for s in stars}
@@ -969,7 +897,7 @@ def build_slots(
 
     def recycle_pool(ids: tuple[int, ...]) -> list[dict]:
         out = [it for sid in (ids or tuple(media)) for it in media.get(sid, [])]
-        return out or list(neutral or [])
+        return out
 
     def _open_part(k: int, t0: float, t1: float, ids: tuple[int, ...]) -> float:
         """Первые OPEN_SEC начала — подряд видео с самим героем, сколько есть. Ни одного — начало соберётся из его
@@ -1043,6 +971,10 @@ def build_slots(
             if t1 - t0 < 0.05:
                 continue
         seconds = t1 - t0
+        if speech and not ids:  # вступление и заключение: назвали героя — в кадре он, а не кто попало из остальных
+            everyone = tuple(s.id for s in stars if media.get(s.id))
+            if len(everyone) > 1 and any(t0 <= t < t1 and set(who) & set(everyone) for t, who in speech):
+                ids = everyone
         if speech and len(ids) > 1 and any(media.get(i) for i in ids):
             slots_by_part.setdefault(k, []).extend(_lay_by_speech(t0, t1, ids))
             continue
@@ -1050,9 +982,6 @@ def build_slots(
             lists = [unused(sid) for sid in ids]
             photos = _round_robin([p for p, _v in lists])
             videos = _round_robin([v for _p, v in lists])
-            if not any(media.get(i) for i in ids):  # свои просто кончились — ниже повторятся они же
-                log(f"Люди: у «{', '.join(names.get(i, str(i)) for i in ids)}» нет своих фото — ставлю нейтральные кадры без людей")
-                photos = [it for it in (neutral or []) if it["path"] not in used] or list(neutral or [])
         else:
             lists = [unused(s.id) for s in stars if media.get(s.id)]
             photos = _round_robin([p for p, _v in lists])
@@ -1121,10 +1050,18 @@ def _title_person(run_dir: Path, script: str) -> bool:
     except Exception as exc:  # noqa: BLE001 — подсказка, не повод ронять подбор
         log(f"Люди: название донора не прочиталось ({str(exc)[:100]})")
         return False
-    text = _low(script)
-    for first, last in re.findall(r"\b([A-ZА-ЯЁ][a-zа-яё]{2,})\s+(?=([A-ZА-ЯЁ][a-zа-яё]{3,})\b)", title):
-        a, b = _low(first)[:-1], _low(last)[:max(4, len(last) - 2)]
-        if len(re.findall(rf"\b{re.escape(a)}\w{{0,3}}\s+{re.escape(b)}\w{{0,4}}\b", text)) >= 2:
+    return _full_name_in(title, script)
+
+
+def _full_name_in(title: str, script: str) -> bool:
+    """Имя с фамилией из названия (два слова подряд с большой буквы) звучит в тексте хотя бы дважды — в любом падеже и алфавите."""
+    words = re.findall(r"[^\W\d_]+", title)
+    text = _latin(script)
+    for first, last in zip(words, words[1:]):
+        if not (first[0].isupper() and last[0].isupper() and len(first) > 2 and len(last) > 2):
+            continue
+        a, b = _stem(first)[0], _stem(last)[0]
+        if len(a) > 2 and len(b) > 2 and len(re.findall(rf"\b{re.escape(a)}\w{{0,3}}\s+{re.escape(b)}\w{{0,4}}\b", text)) >= 2:
             return True
     return False
 
@@ -1180,15 +1117,11 @@ def collect_people_timeline(
     named = [c for c in ctx.characters if str(c).strip()]
     # «человек» — основная тема; но ролик о съёмках/скандалах знаменитостей LLM нередко метит «история» —
     # если в нём несколько людей, разметку по героям всё равно запрашиваем (решит people и число героев)
-    from engine.slides.story_context import focus_of
-
-    # вещь + её создатель (изобретение, здание): блоков по героям нет, люди идут в общем подборе по теме. Но так же LLM
-    # метит и скандалы со звёздами («выгнали из театра», «тайна группы») — решает разметка: есть звезда — только она
-    thing = focus_of(ctx) == "mixed" and len(ctx.key_people) <= 3
     # план темы имена иногда теряет: ролик о Ларисе Долиной с темой «другое» и пустым списком людей ушёл в сток.
-    # Поэтому «не про людей» — только если и текст не держится на артистах; иначе решает разметка по героям
-    unnamed = subject != "person" and not named and not ctx.key_people
-    if unnamed and not _star_words(script) and not _title_person(run_dir, script):
+    # Поэтому «не про людей» — только если и в названии нет имени, которое звучит в тексте; ролики не о местах и природе
+    # спрашиваем всегда: решает разметка по героям
+    titled = _title_person(run_dir, script)
+    if subject != "person" and not named and not ctx.key_people and not titled and subject in ("place", "nature"):
         return None  # виды, животные, техника — разметка по героям не нужна (и LLM не спрашиваем)
 
     cast_file = run_dir / STARS_NAME
@@ -1201,8 +1134,7 @@ def collect_people_timeline(
         hint = " ".join(x for x in (cover, (
             "По теме ролика возможные герои: " + ", ".join(named[:12]) + "." if named else "")) if x)
         try:
-            cast = plan_cast(llm, sents, duration=end, hint=hint, confirm_empty=subject == "person" or bool(ctx.key_people)
-                             or "ПОДСКАЗКА" in cover or _star_words(script))
+            cast = plan_cast(llm, sents, duration=end, hint=hint)
         except CastDoubt:
             raise
         except MediaError as exc:
@@ -1211,29 +1143,24 @@ def collect_people_timeline(
                 # Останавливаемся с понятной причиной; «Продолжить» повторит разметку.
                 raise MediaError(f"Ролик про людей, но не удалось разметить героев ({exc}). Нажми «Продолжить» — "
                                  "разметка повторится; ролик по теме без героев не собираю.") from exc
-            if _star_words(script):
-                raise MediaError(f"Ролик, похоже, про артистов, но разметить героев не удалось ({exc}). Нажми «Продолжить» — "
+            if titled or "ПОДСКАЗКА" in cover:
+                raise MediaError(f"Ролик, похоже, про известных людей, но разметить героев не удалось ({exc}). Нажми «Продолжить» — "
                                  "разметка повторится; ролик по теме без героев не собираю.") from exc
             log(f"Люди: разметка по героям не вышла ({exc}) — подбираю по выбранному режиму")
             return None
-        trust_signs(cast, cover, script, len(sents))
-        found = list(cast.stars)
-        if unnamed and not cast.strict:
-            cast = Cast([], [], people=False)
-        if not cast.strict and (thing or subject != "person") and (thing or not cast.people or sum(s.kind == "photo" for s in cast.stars) < 2):
-            log("Люди: ролик не про личностей нескольких людей — подбираю по выбранному режиму")
-            cast = Cast([], [], people=False)
-        if not cast.stars and (who := lost_person(run_dir, script, subject=subject, people=named, known=found, thing=thing)):
-            raise MediaError(f"Ролик о человеке ({who}), но разметка увела его в подбор «по теме» — стоком и видами вместо него "
-                             "не собираю. Нажми «Продолжить» — разметка повторится; если не поможет, назови героя в поле "
-                             "«Кто эти люди» (Стоковые слайды → «Подбор кадров»).")
+        if not cast.people and not any(_said(n, cover) for s in cast.stars for n in (s.name, s.latin)):
+            cast = Cast([], [])
+        # Правило одно (решение владельца 24.12.2026): ролик называет реальных людей — в кадре только они, профессия и
+        # известность не важны; героев нет — подбор по теме
+        if not cast.stars and (heroes := named_heroes(run_dir, script, subject=subject, people=named)):
+            log(f"Люди: ролик прямо называет имя — {', '.join(s.name for s in heroes)}: беру только их фото и видео")
+            cast = Cast(heroes, [(0, tuple(s.id for s in heroes))])
         cast_file.write_text(json.dumps(
             {"v": CAST_VERSION, "stars": [asdict(s) for s in cast.stars], "parts": [[i, list(ids)] for i, ids in cast.parts],
-             "n": len(sents), "people": cast.people}, ensure_ascii=False, indent=1), encoding="utf-8")
+             "n": len(sents)}, ensure_ascii=False, indent=1), encoding="utf-8")
     stars, parts = cast.stars, cast.parts
     if not stars:
         return None
-    strict = cast.strict
 
     def no_photos(why: str) -> MediaError:
         shutil.rmtree(run_dir / "pool", ignore_errors=True)
@@ -1280,19 +1207,15 @@ def collect_people_timeline(
                     videos, images = fut.result()
                 except CancelledErrorBase:
                     raise
-                except Exception as exc:  # сбой одного героя не должен ронять сборку: добор и нейтральные кадры выручат
+                except Exception as exc:  # сбой одного героя не должен ронять сборку: выручит добор
                     log(f"Люди: {star.name} — поиск фото не удался ({str(exc)[:160]}), попробую добрать")
                     videos, images = [], []
                 media[star.id] = [*({**v, "kind": "video"} for v in videos), *({**i, "kind": "image"} for i in images)]
                 done += 1
                 progress(0.1 + 0.75 * done / len(stars), f"Люди: {star.name} — {len(images)} фото, {len(videos)} видео ({done}/{len(stars)})")
 
-        if strict and not any(media.values()):
-            raise no_photos("не нашёл ни одного фото героев")
         if not any(media.values()):
-            log("Люди: не нашёл фото ни одного героя — подбираю по выбранному режиму")
-            shutil.rmtree(run_dir / "pool", ignore_errors=True)
-            return None
+            raise no_photos("не нашёл ни одного фото героев")
         order = [sid for _t0, _t1, ids in times for sid in ids]
         dropped = dedupe_media(media, run_dir, list(dict.fromkeys(order or [s.id for s in stars])))
         if dropped:
@@ -1330,23 +1253,12 @@ def collect_people_timeline(
                     media.setdefault(s.id, []).extend({**i, "kind": "image"} for i in more)
                     log(f"Люди: добор {s.name} — ещё {len(more)} фото")
             dropped = dedupe_media(media, run_dir, list(dict.fromkeys(order or [s.id for s in stars])))
-        have_photos = sum(1 for v in media.values() for it in v if it.get("kind") != "video")
-        if not strict and have_photos < MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0) // 2:
-            # героев мало в сети (инженер, учёный): ролик из 4 фото на 40 минут — брак. Режим «люди» не годится
-            log(f"Люди: фото героев всего {have_photos} (нужно не меньше {round(MIN_PHOTOS_PER_VIDEO * min(1.0, end / 1200.0) / 2)}) — "
-                "ролик не про знаменитостей, подбираю по теме, как обычно")
-            shutil.rmtree(run_dir / "pool", ignore_errors=True)
-            cast_file.write_text(json.dumps(
-                {"v": CAST_VERSION, "stars": [], "parts": [], "n": len(sents), "people": False}, ensure_ascii=False),
-                encoding="utf-8")
-            return None
         speech = who_is_said(sents, stars)
-        show = _lend_star(widen_parts(times, speech), media, stars, seconds) if strict else times
-        lost = [s.name for s in stars if s.celebrity and not media.get(s.id) and seconds.get(s.id)]
-        if strict and lost:
+        show = _lend_star(widen_parts(times, speech), media, stars, seconds)
+        lost = [s.name for s in stars if s.main and not media.get(s.id) and seconds.get(s.id)]
+        if lost:
             raise no_photos(f"не нашёл фото — {', '.join(lost)}")
         missing = [s.name for s in stars if not media.get(s.id) and seconds.get(s.id)]
-        neutral = neutral_media(http, clients, run_dir) if missing and not strict else []
         if missing:
             log(f"Люди: не нашёл фото — {', '.join(missing)}")
         own_videos = sum(1 for v in media.values() for it in v if it.get("kind") == "video")
@@ -1361,16 +1273,15 @@ def collect_people_timeline(
         if judge is not None:
             judge.close()
 
-    unique = (sum(1 for v in media.values() for it in v) + len(neutral))
+    unique = sum(1 for v in media.values() for it in v)
     need_unique = frames_floor(end)
-    if strict and unique < pool_floor.MIN_STAR_FRAMES:
+    if unique < pool_floor.MIN_STAR_FRAMES:
         raise no_photos(f"разных фото и видео героев всего {unique}, нужно хотя бы {pool_floor.MIN_STAR_FRAMES}")
     if unique < need_unique:
         # 80 — ориентир, а не запрет: больше хороших кадров нет — ролик выходит с тем, что есть. Найденные фото героя
         # не выбрасываем НИКОГДА: ролики о Дымной (78 фото) и Болтневой (77) из-за этого целиком ушли в сток
         log(f"Люди: разных фото и видео героев {unique} из желаемых {need_unique} — больше не нашлось, собираю из того, что есть")
-    slots = build_slots(show, media, stars, rng=random.Random(req.seed), neutral=neutral,
-                        speech=speech)
+    slots = build_slots(show, media, stars, rng=random.Random(req.seed), speech=speech)
     wrong = foreign_slots(slots, show, stars)
     if wrong:  # так быть не должно: лучше остановиться, чем показать Никулина на рассказе про Миронова
         raise MediaError(f"Внутренняя ошибка раскладки: {len(wrong)} кадров не того героя в блоке ({wrong[0]['star']})")
@@ -1426,11 +1337,11 @@ def frames_floor(end: float) -> int:
 def _lend_star(times: list[Span], media: dict[int, list[dict]], stars: list[Star], seconds: dict[int, float]) -> list[Span]:
     """Блок про незнаменитого человека (бабушка, муж звезды), чьих фото нет или единицы, — показываем в нём и
     главную звезду ролика. Блоки самих звёзд не трогаем: там только они."""
-    famous = [s.id for s in stars if s.celebrity and media.get(s.id)]
+    famous = [s.id for s in stars if s.main and media.get(s.id)]
     if not famous:
         return times
     main = max(famous, key=lambda i: seconds.get(i, 0.0))
-    known = {s.id for s in stars if s.celebrity}
+    known = {s.id for s in stars if s.main}
     out: list[Span] = []
     for t0, t1, ids in times:
         few = ids and not known & set(ids) and sum(len(media.get(i, [])) for i in ids) < FEW_PHOTOS
@@ -1444,8 +1355,8 @@ def photo_floor(end: float) -> int:
 
 
 def foreign_slots(slots: list[dict], times: list[Span], stars: list[Star]) -> list[dict]:
-    """Кадры, чей герой не из этого блока (в блоках героев — только свои; вступление/заключение и
-    нейтральные кадры — без героя — не в счёт)."""
+    """Кадры, чей герой не из этого блока (в блоках героев — только свои; вступление/заключение
+    не в счёт)."""
     names = {s.id: s.name for s in stars}
     bad: list[dict] = []
     for t0, t1, ids in times:
@@ -1486,8 +1397,8 @@ def _load_cast(path: Path, n_sents: int) -> Cast | None:
         stars = [Star(**s) for s in raw["stars"]]
         parts = [(int(i), tuple(int(x) for x in ids)) for i, ids in raw["parts"]]
         if not stars:
-            return Cast([], [], people=False)
-        return Cast(stars, parts, people=bool(raw.get("people", True))) if parts else None
+            return Cast([], [])
+        return Cast(stars, parts) if parts else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

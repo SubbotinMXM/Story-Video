@@ -414,8 +414,6 @@ def _queue_publish(job: Job, publish: dict, params: dict, versions: list[tuple[s
     pub = {**publish, "folder": vers[0]["folder"], "files": vers[0]["files"], "language": vers[0]["language"],
            "versions": vers, "plan_id": str(params.get("publish_plan") or ""),
            "video_name": Path(vers[0]["files"][0][0]).stem, SETTINGS_KEY: params.get(SETTINGS_KEY)}
-    if params.get("wish"):  # пожелание этого ролика — вместе с пожеланием раздела
-        pub["wish"] = " ".join(x for x in (str(publish.get("wish") or "").strip(), str(params["wish"]).strip()) if x)
     if params.get("source_url"):
         pub["donor_url"] = str(params["source_url"])  # ролик-донор рерайта — в итоги выкладки
     if publish.get("section") == "slides":
@@ -1759,10 +1757,6 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
                   SETTINGS_KEY: params.get(SETTINGS_KEY)}
         if section == "slides":
             follow["media_mode"] = params.get("media_mode")
-        if out.corrected:
-            from engine.publish.cover import BY_TEXT_WISH
-
-            follow["wish"] = BY_TEXT_WISH
         lines = [*swaps, f"Ролик-донор: {url}",
                  f"Исходник: «{out.source.title}» — {out.source.words} слов",
                  f"Рерайт: {out.words} слов, язык {out.language}, промпт «{prompt.get('name')}»",

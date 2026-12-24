@@ -156,6 +156,7 @@ class FakeLLM:
             if self.fail_at == n:
                 raise RuntimeError("сервис лёг")
             if self.short_first and label == "rewrite_part_1":
+                self.short_first = False
                 return "Коротко."
             asked = int(_re.search(r"около (\d+) слов", system).group(1))
             last = "последняя часть" in system or "весь текст целиком" in system
@@ -473,6 +474,37 @@ class SubtitleTests(unittest.TestCase):
         self.assertEqual(so._pick_track(info)[:2], ("ro-orig", "auto_subtitles"))
         info["subtitles"] = {"ro": [{"ext": "vtt"}]}
         self.assertEqual(so._pick_track(info)[:2], ("ro", "subtitles"), "ручные субтитры лучше автоматических")
+
+    def test_auto_dubbed_video_keeps_its_own_language(self) -> None:
+        """24.12.2026: YouTube добавил русскому ролику английскую озвучку — в рерайт уходил машинный перевод на английский."""
+        orig, moved = [{"ext": "json3", "url": "https://y/?lang=ru"}], [{"ext": "json3", "url": "https://y/?lang=en&tlang=ru"}]
+        auto = {"en-orig": [{}], "en": [{}], "ru": moved, "ru-orig": orig, "es-orig": [{}]}
+        info = {"language": "ru", "subtitles": {}, "automatic_captions": auto}
+        self.assertEqual(so._pick_track(info), ("ru-orig", "auto_subtitles", orig))
+        info["subtitles"] = {"en": [{"ext": "vtt"}]}
+        self.assertEqual(so._pick_track(info)[0], "ru-orig", "ручной перевод на английский — тоже не оригинал")
+        info = {"language": "ru", "subtitles": {}, "automatic_captions": {"en-orig": [{}], "es-orig": [{}], "ru": moved}}
+        self.assertIsNone(so._pick_track(info), "своей дорожки нет, только переводы — распознаём звук")
+        info["automatic_captions"] = {"ru-orig": orig}
+        info["language"] = None
+        self.assertEqual(so._pick_track(info)[0], "ru-orig")
+
+    def test_words_on_line_breaks_do_not_stick(self) -> None:
+        raw = json.dumps({"events": [{"segs": [{"utf8": "верить"}, {"utf8": " сухим"}]}, {"segs": [{"utf8": "\n"}]},
+                                     {"segs": [{"utf8": "некрологам."}]}, {}, {"segs": [{"utf8": "Кумир"}, {"utf8": " миллионов"}]}]})
+        self.assertEqual(so._json3_text(raw), "верить сухим некрологам. Кумир миллионов")
+
+    def test_translated_subtitles_give_way_to_speech(self) -> None:
+        english, russian = "the story of the man who was in the house " * 20, "и вот он вышел из дома, но никто его не узнал " * 20
+        info = {"id": "x", "title": "Ролик", "language": "ru", "automatic_captions": {"en-orig": [{"ext": "json3", "url": "u"}]}}
+        with mock.patch.object(so, "video_info", lambda url: info), mock.patch.object(so, "_subtitle_text", lambda f: english):
+            with mock.patch.object(so, "_whisper_text", return_value=russian) as heard:
+                src = so.fetch_source("https://youtu.be/x")
+            self.assertEqual((src.origin, src.text, heard.call_args.args[1]), ("whisper", russian, ""))
+            with mock.patch.object(so, "_whisper_text", side_effect=so.SourceError("нет звука")):
+                self.assertEqual(so.fetch_source("https://youtu.be/x").text, english, "распознать не вышло — лучше перевод, чем ничего")
+        self.assertFalse(so._foreign(russian, "ru"))
+        self.assertFalse(so._foreign("isso é uma história que não era para ser contada assim " * 20, "pt"))
 
 
 class FallbackTests(unittest.TestCase):

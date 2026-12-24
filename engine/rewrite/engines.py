@@ -130,6 +130,7 @@ class Talk:
         self.id = ""  # Claude — задаём сами; Codex — сообщает в первом ответе
         self.alive = False
         self.corrected = False  # см. Result.corrected
+        self.check: Callable[[str], str] = lambda text: ""  # рассказ ли это (refusal.StoryCheck); ставит rewrite_claude
         self._ids: list[str] = []
         self._dir = tempfile.TemporaryDirectory()
         self.folder = Path(self._dir.name)
@@ -526,6 +527,11 @@ PLAN_MARK = "===ПЛАН==="
 # столько слов Claude надёжно пишет за один ответ; длиннее — «сжимается» (3–6 тыс. вместо 7–8)
 CLAUDE_PART_WORDS = 2800
 CLAUDE_MAX_CALLS = 7
+# ответ целиком уходит диктору: любое слово «от себя» прозвучит в ролике
+ONLY_STORY = """Каждое слово текста прочтёт диктор. Пиши только сам рассказ для зрителя, без единого слова от себя: ни отказов, ни советов,
+ни вопросов ко мне, ни пояснений, что изменено или проверено. Место исходника, которое на деле неверно, молча замени верным фактом
+о том же человеке, а если заменить нечем — молча пропусти и веди рассказ дальше.
+"""
 _FORMAT_HEAD = """
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -533,7 +539,7 @@ _FORMAT_HEAD = """
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Рассказ пишется по частям за несколько ответов, объём считает программа — сам слова не считай и не пиши их число.
 Файлы не создавай и ссылок не давай — всё прямо в ответе. {how}
-"""
+""" + ONLY_STORY
 _HOW_STORY = ("Пиши полноценными сценами с диалогами и деталями, а не пересказом: краткое содержание или план вместо "
               "текста не годятся.")
 # стоки — о реальных людях и событиях: «сцены с диалогами» толкали выдумывать (23.12.2026)
@@ -542,7 +548,8 @@ _HOW_FACTS = ("Пиши полноценный развёрнутый текст
               "свои. Списанные или слегка переставленные предложения исходника — брак.")
 _CLAUDE_FIRST = _FORMAT_HEAD + """Сейчас:
 1) короткий план ВСЕЙ истории (10–15 строк: герои с именами и возрастом, место, предмет конфликта, повороты
-по порядку, финал) — по нему будут написаны следующие части;
+по порядку, финал; отдельной строкой — вопросы вступления и где в рассказе звучит ответ на каждый) — по нему будут написаны
+следующие части;
 2) ПЕРВАЯ часть рассказа — около {want} слов (от {min} до {max}), начиная с хука. Историю на ней НЕ заканчивай,
 остановись на естественной паузе. Сопроводительный пакет (названия, описание) сейчас не пиши.
 Ровно так:
@@ -597,9 +604,12 @@ def _split_marks(raw: str) -> tuple[str, str, str]:
 def rewrite_claude(prompt: str, source: str, *, words: str = "", model: str = "", cancel: CancelToken | None = None,
                    progress: ProgressCb | None = None, engine: str = "claude_code",
                    plan_check: Callable[[str], str] | None = None, state_file: Path | None = None,
-                   documentary: bool = False) -> Result:
+                   documentary: bool = False, check: Callable[[str], str] | None = None) -> Result:
     """Рассказ через подписку (см. _write_parts): вся работа — одна беседа, после неё её записи убираются."""
+    from engine.rewrite.refusal import refusal
+
     talk = Talk(engine, model, cancel)
+    talk.check = check or refusal
     try:
         res = _write_parts(prompt, source, talk, words=words, progress=progress, plan_check=plan_check,
                            state_file=state_file, how=_HOW_FACTS if documentary else _HOW_STORY)
@@ -689,7 +699,7 @@ def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: 
                 if abs(done + count_words(text2) - target) < abs(done + count_words(text) - target):
                     text, pkg = text2, pkg2 or pkg
         except RewriteError as exc:
-            if not written or exc.kind == "refused":
+            if not written:
                 raise
             log(f"Claude сорвался на {done} словах ({exc}) — дальше допишет встроенная нейросеть")
             return Result(written, "", complete=False, error=exc)
@@ -724,12 +734,11 @@ def _write_parts(prompt: str, source: str, talk: Talk, *, words: str, progress: 
 PART_MIN_SHARE = 0.25  # после повтора часть короче этой доли от нужного — обрывок, а не часть рассказа
 
 
-def _no_refusal(text: str, who: str) -> None:
-    """Отказ и после просьбы переписать на настоящих фактах — стоп: ни другой нейросети, ни дописывания (см. refusal.py)."""
-    from engine.rewrite.refusal import message, refusal
+def _no_refusal(text: str, who: str, check: Callable[[str], str]) -> None:
+    """Ответ «от себя» и после повторной просьбы — этот текст не берём, пишет следующая нейросеть (см. refusal.py)."""
+    from engine.rewrite.refusal import message
 
-    phrase = refusal(text)
-    if phrase:
+    if phrase := check(text):
         raise RewriteError(message(phrase, who), kind="refused")
 
 
@@ -737,23 +746,23 @@ def _claude_part(ask: str, want: int, talk: Talk, short: str) -> tuple[str, str,
     """Один ответ Claude; пересказ/план вместо текста или почти пусто — один повтор с замечанием.
     Объём здесь не правим: его выравнивают следующие части (а финал — rewrite_claude)."""
     who = SUB_ENGINES.get(talk.engine, "Claude")
-    from engine.rewrite.refusal import BY_ORIGINAL, refusal
+    from engine.rewrite.refusal import BY_ORIGINAL
 
     raw = talk.ask(ask, short)
     plan, text, pkg = _split_marks(raw)
-    if phrase := refusal(text):
+    if phrase := talk.check(text):
         log(f"{who}: вместо текста отказ («{phrase[:100]}») — прошу переписать исходник на настоящих фактах")
         talk.corrected = True
         ask, short = ask + BY_ORIGINAL, short + BY_ORIGINAL
         plan, text, pkg = _split_marks(talk.ask(ask, short))
-        _no_refusal(text, who)
+        _no_refusal(text, who, talk.check)
     if count_words(text) < want * 0.4 or looks_like_outline(text):
         why = "это пересказ/план, а нужен полноценный текст сценами" if looks_like_outline(text) else \
             f"вышло всего {count_words(text)} слов, а нужно около {want}"
         log(f"Claude: часть не подошла ({why}) — прошу переписать")
         note = f"\n\nПРОШЛЫЙ ОТВЕТ НЕ ПОДОШЁЛ: {why}. Напиши эту часть заново полностью, около {want} слов."
         plan2, text2, pkg2 = _split_marks(talk.ask(ask + note, short + note))
-        _no_refusal(text2, who)
+        _no_refusal(text2, who, talk.check)
         if count_words(text2) > count_words(text) and not looks_like_outline(text2):
             plan, text, pkg = plan2 or plan, text2, pkg2 or pkg
     if count_words(text) < max(150, want * PART_MIN_SHARE) or looks_like_outline(text):
@@ -792,7 +801,8 @@ _PLAN = """Ты — редактор, который готовит план р�
  "setting": "где и когда происходит",
  "style": "главное о стиле и тоне по заданию",
  "parts": [{"n": 1, "beats": "что именно происходит в этой части, 3–6 предложений", "words": число}]}
-Частей ровно {parts}. Сумма words — {lo}–{hi}. Первая часть — сильное начало по заданию, последняя — финал."""
+Частей ровно {parts}. Сумма words — {lo}–{hi}. Первая часть — сильное начало по заданию, последняя — финал.
+В beats первой части назови вопросы, которые вступление задаёт зрителю, а в beats других частей — где звучит ответ на каждый."""
 
 _PLAN_CONT = """Ты — редактор, который готовит план рерайта по заданию автора. Начало текста уже написано
 (ниже, «УЖЕ НАПИСАНО») — оно оборвалось. Паспорт возьми ИЗ НАПИСАННОГО: те же имена, место, стиль, факты —
@@ -807,7 +817,7 @@ _PART = """Сейчас пишешь ЧАСТЬ {n} из {total} этого те
 кроме объёма: объём ЭТОЙ части — около {words} слов (от {min_words} до {max_words}). Слова считает программа —
 сам их число не пиши.
 Пиши только текст этой части — без заголовков, номеров, пояснений и пометок, сразу на озвучку.
-{position}
+""" + ONLY_STORY + """{position}
 Держись паспорта и плана: те же имена, возрасты, места, факты. Не повторяй уже рассказанное.
 Перед ответом перечитай часть и замени все слова с неоднозначным ударением (омографы вроде «замок», «стрелка», «дома») — правила об ударениях в задании выше обязательны."""
 
@@ -874,9 +884,11 @@ def rewrite_llm(
     progress: ProgressCb | None = None,
     prefix: str = "",
     plan_check: Callable[[str], str] | None = None,
+    check: Callable[[str], str] | None = None,
 ) -> Result:
     """prefix — начало, которое уже написал другой способ (Claude оборвался): продолжаем с места обрыва.
     plan_check — сверка плана с каркасом исходника: возвращает замечание или "" (план подходит)."""
+    from engine.slides import llm_models
     from engine.slides.llm_client import LLMClient
 
     lo, hi = word_range(words)
@@ -963,14 +975,23 @@ def rewrite_llm(
                     + f"Напиши часть {i + 1}.{note}")
             from engine.rewrite.refusal import BY_ORIGINAL, refusal
 
+            looks = check or refusal
             if st.data.get("corrected"):
                 user += BY_ORIGINAL
             out = clean_story(client.complete(label=f"rewrite_part_{i + 1}", system=system, user=user))
-            if (phrase := refusal(out)) and not st.data.get("corrected"):
+            if (phrase := looks(out)) and not st.data.get("corrected"):
                 log(f"Встроенная нейросеть: вместо текста отказ («{phrase[:100]}») — прошу переписать исходник на настоящих фактах")
                 st.data["corrected"] = True
                 out = clean_story(client.complete(label=f"rewrite_part_{i + 1}", system=system, user=user + BY_ORIGINAL))
-            _no_refusal(out, "Встроенная нейросеть")
+            if looks(out):  # и второй раз не рассказ — ту же часть пишет другая модель
+                other = next((m for m in llm_models.chain(base, key, "smart") if m and m != model), "")
+                log(f"Встроенная нейросеть: снова не рассказ — часть {i + 1} пишет другая модель ({other or 'авто'})")
+                spare = LLMClient(key, other, base)
+                try:
+                    out = clean_story(spare.complete(label=f"rewrite_part_{i + 1}", system=system, user=user + BY_ORIGINAL))
+                finally:
+                    spare.close()
+                _no_refusal(out, "Встроенная нейросеть", looks)
             return out
 
         # 2. части по очереди; объём каждой — по остатку до цели: недобор/перебор прошлых частей
@@ -985,6 +1006,9 @@ def rewrite_llm(
                 # отказ или обрывок вместо части — один повтор
                 step(0.15 + 0.7 * (i + 0.5) / len(parts), f"Переписывание: часть {i + 1} почти пустая — повторяю")
                 text = max(text, ask_part(i, want), key=count_words)
+                if count_words(text) < want * PART_MIN_SHARE:
+                    raise RewriteError(f"Встроенная нейросеть вместо части {i + 1} дважды вернула обрывок ({count_words(text)} слов из "
+                                       f"~{want}) — такой текст не озвучиваю")
             if i == len(parts) - 1:
                 # последняя часть: компенсировать уже нечем — итог вне ±10% цели, повторяем один раз
                 total = n_written + done + count_words(text)

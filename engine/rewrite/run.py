@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -18,8 +19,8 @@ from engine.core.config import DATA_DIR, PICKABLE_ENGINES
 from engine.core.logutil import log
 from engine.rewrite.engines import SUB_ENGINES, Result, RewriteError, rewrite_claude, rewrite_llm
 from engine.rewrite import length
-from engine.rewrite.prompts import DEFAULT_WORDS, FACTS_RULE, fill, word_range
-from engine.rewrite.refusal import BY_ORIGINAL, FACTS_HEAD, message, refusal
+from engine.rewrite.prompts import DEFAULT_WORDS, FACTS_RULE, donor_title, fill, word_range
+from engine.rewrite.refusal import BY_ORIGINAL, FACTS_HEAD, StoryCheck, message, refusal
 from engine.rewrite.source import Source, fetch_source
 
 ProgressCb = Callable[[float, str], None]
@@ -62,7 +63,7 @@ class RewriteOutput:
     folder: Path
     engine_note: str = ""  # кто писал: «Claude», «встроенная нейросеть (у Claude лимит)»…
     review: str = ""  # итог проверки рерайта
-    corrected: bool = False  # негодные утверждения донора заменены — его название и обложку нельзя повторять дословно
+    corrected: bool = False  # негодные утверждения донора заменены настоящими — проверка сверяет текст с ними
 
 
 def text_source(raw: str, name: str = "") -> Source:
@@ -141,7 +142,9 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
 
     auxiliary = _auxiliary_engine(req)
     task, prompt = split_steps(prompt)
+    title = src.title if src.origin != "text" else ""  # у своего текста название — имя файла
     if task:
+        task += donor_title(title)
         step(0.2, "Шаг 1: разбираю исходник — что мешает удержанию, фактические ошибки…")
         found = analyze(task, src.text, folder, engine=auxiliary, llm=req.llm, claude_model=req.claude_model,
                         codex_model=req.codex_model, fallback=req.fallback, cancel=cancel)
@@ -149,6 +152,7 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         step(0.22, f"Шаг 2: рерайт с учётом разбора ({ANALYSIS_FILE})" if found else "Шаг 2: рерайт (разбор не получился)")
     if req.section == "slides":
         prompt = prompt.rstrip() + "\n\n" + FACTS_RULE
+    prompt = prompt.rstrip() + donor_title(title)
     if req.facts.strip():
         prompt = prompt.rstrip() + BY_ORIGINAL + FACTS_HEAD + req.facts.strip()
     plan_check = None
@@ -167,20 +171,43 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
                 ok, problem = skeleton.check_plan(skel, plan_text, llm=req.llm, subs=_review_subs(req), cancel=cancel)
                 return "" if ok else problem
 
+    from engine.rewrite.review import _ask
+
+    has_llm = bool(req.llm and req.llm[0])
+    asks = None if os.environ.get("STORY_VIDEO_STORY_CHECK_OFF") else \
+        lambda system, user: _ask(system, user, req.llm if has_llm else None, _review_subs(req), cancel,
+                                  label="rewrite_check", what="проверка «это рассказ»")
+    check = StoryCheck(asks)
+    unchecked = folder / "не проверено.txt"
+
     def llm(prefix: str = "") -> Result:
         if not req.llm or not req.llm[0]:
             raise RewriteError("Нет ключа встроенной нейросети (Настройки → LLM)")
         return rewrite_llm(prompt, src.text, words=req.words, llm=req.llm, state_file=folder / "state.json",
                            cancel=cancel, progress=lambda p, m: step(0.2 + 0.75 * p, m), prefix=prefix,
-                           plan_check=plan_check)
+                           plan_check=plan_check, check=check)
 
     note = "встроенная нейросеть"
     if req.engine in SUB_ENGINES:
         res, note = _rewrite_claude_or_fallback(req, prompt, src.text, folder, sig, llm, step, cancel,
-                                                plan_check=plan_check)
+                                                plan_check=plan_check, check=check)
     else:
         res = llm()
     lo, _hi = word_range(req.words)
+    if check.unsure:
+        unchecked.touch()  # переживает повтор задачи: готовые части второй раз не пишутся
+    if unchecked.is_file():
+        from engine.rewrite.review import _parts
+
+        check.unsure = False
+        phrase = next(filter(None, map(check, _parts(res.story))), "")
+        if check.unsure and not phrase:
+            raise RewriteError("Не удалось проверить, что весь текст — рассказ: встроенная нейросеть не отвечает. Нажми "
+                               "«Продолжить» — готовый текст сохранён, повторится только проверка")
+        unchecked.unlink(missing_ok=True)
+        if phrase:
+            _drop_drafts(folder, sig)
+            raise RewriteError(message(phrase), kind="refused")
     _check_story(res.story, lo, folder, sig)
     # быстрая проверка: путаница имён, грубые ошибки, сила хука — точечными правками
     from engine.rewrite.review import review_story
@@ -188,7 +215,8 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
     step(0.96, "Проверяю рерайт: имена, смысл, хук…")
     corrected = bool(req.facts.strip()) or res.corrected
     rv = review_story(res.story, section=req.section, llm=req.llm, source=src.text, cast=_cast(folder), cancel=cancel,
-                      subs=_review_subs(req), hook_subs=_hook_subs(req), truth=req.facts.strip() if corrected else None)
+                      subs=_review_subs(req), hook_subs=_hook_subs(req), truth=req.facts.strip() if corrected else None,
+                      title="" if corrected else title)
     res.story = rv.text
     from engine.rewrite.review import fix_foreign
 
@@ -200,8 +228,6 @@ def rewrite_video(req: RewriteRequest, *, cancel: CancelToken | None = None, pro
         if yo:
             log(f"Рерайт: поставил «ё» в {yo} словах (ещё, её) — диктор читает верно")
     # заданный разброс соблюдён, и ролик не выходит одной длины с последними (по символам — их и озвучивает диктор)
-    from engine.rewrite.review import _ask
-
     res.story = length.finish(folder.parent, f"{folder.name}:{sig}", asked, res.story.strip(),
                               lambda system, user: _ask(system, user, req.llm if (req.llm and req.llm[0]) else None,
                                                         _review_subs(req), cancel, label="rewrite_length"),
@@ -228,12 +254,16 @@ def _check_story(story: str, lo: int, folder: Path, sig: str) -> None:
     phrase, words = refusal(story), len(story.split())
     if not phrase and words >= lo * 0.6:
         return
-    # испорченные заготовки не берём и при повторе — иначе он вернёт то же самое
-    for f in (folder / "state.json", folder / f"claude_partial_{sig}.txt", *(_parts_file(folder, e, sig) for e in SUB_ENGINES)):
-        f.unlink(missing_ok=True)
+    _drop_drafts(folder, sig)
     if phrase:
         raise RewriteError(message(phrase), kind="refused")
     raise RewriteError(f"Рерайт короче нужного: {words} слов при цели от {lo}. Такой ролик не собираю")
+
+
+def _drop_drafts(folder: Path, sig: str) -> None:
+    """Испорченные заготовки не берём и при повторе — иначе он вернёт то же самое."""
+    for f in (folder / "state.json", folder / f"claude_partial_{sig}.txt", *(_parts_file(folder, e, sig) for e in SUB_ENGINES)):
+        f.unlink(missing_ok=True)
 
 
 def _reuse_analysis(folder: Path) -> None:
@@ -344,11 +374,13 @@ def _why(exc: RewriteError) -> str:
         return "не выполнен вход в аккаунт"
     if exc.kind == "install":
         return "программа не установлена"
+    if exc.kind == "refused":
+        return "вместо рассказа ответила от себя"
     return f"ошибка: {str(exc)[:120]}"
 
 
 def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, folder: Path, sig: str, llm, step, cancel,
-                                task: str = "рерайт", plan_check=None):
+                                task: str = "рерайт", plan_check=None, check=None):
     """Подписки по приоритету (Claude → Codex, начиная с выбранной), затем встроенная нейросеть. Подписка без входа,
     без установки, на бесплатном тарифе или с исчерпанным лимитом пропускается.
     Оборвалась на середине — её начало остаётся, встроенная дописывает с места обрыва. О каждой смене —
@@ -397,12 +429,11 @@ def _rewrite_claude_or_fallback(req: RewriteRequest, prompt: str, source: str, f
         try:
             res = rewrite_claude(prompt, source, words=req.words, model=_model_for(req, engine), cancel=cancel,
                                  progress=lambda p, m: step(0.2 + 0.75 * p, m), engine=engine, plan_check=plan_check,
-                                 state_file=_parts_file(folder, engine, sig), documentary=req.section == "slides")
+                                 state_file=_parts_file(folder, engine, sig), documentary=req.section == "slides",
+                                 check=check)
         except RewriteError as exc:
             if exc.kind == "limit":
                 _block_claude(exc.until, engine)
-            if exc.kind == "refused":
-                raise  # отказ по сути текста — не обходим его другой нейросетью
             if not req.fallback:
                 raise
             prev, reason = engine, _why(exc)

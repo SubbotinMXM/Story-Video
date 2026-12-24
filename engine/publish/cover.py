@@ -624,7 +624,7 @@ def _people(value: Any) -> list[dict[str, str]]:
 
 def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None = None,
                  context: str = "", wish: str = "") -> dict[str, Any]:
-    """Образец → {prompt, text, original_text, people}. context — название/начало текста ролика: по нему
+    """Образец → {prompt, text, original_text, people}. context — название ролика-оригинала: по нему
     нейросеть узнаёт, кто из известных людей на обложке."""
     user = "Вот обложка-образец. Составь промпт по правилам: перерисуй именно этот образец."
     if context.strip():
@@ -701,63 +701,26 @@ def concept(llm, story: str, language: str, *, prompts: dict | None = None, wish
 
 DEFAULT_TITLE_VARIANTS = 3
 
-# факты донора в рерайте заменены настоящими: его событие в название и на обложку брать нельзя
-BY_TEXT_WISH = ("Название и надписи на обложке — только о том, что есть в тексте нашего ролика: событие из названия оригинала, "
-                "которого в тексте нет (арест, обыск, задержание, смерть, находка), не упоминай и на картинке не изображай; возьми самый "
-                "острый настоящий поворот из текста. Подача такая же провокационная и цепляющая, герой тот же.")
-
-
-_PLAIN = re.compile(r"^(возле|около|после|перед|почему|когда|только|наш[её]?л|взяли|страшн|ночн|ночью|вскрыл|раскрыл|тайн[аыо]|экстренн|сво[иея])")
-
-
-def donor_only(title: str, donor: str, story: str) -> list[str]:
-    """Слова названия, взятые у донора, которых нет в нашем тексте («обыск», «курьеров»), — ролик не об этом. Слово узнаём по
-    первой букве и согласным: «замка» = «замок», «обыскали» = «обыск»; общие слова («возле», «нашли») не в счёт."""
-    def bones(t: str) -> dict[str, str]:
-        words = {w.lower().replace("ё", "е"): w for w in re.findall(r"[^\W\d_]{5,}", t)}
-        return {k[0] + re.sub(r"[аеиоуыэюяьъйaeiouy]", "", k[1:]): w for k, w in words.items() if not _PLAIN.match(k)}
-
-    def has(bone: str, pool: dict[str, str]) -> bool:
-        return any(bone[:4] == b[:4] or (min(len(bone), len(b)) == 3 and bone[:3] == b[:3]) for b in pool)
-
-    theirs, ours = bones(donor), bones(story)
-    return [w for b, w in bones(title).items() if has(b, theirs) and not has(b, ours)]
-
 
 def rewrite_title(llm, title: str, language: str, *, story: str = "", variants: int = DEFAULT_TITLE_VARIANTS,
                   prompts: dict | None = None, notes: list[str] | None = None, wish: str = "") -> str:
     """Название оригинала → наше: несколько вариантов (та же суть и градус, но другими словами — не больше двух
     слов донора подряд; кликбейт, SEO), нейросеть выбирает лучший. notes — сюда строки для итогов."""
     # только название донора: текст рерайта перетягивает тему на детали («мотоциклы»), а формула донора
-    # уже сработала — её и обыгрываем (наш ролик — переписанный донор, суть та же)
-    # исключение — BY_TEXT_WISH: событие донора заменено настоящим, без текста нейросеть не знает, на какое
+    # уже сработала — её и обыгрываем (наш ролик — переписанный донор, суть та же). Так и тогда, когда факты донора
+    # в рерайте заменены настоящими: решение пользователя 24.12.2026 — обложка и название всегда из оригинала
     user = f"Название ролика-донора (оно уже сработало — переделываем его): {title}"
-    by_text = BY_TEXT_WISH in wish and bool(story.strip())
-    if by_text:
-        user += "\n\nТекст нашего ролика (название — о нём):\n" + " ".join(story.split()[:900])
-    out = _make_title(llm, "title", user, language, variants=variants, original=title, story=story if by_text else "",
-                      prompts=prompts, notes=notes, wish=wish)
-    alien = donor_only(out, title, story) if by_text else []
-    if out and not alien:
-        return out
-    if not story.strip():
-        return title
-    # название донора дословно не ставим никогда (23.12.2026: «Обыск…» вышло на ролик, где обыска нет)
-    log("Название: " + (f"в нём событие донора, которого в тексте нет ({', '.join(alien)})" if alien else "нейросеть не ответила")
-        + " — придумываю по тексту ролика")
-    out = title_from_story(llm, story, language, variants=variants, prompts=prompts, notes=notes,
-                           wish=wish, avoid=alien)
-    alien = donor_only(out, title, story) if by_text else []
-    if alien:
-        raise CoverError(f"название не про наш текст: {', '.join(alien)}")
-    return out
+    for _ in range(2):  # пустой ответ — спрашиваем ещё раз, иначе название донора вышло бы дословно
+        if out := _make_title(llm, "title", user, language, variants=variants, original=title, story="",
+                              prompts=prompts, notes=notes, wish=wish):
+            return out
+    log("Название: нейросеть дважды не ответила — остаётся название донора")
+    return title
 
 
 def title_from_story(llm, story: str, language: str, *, variants: int = DEFAULT_TITLE_VARIANTS,
-                     prompts: dict | None = None, notes: list[str] | None = None, wish: str = "",
-                     avoid: list[str] | None = None) -> str:
-    no = f"\n\nЭтого в ролике нет, в названии не упоминай: {', '.join(avoid)}." if avoid else ""
-    out = _make_title(llm, "title_story", "Текст ролика:\n" + " ".join(story.split()[:900]) + no, language,
+                     prompts: dict | None = None, notes: list[str] | None = None, wish: str = "") -> str:
+    out = _make_title(llm, "title_story", "Текст ролика:\n" + " ".join(story.split()[:900]), language,
                       variants=variants, original="", story=story, prompts=prompts, notes=notes, wish=wish)
     if not out:
         raise CoverError("нейросеть не придумала название")
@@ -774,16 +737,12 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
         return ""
     found = _no_hedge_titles(llm, found, role, user, language, n, prompts)
     found = _fresh_titles(llm, found, role, user, language, n, prompts, original)
-    if BY_TEXT_WISH in wish and original:
-        found = [v for v in found if not donor_only(v[0], original, story)] or found
     best, why = 0, ""
     if len(found) > 1:
         best, why = _pick_title(llm, found, original=original, story=story, language=language, prompts=prompts,
                                 wish=wish)
     title, keys = found[best]
-    own = wish.replace(BY_TEXT_WISH, "").strip()  # эту часть сверка не видит (нет текста ролика) и только гасит название: её проверяет donor_only
-    if own:
-        title = _clean_title((keep_wish(llm, "название ролика", [title], own, language) or [title])[0]) or title
+    title = _clean_title((keep_wish(llm, "название ролика", [title], wish, language) or [title])[0]) or title
     log(f"Название: «{title}» ({len(title)} симв.)" + (f", ключевые слова: {', '.join(keys)}" if keys else "")
         + (f" — лучший из {len(found)}: {why}" if len(found) > 1 else ""))
     if notes is not None and len(found) > 1:
@@ -1702,7 +1661,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     if not info.get("prompt"):
         step(0.05, "Обложка: нейросеть разбирает образец…" if ref else "Обложка: нейросеть придумывает обложку…")
         if ref:
-            context = "\n".join(s for s in (f"Название: {title}" if title else "", (story or "")[:1000]) if s)
+            # только название оригинала: обложка переделывается из обложки конкурента, текст ролика в неё не подмешиваем
+            context = f"Название: {title}" if title else ""
             if _redo:  # прошлый разбор дал обложку слабее образца — редактор сказал, чем именно
                 context += ("\n\nПРОШЛАЯ ПОПЫТКА ЗАБРАКОВАНА редактором (обложка не похожа на образец / слабее): "
                             f"{_redo[:600]}\nПерерисуй образец точнее: те же люди по типу, фигурам и откровенности "
