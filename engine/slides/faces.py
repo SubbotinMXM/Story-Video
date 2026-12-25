@@ -104,11 +104,12 @@ def face_embeddings(path: Path, *, left_to_right: bool = False) -> list[np.ndarr
     return [vec for _order, vec in sorted(out, key=lambda x: x[0])]
 
 
-def face_boxes(path: Path) -> list[tuple[int, int, int, int]]:
+def face_boxes(path: Path | bytes) -> list[tuple[int, int, int, int]]:
     """Крупные лица на картинке → прямоугольники (x, y, ширина, высота) в пикселях исходника."""
     with _lock:
         cv2, det, _rec = _get()
-        img = cv2.imread(str(path))
+        img = (cv2.imdecode(np.frombuffer(path, np.uint8), cv2.IMREAD_COLOR)
+               if isinstance(path, bytes) else cv2.imread(str(path)))
         if img is None:
             return []
         h, w = img.shape[:2]

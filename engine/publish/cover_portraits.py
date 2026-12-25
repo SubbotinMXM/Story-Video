@@ -28,9 +28,11 @@ CHECK_RU = """Слева образец, справа новый вариант.
 борода, очки. Чужое лицо, двойник, потеря характерной детали, сомнение в сходстве — false.
 2. same_gaze — сохранены направление взгляда и подача. Смотрел в камеру анфас — и здесь анфас со взглядом
 в объектив. Если на образце взгляд в сторону, сохраняй его. Сравнивай каждого героя с ним самим после перестановки.
-3. new_shot — другой снимок: отличаются мимика, поза, детали съёмки. Менять направление взгляда для этого не нужно.
-Перестановка разрешена. Положение на обложке, одежда и фон сами по себе не доказывают смену снимка.
-Точно та же голова, просто перенесённая на новое место, — false. Надписи не оценивай.
+3. new_shot — сравни сами портреты после мысленного совмещения лиц. Та же звезда, та же причёска,
+анфас, похожая улыбка и взгляд в камеру ожидаемы. Не требуй смены ракурса или эмоции. Достаточно
+заметной разницы в выражении глаз, линии улыбки, наклоне головы или светотени на лице.
+Если видна та же вырезанная голова со всеми деталями, ставь false: перестановка, перекраска,
+новый костюм, надпись или фон сами по себе не меняют снимок. Укажи конкретную деталь в why.
 Только JSON: {"portraits": [{"where": "где теперь", "why": "черты, куда смотрит на каждом снимке, отличие фото",
 "same_look": true/false, "same_gaze": true/false, "new_shot": true/false}]}."""
 
@@ -125,6 +127,34 @@ def matches(original: list, current: list) -> bool:
     return all(assign(k, set()) for k in range(len(original)))
 
 
+def _photo_similarity(reference: bytes, variant: Path, count: int) -> float | None:
+    """Сравниваем детали снимков независимо от места, масштаба и яркости лица."""
+    import cv2
+    import numpy as np
+
+    def crops(data: bytes) -> list:
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if image is None:
+            return []
+        out = []
+        for x, y, w, h in faces.face_boxes(data):
+            face = image[max(y, 0):y + h, max(x, 0):x + w]
+            if not face.size:
+                return []
+            out.append(cv2.resize(face, (128, 128)))
+        return out
+
+    if not variant.is_file() or not reference:
+        return None
+    before, after = crops(reference), crops(variant.read_bytes())
+    if len(before) != count or len(after) != count or not before:
+        return None
+    # Центральная часть без одежды и фона. Рамки детектора могут немного смещаться.
+    return max(float(cv2.matchTemplate(a, cv2.resize(b[20:108, 20:108], (size, size)),
+                                       cv2.TM_CCOEFF_NORMED).max())
+               for a in before for b in after for size in range(72, 107, 2))
+
+
 def problem(reference: bytes, original: list, variant: Path, llm, roles: list[str] | None = None) -> str:
     from engine.publish import cover
 
@@ -145,7 +175,7 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
         return "состав или внешность героев не совпадает с образцом"
     # Сходство SFace само по себе не отличает другой ракурс от копии того же снимка.
     closest = max(float(v @ r) for v in found for r in stars)
-    if closest >= 0.95:  # почти идентичный портрет, даже если его перенесли в другой угол
+    if closest >= 0.99999:  # практически один и тот же вектор, остальные пары проверяем визуально
         return "тот же снимок героя"
     sheet, layout = cover.contact_sheet(reference, [variant])
     if extras:
@@ -153,7 +183,7 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
         layout += (f". Слева направо на ОБРАЗЦЕ оцени только звёзд под номерами {slots}. "
                    f"Всего ответов: {len(stars)}. Случайные люди заменены намеренно, не включай их в ответ.")
     if closest >= SAME_PHOTO:
-        layout += ". Особенно внимательно проверь ракурсы: есть очень близкое совпадение лиц."
+        layout += ". Сходство лиц ожидаемо. Проверь, отличаются ли детали самих снимков."
     verdict = cover._ask_image(llm, "cover_portraits", CHECK_RU, layout, sheet)
     rows = verdict.get("portraits")
     if not isinstance(rows, list) or len(rows) != len(stars):
@@ -163,6 +193,14 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
             return "не подтверждено сходство с образцом"
         if row.get("same_gaze") is not True:
             return "изменилось направление взгляда героя"
-        if row.get("new_shot") is not True:
+        if not isinstance(row.get("new_shot"), bool):
+            return "не все портреты проверены"
+    disputed = any(not row["new_shot"] for row in rows)
+    if disputed or closest >= SAME_PHOTO:
+        similarity = _photo_similarity(reference, variant, len(original))
+        # Явная копия запрещена. В спорном диапазоне доверяем визуальной оценке.
+        if similarity is not None and similarity >= 0.985:
+            return "тот же снимок героя"
+        if disputed and (similarity is None or similarity >= 0.93):
             return "тот же снимок героя"
     return ""

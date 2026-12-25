@@ -390,6 +390,29 @@ class MakeCoverTest(unittest.TestCase):
         with mock.patch("engine.slides.faces.face_embeddings", return_value=[a]):
             self.assertTrue(cover_portraits.problem(b"ref", original, variant, self.cs.llm))
 
+    def test_same_person_is_not_proof_of_same_photo(self) -> None:
+        import numpy as np
+        from engine.publish import cover_portraits as cp
+
+        a, b = np.eye(2)
+        row = {"same_look": True, "same_gaze": True, "new_shot": False}
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[0.96 * a + 0.28 * b]), \
+                mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
+                mock.patch.object(cv, "_ask_image", return_value={"portraits": [row]}), \
+                mock.patch.object(cp, "_photo_similarity", return_value=0.84) as similarity:
+            def reason():
+                return cp.problem(b"ref", [a], self.tmp / "кадр.png", self.cs.llm)
+
+            self.assertEqual(reason(), "")
+            row["same_gaze"] = False
+            self.assertIn("взгляда", reason())
+            row["same_gaze"] = True
+            similarity.return_value = None
+            self.assertIn("снимок", reason())
+            similarity.return_value = 0.99
+            row["new_shot"] = True
+            self.assertIn("снимок", reason())
+
     def test_empty_people_cannot_request_new_presenters(self) -> None:
         bad = "Three adult television presenters. A new elderly man and a new blonde with a different face."
         data = {"prompt": bad, "people": [], "portraits": False, "text": ["НА ПЕРВОМ"], "original_text": []}
@@ -1135,6 +1158,31 @@ class PromptCapTest(unittest.TestCase):
 
 
 class TitleTest(unittest.TestCase):
+    def test_title_quotes_belong_to_show(self) -> None:
+        for t in ("«Аншлаг» потрясли 8 звёзд", "Кто ушёл из «Аншлага»", 'Шоу "Аншлаг"', "«А» и «Б»"):
+            self.assertEqual(cv._clean_title(t), t)
+        self.assertEqual(cv._clean_title('Аншлаг» потрясли 8 звёзд'), '«Аншлаг» потрясли 8 звёзд')
+        self.assertEqual(cv._clean_title('"8 звёзд «Аншлага»"'), "8 звёзд «Аншлага»")
+        self.assertFalse(cv._clean_title("Кто ушёл из «Аншлага"))
+        self.assertFalse(cv._clean_title("А" * 91 + " «Очень длинное название»"))
+        self.assertFalse(cv._clean_title("Неверно »потом«"))
+
+    def test_list_hook_survives_selection_and_wish(self) -> None:
+        donor = "💀 10 ТЕЛЕЗВЕЗД, КОТОРЫХ ВЫ НЕ УЗНАЕТЕ | Моргунова и Судец"
+        weak = "Светлана Моргунова — ИМПЕРАТРИЦА ЭКРАНА"
+        good = "Эскорт и смертельный финал: 10 кумиров экрана"
+        with mock.patch.object(cv, "_ask_text", return_value={"titles": [weak, good]}) as ask, \
+                mock.patch.object(cv, "keep_wish", return_value=[weak]):
+            self.assertEqual(cv.rewrite_title(None, donor, "ru"), good)
+            self.assertEqual(ask.call_count, 1)
+        self.assertEqual(cv._list_count("☠️ 8 звёзд «Аншлага»"), "8")
+        self.assertFalse(cv._early_count("«Аншлаг» потрясли 8 звёзд", "8"))
+        self.assertFalse(cv._early_count("Светлана Моргунова — 10 трагедий", "10"))
+        self.assertFalse(cv._early_count("100 звёзд", "10"))
+        self.assertFalse(cv._list_count("В 1988 году, 10 лет спустя"))
+        with mock.patch.object(cv, "_ask_text", side_effect=[{"title": weak}, {"title": good}]):
+            self.assertEqual(cv.rewrite_title(None, donor, "ru"), good)
+
     def test_variants_and_best_pick(self) -> None:
         asked = []
 

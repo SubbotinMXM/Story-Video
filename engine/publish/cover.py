@@ -661,12 +661,17 @@ def rewrite_title(llm, title: str, language: str, *, story: str = "", variants: 
     # уже сработала — её и обыгрываем (наш ролик — переписанный донор, суть та же). Так и тогда, когда факты донора
     # в рерайте заменены настоящими: решение пользователя 24.12.2026 — обложка и название всегда из оригинала
     user = f"Название ролика-донора (оно уже сработало — переделываем его): {title}"
+    if count := _list_count(title):
+        user += f"\nПодборка: сохрани {count} героев. Поставь число {count} в первые 40 символов."
     for _ in range(2):  # пустой ответ — спрашиваем ещё раз, иначе название донора вышло бы дословно
         if out := _make_title(llm, "title", user, language, variants=variants, original=title, story="",
                               prompts=prompts, notes=notes, wish=wish):
             return out
-    log("Название: нейросеть дважды не ответила — остаётся название донора")
-    return title
+    log("Название: дважды нет подходящих вариантов — остаётся название донора")
+    fallback = _clean_title(title)
+    if not fallback:
+        raise CoverError("не удалось получить название с парными кавычками")
+    return fallback
 
 
 def title_from_story(llm, story: str, language: str, *, variants: int = DEFAULT_TITLE_VARIANTS,
@@ -687,13 +692,21 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
     if not found:
         return ""
     found = _no_hedge_titles(llm, found, role, user, language, n, prompts)
+    count = _list_count(original)
+    if count:
+        found = [v for v in found if _early_count(v[0], count)]
+        if not found:
+            log(f"Название: потеряна подборка из {count} — прошу сохранить число в начале")
+            return ""
     found = _fresh_titles(llm, found, role, user, language, n, prompts, original)
     best, why = 0, ""
     if len(found) > 1:
         best, why = _pick_title(llm, found, original=original, story=story, language=language, prompts=prompts,
                                 wish=wish)
     title, keys = found[best]
-    title = _clean_title((keep_wish(llm, "название ролика", [title], wish, language) or [title])[0]) or title
+    edited = _clean_title((keep_wish(llm, "название ролика", [title], wish, language) or [title])[0])
+    if edited and (not count or _early_count(edited, count)):
+        title = edited
     log(f"Название: «{title}» ({len(title)} симв.)" + (f", ключевые слова: {', '.join(keys)}" if keys else "")
         + (f" — лучший из {len(found)}: {why}" if len(found) > 1 else ""))
     if notes is not None and len(found) > 1:
@@ -756,6 +769,8 @@ def _fresh_titles(llm, found: list[tuple[str, list[str]]], role: str, user: str,
                          + ". Перепиши ДРУГИМИ словами и другим построением: не больше двух слов донора подряд "
                            "(имена не в счёт), смысл и градус те же.")
         again = [v for v in _title_variants(data) if not hedging.found(v[0])]
+        if count := _list_count(original):
+            again = [v for v in again if _early_count(v[0], count)]
         fresh = [v for v in again if not copied_run(v[0], original)]
         if fresh:
             return fresh
@@ -818,9 +833,41 @@ def _pick_title(llm, found: list[tuple[str, list[str]]], *, original: str, story
     return (best if 0 <= best < len(found) else 0), str(data.get("reason") or "")[:200]
 
 
+def _list_count(title: str) -> str:
+    """Число героев подборки. Даты, возраст, суммы и проценты сюда не относятся."""
+    match = re.search(r"\b([1-9]\d?)\s+(?:(?:самых|известных|советских|российских|главных)\s+){0,2}"
+                      r"(?:(?:теле|кино|супер)?зв[её]зд|кумир|акт[её]р|артист|ведущ|знаменитост|певиц|"
+                      r"певц|извращенц|stars?\b|celebrities\b|actors\b)", title, re.I)
+    return match[1] if match else ""
+
+
+def _early_count(title: str, count: str) -> bool:
+    match = re.search(rf"(?<![\w.,]){count}(?!\w|[.,]\d|%)", title)
+    if not match or match.start() >= 40:
+        return False
+    lead = title[:match.start()].strip()
+    # «Аншлаг» потрясли 8 … и биографическое вступление вытесняют крючок.
+    return not re.match(r'^[^\w]*[«"][^»"]+[»"]\s|^[^\w]*[А-ЯЁ][а-яё]+ [А-ЯЁ][а-яё]+\s*[—–:-]', lead)
+
+
 def _clean_title(value: Any) -> str:
-    t = re.sub(r"\s+", " ", str(value or "")).strip().strip('"«»').strip()
-    return t[:100].rstrip()
+    t = re.sub(r"\s+", " ", str(value or "")).strip()
+    # Снимаем только обёртку всей строки. В «Аншлаг» потрясли … обе кавычки нужны.
+    for left, right in [('"', '"'), ("«", "»")]:
+        if t.startswith(left) and t.endswith(right) and t.count(left) == (2 if left == right else 1):
+            t = t[1:-1].strip()
+    if len(t) > 100:
+        t = t[:101].rsplit(" ", 1)[0].rstrip(" ,:—–-") if " " in t[:101] else t[:100]
+    if re.match(r"^[\w-]+»", t) and t.count("»") == t.count("«") + 1:
+        t = "«" + t
+    if len(t) > 100 or t.count('"') % 2:
+        return ""
+    depth = 0
+    for ch in t:
+        depth += (ch == "«") - (ch == "»")
+        if depth < 0:
+            return ""
+    return "" if depth else t
 
 
 def translate_text(llm, lines: list[str], language: str, *, prompts: dict | None = None) -> list[str]:
