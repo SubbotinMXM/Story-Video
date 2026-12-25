@@ -78,8 +78,9 @@ def pick_photo(paths: list[Path], reference_faces: list) -> Path | None:
         if not vecs or not faces.is_hero_shot(vecs, hero):
             continue
         main = max(vecs, key=lambda v: float(v @ hero))
-        if any(float(main @ r) >= SAME_PHOTO for r in reference_faces):
-            continue  # тот же кадр, что на образце
+        similarity = max((float(main @ r) for r in reference_faces), default=0.0)
+        if reference_faces and not faces.HERO_MATCH <= similarity < SAME_PHOTO:
+            continue  # чужой человек или тот же кадр, что на образце
         try:
             from PIL import Image
 
@@ -87,7 +88,7 @@ def pick_photo(paths: list[Path], reference_faces: list) -> Path | None:
                 area = im.size[0] * im.size[1]
         except Exception:
             continue
-        key = (len(vecs) == 1, float(main @ hero), area)  # один человек в кадре, узнан уверенно, крупнее
+        key = (len(vecs) == 1, similarity, float(main @ hero), area)  # один человек в кадре, узнан уверенно, крупнее
         if best_key is None or key > best_key:
             best, best_key = p, key
     return best

@@ -307,7 +307,11 @@ class MakeCoverTest(unittest.TestCase):
             found["names"] = names
             return {"Алла Пугачёва": photo, "Максим Галкин": None}
 
-        with mock.patch.object(cover_people, "find_photos", find), \
+        with mock.patch("engine.slides.faces.face_boxes", return_value=[]), \
+                mock.patch("engine.slides.faces.face_embeddings", return_value=[object()]), \
+                mock.patch.object(cv, "verify_people", lambda llm, ref, work, pp, ph, **k: (pp, ph)), \
+                mock.patch.object(cv.cover_portraits, "problem", return_value=""), \
+                mock.patch.object(cover_people, "find_photos", find), \
                 mock.patch.object(cv, "pick_best", lambda *a, **k: (0, True, "ок")):
             res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru",
                                 title="Охуевшие звёзды")
@@ -319,37 +323,64 @@ class MakeCoverTest(unittest.TestCase):
         self.assertIn("never censor", self.prompt)
         self.assertTrue(any("Максим Галкин" in n and "не нашлось" in n for n in res.notes))
 
-    def test_all_people_found_faces_hidden_and_copies_rejected(self) -> None:
-        """10.12: у Николаева генератор перерисовал кадр донора, хотя другое фото было. Теперь образец для генератора —
-        с размытыми лицами, а вариант с лицом из того же кадра бракуется."""
-        from engine.publish import cover_people
+    def test_portraits_checked_even_without_names(self) -> None:
+        from engine.publish import cover_portraits
 
-        self.people = [{"name": "Игорь Николаев", "where": "left"}]
-        photo = self.tmp / "nik.jpg"
-        photo.write_bytes(png_bytes(300, 300, noise=False))
-        hidden = []
-        copies = {"вариант1_1.png": True, "вариант1_2.png": False}
+        ref = png_bytes(800, 450, noise=False)
+        with mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 50, 50)]), \
+                mock.patch.object(cv, "more_people", return_value=[]) as more, \
+                mock.patch("engine.slides.faces.face_embeddings", return_value=[object()]), \
+                mock.patch.object(cover_portraits, "problem", side_effect=["другая причёска", ""]), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")) as pick:
+            res = cv.make_cover(self.cs, self.tmp, reference=ref, language="ru", title="Три телезвезды",
+                                story="Ведущий Леонид Якубович пришёл в студию.")
+        self.assertIn("Леонид Якубович", more.call_args.kwargs["title"])
+        self.assertIn("IDENTITY FIRST", self.prompt)
+        self.assertIn("direct eye contact", self.prompt)
+        self.assertEqual(self.refs[0], cv.data_uri(cv.to_jpeg(ref)))
+        self.assertEqual([v.name for v in pick.call_args.args[2]], ["вариант1_2.png"])
+        self.assertTrue(res.acceptable)
 
-        def hide(jpeg):
-            hidden.append(jpeg)
-            return b"HIDDEN"
+    def test_no_fallback_to_strangers(self) -> None:
+        with mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 50, 50)]), \
+                mock.patch.object(cv, "more_people", return_value=[]), \
+                mock.patch("engine.slides.faces.face_embeddings", return_value=[object()]), \
+                mock.patch.object(cv.cover_portraits, "problem", return_value="подмена") as check:
+            with self.assertRaisesRegex(cv.CoverError, "подмена"):
+                cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False),
+                              language="ru", title="Три звезды")
+        self.assertEqual(check.call_count, 3)
+        self.assertFalse((self.tmp / "обложка.jpg").exists())
 
-        def picked(llm, ref, clean, *a, **k):
-            self.clean = [v.name for v in clean]
-            return 0, True, "ок"
+    def test_portrait_needs_both_likeness_and_new_shot(self) -> None:
+        import numpy as np
+        from engine.publish import cover_portraits
 
-        with mock.patch.object(cover_people, "find_photos", lambda *a, **k: {"Игорь Николаев": photo}), \
-                mock.patch.object(cv, "hide_faces", hide), \
-                mock.patch.object(cv, "verify_people", lambda llm, ref, work, pp, ph, **k: (pp, ph)), \
-                mock.patch("engine.slides.faces.face_embeddings", lambda p: [object()]), \
-                mock.patch.object(cv, "copied_faces", lambda v, ref: copies.get(v.name, False)), \
-                mock.patch.object(cv, "pick_best", picked):
-            res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
-        self.assertEqual(len(hidden), 1)
-        self.assertEqual(self.refs[0], cv.data_uri(b"HIDDEN"), "генератор видит образец без лиц")
-        self.assertIn("deliberately blurred", self.prompt)
-        self.assertEqual(self.clean, ["вариант1_2.png"], "вариант с кадром донора не выбирается")
-        self.assertEqual(res.path.name, "обложка.jpg")
+        a, b = np.eye(2)
+        original = [a]
+        variant = self.tmp / "кадр.png"
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[0.8 * a + 0.6 * b]), \
+                mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
+                mock.patch.object(cv, "_ask_image") as ask:
+            for rows in ([], [{"same_look": True}], [{"same_look": False, "new_shot": True}],
+                         [{"same_look": True, "same_gaze": True, "new_shot": False},
+                         {"same_look": True, "same_gaze": False, "new_shot": True}]):
+                ask.return_value = {"portraits": rows}
+                self.assertTrue(cover_portraits.problem(b"ref", original, variant, self.cs.llm))
+            ask.return_value = {"portraits": [{"same_look": True, "same_gaze": True, "new_shot": True}]}
+            self.assertEqual(cover_portraits.problem(b"ref", original, variant, self.cs.llm), "")
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[a]):
+            self.assertTrue(cover_portraits.problem(b"ref", original, variant, self.cs.llm))
+
+    def test_faces_can_move_but_not_repeat(self) -> None:
+        import numpy as np
+        from engine.publish.cover_portraits import matches
+
+        a, b, c = np.eye(3)
+        self.assertTrue(matches([a, b, c], [c, a, b]))
+        self.assertFalse(matches([a, b, c], [a, a, c]))
+        self.assertFalse(matches([a, b], [a]))
+        self.assertFalse(matches([a, b], [a, b * 0.41]))
 
     def test_copy_of_reference_text_is_rewritten(self) -> None:
         """10.12: «ПРИЖАЛИ К СТЕНКЕ / БУНТ НА ПЕРВОМ» перенесли с образца дословно."""
@@ -489,15 +520,6 @@ class MakeCoverTest(unittest.TestCase):
         self.assertEqual([p["name"] for p in got], ["Константин Хабенский", "Юлия Меньшова"])
         self.assertIsNone(ph["Валерий Меньшов"])
         self.assertEqual(ph["Юлия Меньшова"].name, "yulia.jpg")
-
-    def test_hide_faces_without_faces_returns_same(self) -> None:
-        jpeg = cv.to_jpeg(png_bytes(800, 450, noise=True))
-        with mock.patch("engine.slides.faces.face_boxes", lambda p: []):
-            self.assertEqual(cv.hide_faces(jpeg), jpeg)
-        with mock.patch("engine.slides.faces.face_boxes", lambda p: [(100, 100, 200, 200)]):
-            out = cv.hide_faces(jpeg)
-        self.assertNotEqual(out, jpeg)
-        self.assertEqual(Image.open(io.BytesIO(out)).size, Image.open(io.BytesIO(jpeg)).size)
 
     def test_no_people_no_extra_refs(self) -> None:
         with mock.patch.object(cv, "pick_best", lambda *a, **k: (0, True, "ок")):
@@ -876,7 +898,7 @@ class CoverPromptsTest(unittest.TestCase):
             seen["system"] = system
             return {"prompt": "P" * 100, "text": ["X"]}
 
-        with mock.patch.object(cv, "_ask_image", ask):
+        with mock.patch.object(cv, "_ask_image", ask), mock.patch.object(cv, "_ask_text", return_value={}):
             cv.analyze(("k", "u", "m"), b"img", "ru", prompts={"analyze": "СВОЙ ПРОМПТ {язык}"})
         self.assertTrue(seen["system"].startswith("СВОЙ ПРОМПТ русский (ru)"))
 
@@ -888,7 +910,7 @@ class CoverPromptsTest(unittest.TestCase):
             return {"prompt": "P" * 100, "text": ["ОХУЕВШИЕ"], "people": [
                 {"name": "Алла Пугачёва", "where": "top"}, {"name": "алла пугачёва"}, {"name": ""}, "мусор"]}
 
-        with mock.patch.object(cv, "_ask_image", ask):
+        with mock.patch.object(cv, "_ask_image", ask), mock.patch.object(cv, "_ask_text", return_value={}):
             a = cv.analyze_full(("k", "u", "m"), b"img", "ru", context="Название: Звёзды")
         self.assertEqual(a["people"], [{"name": "Алла Пугачёва", "where": "top"}])
         self.assertEqual(a["text"], ["ОХУЕВШИЕ"])
@@ -909,7 +931,7 @@ class CoverPromptsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cv, "analyze_full", analyze), \
              mock.patch.object(cv, "to_jpeg", lambda b, *a: b), self.assertRaises(Stop):
-            cv.make_cover(cv.CoverSettings(api_key="k"), Path(tmp), reference=b"img", language="ru", story="Мастерскую затопило.",
+            cv.make_cover(cv.CoverSettings(api_key="k"), Path(tmp), reference=b"img", language="ru", story="Леонид Якубович пришёл. Мастерскую затопило.",
                           title="Обыск у художника")
         self.assertEqual(seen, ["Название: Обыск у художника"])
 
@@ -930,12 +952,12 @@ class CoverPromptsTest(unittest.TestCase):
             seen["system"], seen["user"] = system, user
             return {"prompt": "P" * 100, "text": [], "people": [{"name": "Пабло Эскобар", "where": "center"}]}
 
-        with mock.patch.object(cv, "_ask_image", ask):
+        with mock.patch.object(cv, "_ask_image", ask), mock.patch.object(cv, "_ask_text", return_value={}):
             a = cv.analyze_full(("k", "u", "m"), b"img", "ru", context="Название: Как жил Пабло Эскобар")
         self.assertEqual(a["people"][0]["name"], "Пабло Эскобар")
         self.assertIn("наркобарон", seen["system"])
         self.assertIn("ДРУГОЙ фотографии", seen["system"])
-        self.assertIn("имени из названия достаточно", seen["system"], "имя берётся из названия ролика")
+        self.assertIn("только подсказки", seen["system"])
         self.assertIn("СЛУЧАЙНЫЕ люди", seen["system"])
         self.assertIn("насекомые", seen["system"])
         self.assertIn("называй его по имени", seen["user"])

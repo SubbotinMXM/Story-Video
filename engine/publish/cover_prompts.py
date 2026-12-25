@@ -191,37 +191,37 @@ REAL_PEOPLE_RU = (
     '1) Ролик про КОНКРЕТНОГО узнаваемого человека — звезду, актёра, певца, политика, историческую личность, '
     'спортсмена, блогера, а также преступника, наркобарона, мафиози, маньяка, скандального бизнесмена (кого угодно '
     'известного, любой страны), и его лицо на обложке — это и есть крючок, на который кликают: тогда это тот же '
-    'человек и НЕ заменяй его другим. На нашей обложке он узнаваем, на том же месте, но на ДРУГОЙ фотографии: '
-    'другой снимок, ракурс, выражение лица, одежда, обстановка — внешность не переделывай и не выдумывай новую. '
-    'Имя бери из названия, текста ролика или подписи; если по лицу узнал не сразу — имени из названия достаточно '
-    '(лицо возьмётся с его настоящих фото). То же для других известных людей на образце (знаменитости, политики, '
+    'человек и НЕ заменяй его другим. На нашей обложке он узнаваем, на ДРУГОЙ фотографии: '
+    'другой снимок с тем же направлением взгляда, другая одежда — внешность не переделывай и не выдумывай новую. '
+    'Название и имена из сценария — только подсказки. Не подставляй героя рассказа вместо человека с фото. '
+    'То же для других известных людей на образце (знаменитости, политики, '
     'исторические личности — ныне живущие или жившие раньше), даже если ролик не только про них.\n'
     '2) СЛУЧАЙНЫЕ люди — ролик не про них (природа, насекомые, животные, места, предметы, вымышленные истории, '
     'быт; модели, «люди из стока», толпа, безымянные герои и жертвы): им внешность ПЕРЕДЕЛЫВАЕТСЯ — другие лица и '
     'причёски, чтобы обложка была уникальной. Они в "people" не попадают.\n'
-    '3) Не уверен, что это конкретный известный человек, а не случайный, — не называй (такой считается случайным '
-    'и заменяется другим).\n'
+    '3) В подборке звёзд проверь каждый крупный портрет слева направо. Даже если не уверен в имени, сохрани '
+    'этого героя по образцу, не делай его случайным. Для подборки или отдельной знаменитости добавь в JSON '
+    '"portraits": true даже при пустом people. В остальных случаях false. Опиши в промпте узнаваемую внешность '
+    'каждого: возраст, форму и объём причёски, цвет волос, усы, бороду, очки. Меняй места, но не эти признаки.\n'
     'В промпте называй известных людей по имени и пиши, что лица берутся с приложенных фото этих людей. '
     'Каждого перечисли в поле "people".')
 # больше отличий от образца у людей на обложке (просьба пользователя 07.12.2026): знаменитость узнаваема, но
 # выражение, поза и главное — одежда другого цвета; дописывается к разбору и выбору, в т.ч. к своим промптам
 DIFFER_RU = (
-    '\n\nОТЛИЧИЯ ОТ ОБРАЗЦА У ЛЮДЕЙ — ЧЕМ БОЛЬШЕ, ТЕМ ЛУЧШЕ, ПОКА ГЕРОЙ УЗНАВАЕМ: у КАЖДОГО человека на обложке '
+    '\n\nОТЛИЧИЯ ОТ ОБРАЗЦА У ЛЮДЕЙ — БЕЗ СМЕНЫ ОБРАЗА И ВЗГЛЯДА: у КАЖДОГО человека на обложке '
     '(и у знаменитостей, и у безымянных) одежда ДРУГОГО ЦВЕТА, чем на образце (красный пиджак → тёмно-синий, белая '
     'рубашка → чёрная, зелёное платье → бордовое; фасон и открытость наряда те же, меняется цвет и, если можно, '
-    'мелкие детали: галстук, принт, аксессуары). Знаменитость — другой снимок: другое выражение лица, другая поза '
-    'и поворот головы, другой ракурс, при возможности другой фон. Нельзя менять только выражение лица, оставив '
+    'мелкие детали: галстук, принт, аксессуары). Знаменитость — другой снимок: чуть другая мимика и поза плеч, без смены направления взгляда. Нельзя менять только выражение лица, оставив '
     'одежду того же цвета: так обложка выглядит копией. Цветокоррекция всей картинки (насыщенность, контраст, '
     'тон) остаётся как на образце — меняется цвет самой одежды, а не общая палитра. В промпте назови новый цвет '
     'одежды каждого героя прямо («navy blue suit jacket instead of red»).'
     # 10.12.2026 (замечания пользователя к «Бунт на Первом», «Допрос слили», «Последний звонок»)
-    '\nЗНАМЕНИТОСТЬ — ТОЛЬКО С ЕЁ ДРУГОГО ФОТО, НИКОГДА НЕ ТОТ ЖЕ КАДР С ОБРАЗЦА: лицо, причёска, поворот головы и '
-    'кадрирование героя берутся с приложенного настоящего фото этого человека, а не перерисовываются с образца. '
-    'Та же голова в том же ракурсе, что на образце, — это брак, даже если цвет одежды другой.'
-    '\nДВА И БОЛЬШЕ ГЕРОЕВ — ПОМЕНЯЙ ИХ МЕСТАМИ: другой порядок слева направо, чем на образце (Хабенский был в '
-    'центре — ставь его слева или справа; Малахов слева, Киркоров справа — наоборот). Самый крупный герой может '
-    'остаться самым крупным, но на другой стороне. Один герой — поверни его в другую сторону или переставь на '
-    'другую половину кадра, если надписи от этого не страдают.'
+    '\nЗНАМЕНИТОСТЬ — ТОЛЬКО С ЕЁ ДРУГОГО ФОТО, НИКОГДА НЕ ТОТ ЖЕ КАДР С ОБРАЗЦА: сохрани формат портрета, крупность, '
+    'эмоцию и направление взгляда КАЖДОГО героя. Смотрит в камеру — и на новом снимке смотрит в камеру. '
+    'Анфас остаётся анфас. Взгляд в сторону уместен, если так у этого героя на образце. Не разворачивай всех '
+    'друг к другу ради отличий. Для каждого укажи это в промпте. Дополнительное фото помогает узнать человека, '
+    'направление взгляда бери с образца. Копировать голову с образца нельзя даже при смене цвета одежды.'
+    '\nДвух и более героев можно поменять местами, сохранив их внешность, одежду по типу и взгляд каждого.'
     '\nФОН И ВТОРОСТЕПЕННОЕ — ТОЖЕ ДРУГИЕ, ПРИ ТОМ ЖЕ СМЫСЛЕ: второстепенные люди (оператор, врачи, охрана, толпа) — '
     'в другой одежде другого цвета, с другой причёской, в другой позе; техника и транспорт другой модели, цвета '
     'или с другого ракурса (другая скорая помощь, другая камера, другой стол, другие экраны в студии); тот же тип '
@@ -293,8 +293,8 @@ NO_FICTION_EN = ("Never add any caption, label, badge, watermark or visual cue s
 REAL_PEOPLE_EN = (
     "REAL PEOPLE (overrides any rule about new or different people): the following real public figures appear in "
     "the reference and must stay the SAME, clearly recognizable people — but from a different photo of them "
-    "(different pose, angle, expression and an outfit in a different color than in the reference; with two or more "
-    "of them, in a different left-to-right order), "
+    "(fresh shot with the same gaze and framing, an outfit in a different color; with two or more "
+    "of them, optionally swap positions), "
     "never replaced by look-alikes or random people. "
     "Take each face and likeness from the attached photo of that person:")
 PROFANITY_EN = ("Render every text line exactly as given, including profanity and obscene words: never censor them, "
@@ -366,7 +366,7 @@ FORMAT: dict[str, str] = {
                 'по-английски, каждое — что именно и как: цвет, добавить/убрать, другая модель, другая сторона>", …], '
                 '"people": [{"name": "<полное имя известного человека, как его ищут в интернете>", '
                 '"where": "<где он будет на НАШЕЙ обложке, по-английски: left / center / right / top row, 2nd from left …; при '
-                'двух и больше героях — другое место, чем на образце>"}, …] '
+                'двух и больше героях можно поменять их местами>"}, …] '
                 '(пусто [], если известных людей на образце нет)}'),
     "concept": '\n\nОтвет — только JSON: {"prompt": "<промпт для генератора>", "text": ["строка 1 надписи", …]}',
     "pick": ('\n\nФон и второстепенные люди скопированы с образца почти один в один (тот же оператор, та же скорая с '
@@ -426,14 +426,12 @@ COLOR_EN = ("COLOR GRADING (overrides any 'bright / saturated / high-contrast' w
 DIFFER_EN = ("DIFFERENCES FROM THE REFERENCE (overrides any wish to match the reference's outfits): every person "
              "wears clothing in a DIFFERENT COLOR than in the reference (red jacket -> navy, white shirt -> black, "
              "green dress -> burgundy; same cut and same level of exposure, only the color and small details such as "
-             "tie, print or accessories change). Recognizable real people also get a different expression, a different "
-             "head turn and pose, a different angle and, if possible, a different background. Do not change only the "
-             "facial expression while keeping the same colored clothes. The overall color grading of the picture "
-             "stays as in the reference; only the garments' own colors change.\n"
-             "Real public figures: take the face, hairstyle, head turn and crop ONLY from the attached photo of that "
-             "person, never redraw the head from the reference picture — the same head at the same angle as in the "
-             "reference is a failure. With two or more real people, put them in a DIFFERENT left-to-right order "
-             "than in the reference (swap places). Secondary people and background details also differ while keeping "
+             "tie, print or accessories change). Use different photos of public figures, keeping their iconic look. "
+             "Keep EACH original subject's gaze and framing even if a supplemental photo differs. A frontal portrait "
+             "with eye contact stays frontal, looking directly into the camera. Preserve side glances where present. "
+             "Use fresh expressions, shoulder poses and wardrobe details. Never just paste the original head. "
+             "You may swap positions while preserving each person's gaze. Keep the overall color grading. "
+             "Secondary people and background details also differ while keeping "
              "the same meaning: different clothes and hair on the camera operator, paramedics, crowd; a different "
              "model, color or angle of vehicles and equipment (another ambulance, another camera, other studio "
              "screens).")
