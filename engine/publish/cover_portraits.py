@@ -35,10 +35,31 @@ CHECK_RU = """Слева образец, справа новый вариант.
 "same_look": true/false, "same_gaze": true/false, "new_shot": true/false}]}."""
 
 
-def cast_title(title: str) -> bool:
-    """Подсказка для старых обложек, где разбор не отличал звёзд от безымянных людей."""
-    return bool(re.search(r"телезв[её]зд|зв[её]зд[а-я]*\s+(?:ссср|тв|эстрады|шоу|кино|телевидения|аншлага)|"
-                          r"знаменитост|телеведущ|артист|celebrities|celebrity|movie stars", title, re.I))
+def cast_subject(title: str, prompt: str) -> bool:
+    """Признаки подборки знаменитостей даже при ошибочном «известных людей нет» в том же ответе."""
+    prompt = re.sub(r"\b(?:no|not|without) (?:any |a |real |recognizable |known )*(?:public figures?|celebrities|celebrity)\b",
+                    "", prompt, flags=re.I)
+    return bool(re.search(r"телезв[её]зд|зв[её]зд[а-я]*\s+[«\"“]?(?:ссср|тв|эстрады|шоу|кино|телевидения|аншлага)|"
+                          r"знаменитост|телеведущ|зв[её]зд[а-я]*\s+первого канала|артист[а-я]*\s+(?:ссср|эстрады)|"
+                          r"celebrity|celebrities|movie stars|public figures?|(?:tv|television) (?:presenters?|"
+                          r"personalities|hosts?|entertainers?|stars?)|entertainment personalities",
+                          title + "\n" + prompt, re.I))
+
+
+def portrait_prompt(shown: str, block: str, *, redo: bool = False) -> str:
+    """Описание внешности из свободного ответа не используем: оно может требовать заменить всех людей."""
+    from engine.publish.cover_prompts import BODY_EN, COLOR_EN, NO_FICTION_EN, PROFANITY_EN, SAFETY_EN
+
+    parts = [PORTRAITS_EN,
+             "Edit image 1 into a fresh 16:9 YouTube thumbnail. It is the authority for identity, original visual "
+             "medium, framing, emotional hook, subject scale, placement, lighting and typography. Preserve all "
+             "featured people even when no name is supplied. Use secondary photos only for the matching person. "
+             "Keep the number and hierarchy of portraits. Change clothing colors, vary the background details "
+             "within the same setting. Never copy and paste heads. Keep text clear of faces.",
+             "Take another shot: vary natural expression and shoulder pose while keeping gaze." if redo else "",
+             block, "Replace the lettering with ONLY the following lines, spelled exactly, matching the original "
+             "font, scale, colors and position: " + shown, PROFANITY_EN, COLOR_EN, BODY_EN, NO_FICTION_EN, SAFETY_EN]
+    return "\n\n".join(part for part in parts if part)
 
 
 def cast_hint(story: str) -> str:

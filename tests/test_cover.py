@@ -372,7 +372,23 @@ class MakeCoverTest(unittest.TestCase):
         with mock.patch("engine.slides.faces.face_embeddings", return_value=[a]):
             self.assertTrue(cover_portraits.problem(b"ref", original, variant, self.cs.llm))
 
+    def test_empty_people_cannot_request_new_presenters(self) -> None:
+        bad = "Three adult television presenters. A new elderly man and a new blonde with a different face."
+        data = {"prompt": bad, "people": [], "portraits": False, "text": ["НА ПЕРВОМ"], "original_text": []}
+        with mock.patch.object(cv, "analyze_full", return_value=data), \
+                mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 80, 80)] * 3), \
+                mock.patch("engine.slides.faces.face_embeddings", return_value=[object()] * 3), \
+                mock.patch.object(cv, "more_people", return_value=[]), \
+                mock.patch.object(cv.cover_portraits, "problem", return_value=""), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")):
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertIn("IDENTITY FIRST", self.prompt)
+        self.assertIn("НА ПЕРВОМ", self.prompt)
+        self.assertNotIn("A new elderly man", self.prompt)
+        self.assertNotIn("NEW, different individual", self.prompt)
+
     def test_anonymous_people_keep_the_old_rules(self) -> None:
+        self.assertFalse(cv.cover_portraits.cast_subject("Встреча в пути", "No recognizable public figures."))
         ref = png_bytes(800, 450, noise=False)
         with mock.patch.object(cv, "more_people", side_effect=AssertionError("не подборка звёзд")), \
                 mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")), \

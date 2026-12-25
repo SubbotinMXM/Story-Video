@@ -1634,8 +1634,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
     portraits = bool(ref and (people or info.get("portraits")))
-    # Старые разборы без поля portraits: проверяем подборки звёзд, но не любое упоминание звёзд в названии.
-    if ref and not portraits and info.get("portraits") is None and cover_portraits.cast_title(title):
+    # Модель может одновременно написать «три телеведущих» и «заменить людей». Не доверяем пустому people.
+    if ref and not portraits and cover_portraits.cast_subject(title, prompt):
         from engine.slides import faces
 
         portraits = bool(faces.face_boxes(work / "образец.jpg"))
@@ -1666,17 +1666,17 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                             " — у каждого другое настоящее фото"))
     block, people_files = people_block(people, photos)
     back = list(info.get("background") or [])
-    if ref and back:  # фон: конкретный список отличий, иначе генератор копирует фон с картинки образца
+    if ref and back and not portraits:  # фон: конкретный список отличий, иначе генератор копирует фон с картинки образца
         block = background_block(back) + ("\n\n" + block if block else "")
     asked = str(info.get("wish_en") or "").strip()
     if asked:  # иначе генератор перерисует прежнюю деталь (старую дату на календаре) с картинки образца
         block = (block + "\n\n" if block else "") + "REQUESTED CHANGE (overrides the reference): " + asked
-    full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
     if portraits:
-        full = cover_portraits.PORTRAITS_EN + "\n" + full
-        if _redo:
-            full = ("Fresh portrait shots: preserve each original gaze, vary expression, shoulders and clothing. "
-                    "Keep each original face and signature hairstyle. Do not copy and paste heads.\n" + full)
+        if cs.model in NO_REFERENCE_MODELS:
+            raise CoverError("для сверки портретов нужна модель с поддержкой образца")
+        full = cover_portraits.portrait_prompt(shown, block, redo=bool(_redo))
+    else:
+        full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
     # Даже с другими фото образец остаётся эталоном внешности: у звезды бывают и нетипичные образы.
     refs = ([data_uri(ref)] if ref else []) + [data_uri(f.read_bytes()) for f in people_files]
     ref_faces: list = []
@@ -1693,20 +1693,18 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     calmed = False  # фильтр не пропустил настроенный вариант — работаем спокойным
 
     def calm_request() -> tuple[str, list[str]]:
-        from engine.publish.cover_prompts import (DIFFER_EN, PROFANITY_EN, REAL_PEOPLE_CALM_EN, SAFE_RETRY_EN,
+        from engine.publish.cover_prompts import (DIFFER_EN, PROFANITY_EN, SAFE_RETRY_EN,
                                                   SAFETY_EN, THUMB_RULES_EN)
 
+        if portraits:
+            return SAFE_RETRY_EN + "\n\n" + cover_portraits.portrait_prompt(shown, block), refs
         if not info.get("calm_prompt"):  # один раз: повтор задачи ждёт те же картинки, а не платит заново
             keep(calm_prompt=calm_prompt(cs.llm, prompt))
-        with_ref = portraits
-        calm_block, calm_files = people_block(people, photos, header=REAL_PEOPLE_CALM_EN, with_ref=with_ref)
-        parts = [SAFE_RETRY_EN, str(info["calm_prompt"]), calm_block,
-                 cover_portraits.PORTRAITS_EN if portraits else "",
+        parts = [SAFE_RETRY_EN, str(info["calm_prompt"]),
                  "REQUESTED CHANGE (overrides the reference): " + asked if asked else "",
                  "Text on the thumbnail, line by line, spelled exactly: " + shown,
                  DIFFER_EN, PROFANITY_EN, SAFETY_EN, THUMB_RULES_EN]
-        images = ([data_uri(ref)] if with_ref else []) + [data_uri(f.read_bytes()) for f in calm_files]
-        return "\n\n".join(x for x in parts if x), images
+        return "\n\n".join(x for x in parts if x), []
 
     for rnd in range(1, MAX_ROUNDS + 1):
         if cancel:
@@ -1714,7 +1712,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         step(0.15 + 0.35 * (rnd - 1), f"Обложка: генерирую {cs.variants} вариант(а/ов)" + (f", круг {rnd}" if rnd > 1 else "") + "…")
         try:
             tag = f"вариант{rnd}" + ("_повтор" if _redo and portraits else "")
-            got = generate(cs, full, refs, work, tag, cs.variants, cancel=cancel,
+            got = generate(cs, full, refs, work, tag, cs.variants, cancel=cancel, edit_only=portraits,
                            progress=lambda p, m: progress and progress(0.15 + 0.3 * p, m), calm=calm_request)
         except CoverError as exc:
             if not variants:
@@ -1738,7 +1736,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                          "сделан спокойный вариант (надписи те же)")
             try:
                 got = generate(replace(cs, variants=REDO_VARIANTS), full, refs, work, f"вариант{rnd}{CALM_TAG}",
-                               REDO_VARIANTS, cancel=cancel, edit_only=False)
+                               REDO_VARIANTS, cancel=cancel, edit_only=portraits)
             except CoverError:
                 got = []
             got = drop_unsafe(cs.llm, got, notes)
