@@ -75,8 +75,8 @@ def _get():
     return _models
 
 
-def face_embeddings(path: Path) -> list[np.ndarray]:
-    """Лица на картинке (крупные сначала) → нормированные векторы SFace."""
+def face_embeddings(path: Path, *, left_to_right: bool = False) -> list[np.ndarray]:
+    """Лица на картинке (крупные сначала, для обложек — по центру лица слева направо) → нормированные векторы SFace."""
     with _lock:  # детектор OpenCV не потокобезопасен
         cv2, det, rec = _get()
         img = cv2.imread(str(path))
@@ -99,8 +99,9 @@ def face_embeddings(path: Path) -> list[np.ndarray]:
             vec = rec.feature(rec.alignCrop(img, face)).flatten().astype(np.float32)
             norm = float(np.linalg.norm(vec))
             if norm > 0:
-                out.append((fw * fh, vec / norm))
-    return [vec for _area, vec in sorted(out, key=lambda x: -x[0])]
+                order = float(face[0]) + fw / 2 if left_to_right else -fw * fh
+                out.append((order, vec / norm))
+    return [vec for _order, vec in sorted(out, key=lambda x: x[0])]
 
 
 def face_boxes(path: Path) -> list[tuple[int, int, int, int]]:

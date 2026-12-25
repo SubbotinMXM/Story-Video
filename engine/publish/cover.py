@@ -1378,8 +1378,8 @@ def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: 
         state = json.loads(state_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         state = {}
-    # подпись задачи (повтор после сбоя ждёт те же задачи): с одним образцом — как раньше, с фото людей — все картинки
-    ref_sig: Any = (refs[:1] and refs[0][-200:]) if len(refs) <= 1 else [r[-200:] for r in refs]
+    # При одинаковом фоне хвосты JPEG могут совпасть, хотя лица разные. Сверяем образцы целиком.
+    ref_sig = [hashlib.sha256(r.encode()).hexdigest() for r in refs]
     sig = hashlib.sha1(json.dumps([prompt, ref_sig, cs.model], ensure_ascii=False).encode()).hexdigest()[:10]
 
     def save() -> None:
@@ -1398,7 +1398,8 @@ def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: 
             key = f"{tag}-{sig}-{n}"
             dest = work / f"{tag}_{n}.png"
             rec = state.get(key) or {}
-            if rec.get("done") and dest.is_file():
+            # Один и тот же путь мог занять вариант другого задания. Берём старый заказ без повторной оплаты.
+            if rec.get("done") and dest.is_file() and rec.get("sha256") == hashlib.sha256(dest.read_bytes()).hexdigest():
                 out.append(dest)
                 continue
             if rec.get("job_id") and not rec.get("failed"):
@@ -1498,7 +1499,8 @@ def _generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: 
                 if status == "succeeded":
                     url = _output_url(job)
                     if url and client.download(url, dest):
-                        state[key].update(done=True, url=url, cost=job.get("cost_usd_cents"))
+                        state[key].update(done=True, url=url, cost=job.get("cost_usd_cents"),
+                                          sha256=hashlib.sha256(dest.read_bytes()).hexdigest())
                         out.append(dest)
                     else:
                         errors.append("готовая картинка не скачалась")
@@ -1633,19 +1635,30 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
-    portraits = bool(ref and (people or info.get("portraits")))
-    # Модель может одновременно написать «три телеведущих» и «заменить людей». Не доверяем пустому people.
-    if ref and not portraits and cover_portraits.cast_subject(title, prompt):
-        from engine.slides import faces
+    from engine.slides import faces
 
-        portraits = bool(faces.face_boxes(work / "образец.jpg"))
-    # Подсказки из сценария получает только сверка лиц. Надпись уже готова, разбору образца этих имён не даём.
-    if portraits:
+    ref_faces = faces.face_embeddings(work / "образец.jpg", left_to_right=True) if ref else []
+    expected = len(people) or int(bool(info.get("portraits") or cover_portraits.cast_subject(title, prompt)))
+    if ref and not ref_faces and (people or info.get("portraits")):
+        raise CoverError("не удалось сверить лица героев на образце — обложку не ставлю")
+    roles = []
+    if ref_faces:
+        # Имена получают только проверки лиц. В разбор надписи и в промпт сюжета сценарий не попадает.
         hints = cover_portraits.cast_hint(story)
         identity = title + (" / Возможные имена из текста: " + hints if hints else "")
-        if info.get("portraits_checked") != identity:
-            people = more_people(cs.llm, ref, work / "образец.jpg", people, title=identity)
-            keep(people=people, portraits_checked=identity, portraits=True)
+        stamp = hashlib.sha1((source_key + identity).encode()).hexdigest()
+        roles = info.get("face_roles") if info.get("roles_key") == stamp else None
+        if not cover_portraits.valid_roles(roles, len(ref_faces), expected):
+            roles = cover_portraits.classify(cs.llm, ref, len(ref_faces), identity, expected)
+            keep(face_roles=roles, roles_key=stamp)
+    portraits = "star" in roles
+    mixed = portraits and "extra" in roles
+    if mixed:
+        # Нельзя привязать имя к месту в новой раскладке. Для смешанных сцен указываем позиции на оригинале.
+        people = []
+    elif portraits and info.get("portraits_checked") != identity:
+        people = more_people(cs.llm, ref, work / "образец.jpg", people, title=identity)
+        keep(people=people, portraits_checked=identity, portraits=True)
     photos: dict[str, Path | None] = {}
     if people:
         from engine.publish import cover_people
@@ -1665,6 +1678,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                          + (f" (другое фото не нашлось: {', '.join(missing)} — лицо взято с образца)" if missing else
                             " — у каждого другое настоящее фото"))
     block, people_files = people_block(people, photos)
+    if roles:
+        block = cover_portraits.role_block(roles) + ("\n" + block if block else "")
     back = list(info.get("background") or [])
     if ref and back and not portraits:  # фон: конкретный список отличий, иначе генератор копирует фон с картинки образца
         block = background_block(back) + ("\n\n" + block if block else "")
@@ -1679,13 +1694,6 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
     # Даже с другими фото образец остаётся эталоном внешности: у звезды бывают и нетипичные образы.
     refs = ([data_uri(ref)] if ref else []) + [data_uri(f.read_bytes()) for f in people_files]
-    ref_faces: list = []
-    if portraits:
-        from engine.slides import faces
-
-        ref_faces = faces.face_embeddings(work / "образец.jpg")
-        if not ref_faces:
-            raise CoverError("не удалось сверить лица героев на образце — обложку не ставлю")
     variants: list[Path] = []
     text_ok: dict[Path, tuple[bool, str]] = {}
     face_hit: dict[Path, str] = {}  # надпись на лице — такой вариант не ставим никогда
@@ -1711,7 +1719,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             cancel.check()
         step(0.15 + 0.35 * (rnd - 1), f"Обложка: генерирую {cs.variants} вариант(а/ов)" + (f", круг {rnd}" if rnd > 1 else "") + "…")
         try:
-            tag = f"вариант{rnd}" + ("_повтор" if _redo and portraits else "")
+            tag = f"вариант{rnd}" + ("_повтор" if _redo and roles else "")
             got = generate(cs, full, refs, work, tag, cs.variants, cancel=cancel, edit_only=portraits,
                            progress=lambda p, m: progress and progress(0.15 + 0.3 * p, m), calm=calm_request)
         except CoverError as exc:
@@ -1740,10 +1748,10 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             except CoverError:
                 got = []
             got = drop_unsafe(cs.llm, got, notes)
-        if portraits and got:
+        if roles and got:
             good = []
             for v in got:
-                reason = cover_portraits.problem(ref, ref_faces, v, cs.llm)
+                reason = cover_portraits.problem(ref, ref_faces, v, cs.llm, roles)
                 if reason:
                     notes.append(f"{v.name}: {reason}")
                     log(f"Обложка: {notes[-1]}")
@@ -1802,8 +1810,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             if fixed is None:
                 raise TextOnFace(f"надпись «{hit}» заходит на лицо во всех вариантах и после правки — такую "
                                  f"обложку не ставлю")
-            if portraits:
-                reason = cover_portraits.problem(ref, ref_faces, fixed, cs.llm)
+            if roles:
+                reason = cover_portraits.problem(ref, ref_faces, fixed, cs.llm, roles)
                 if reason:
                     raise CoverError(f"при правке надписи изменились портреты: {reason}")
             variants.append(fixed)
@@ -1866,7 +1874,13 @@ def translate_cover(cs: CoverSettings, image: Path, text: list[str], language: s
     clear = [v for v in got if not text_on_face(v, code, new)]  # перевод длиннее — надпись могла наехать на лицо
     if not clear:
         raise TextOnFace(f"перевод на {code}: надпись заходит на лицо во всех вариантах — такую обложку не ставлю")
-    got = clear
+    # Переводим уже проверенную картинку: все лица, включая заменённых статистов, должны остаться её же.
+    from engine.slides import faces
+
+    original = faces.face_embeddings(image)
+    got = [v for v in clear if not original or cover_portraits.matches(original, faces.face_embeddings(v))]
+    if not got:
+        raise CoverError("при переводе надписи изменились лица — обложку не ставлю")
     best, _ok, why = pick_best(cs.llm, to_jpeg(image.read_bytes()), got, new, code, prompts=cs.prompts)
     dest = save_for_youtube(got[best], work / f"обложка_{code}.jpg")
     log(f"Обложка: перевод на {code} — {dest.name} ({why})")

@@ -1,4 +1,4 @@
-"""Проверка портретов на обложке: каждому лицу образца соответствует своё лицо на новом снимке."""
+"""Проверка портретов на обложке: у звёзд меняется снимок, у случайных людей — лицо."""
 
 from __future__ import annotations
 
@@ -35,6 +35,43 @@ CHECK_RU = """Слева образец, справа новый вариант.
 "same_look": true/false, "same_gaze": true/false, "new_shot": true/false}]}."""
 
 
+ROLES_RU = """Ты проверяешь только роль каждого лица на исходной обложке. Иди слева направо по центру лица.
+star — реальный известный человек. В подборке звёзд не нужно знать точное имя, чтобы отметить звезду.
+extra — случайный человек, статист, модель или вымышленный персонаж. Рядом со звездой могут быть обычные люди.
+Не приписывай имена по одному лишь упоминанию в тексте или заголовке. При сомнении — unknown.
+Только JSON: {"roles": ["star", "extra"]}. Одна роль на каждый указанный портрет, без пропусков."""
+
+
+def valid_roles(roles, count: int, expected: int) -> bool:
+    return (isinstance(roles, list) and len(roles) == count and all(r in ("star", "extra") for r in roles)
+            and roles.count("star") >= expected)
+
+
+def classify(llm, reference: bytes, count: int, hints: str, expected: int) -> list[str]:
+    """Роли относятся к лицам оригинала. Позиции из people относятся к НОВОЙ картинке и здесь не годятся."""
+    from engine.publish import cover
+
+    user = f"В кадре крупных лиц: {count}. Подсказки только для сверки лиц: {hints[:1500]}"
+    if expected:
+        user += "\nЕсть признаки обложки со знаменитостями. Проверь каждого отдельно."
+    for _ in range(2):
+        data = cover._ask_image(llm, "cover_face_roles", ROLES_RU, user, reference)
+        roles = data.get("roles")
+        if valid_roles(roles, count, expected):
+            return roles
+        user += "\nРазбор неполный или противоречивый. Ещё раз сверь все лица с оригиналом, не угадывай."
+    raise cover.CoverError("не удалось отличить знаменитостей от случайных людей — обложку не ставлю")
+
+
+def role_block(roles: list[str]) -> str:
+    lines = ["Roles in image 1, left to right by face center. Keep these roles even when swapping positions:"]
+    for i, role in enumerate(roles, 1):
+        action = ("SAME public figure, new photograph, preserve gaze and signature features" if role == "star" else
+                  "REPLACE this anonymous person with a different individual, new face and hairstyle, same role")
+        lines.append(f"{i}. {action}.")
+    return "\n".join(lines)
+
+
 def cast_subject(title: str, prompt: str) -> bool:
     """Признаки подборки знаменитостей даже при ошибочном «известных людей нет» в том же ответе."""
     prompt = re.sub(r"\b(?:no|not|without) (?:any |a |real |recognizable |known )*(?:public figures?|celebrities|celebrity)\b",
@@ -53,7 +90,7 @@ def portrait_prompt(shown: str, block: str, *, redo: bool = False) -> str:
     parts = [PORTRAITS_EN,
              "Edit image 1 into a fresh 16:9 YouTube thumbnail. It is the authority for identity, original visual "
              "medium, framing, emotional hook, subject scale, placement, lighting and typography. Preserve all "
-             "featured people even when no name is supplied. Use secondary photos only for the matching person. "
+             "public figures even when no name is supplied. Use secondary photos only for the matching person. "
              "Keep the number and hierarchy of portraits. Change clothing colors, vary the background details "
              "within the same setting. Never copy and paste heads. Keep text clear of faces.",
              "Take another shot: vary natural expression and shoulder pose while keeping gaze." if redo else "",
@@ -88,22 +125,38 @@ def matches(original: list, current: list) -> bool:
     return all(assign(k, set()) for k in range(len(original)))
 
 
-def problem(reference: bytes, original: list, variant: Path, llm) -> str:
+def problem(reference: bytes, original: list, variant: Path, llm, roles: list[str] | None = None) -> str:
     from engine.publish import cover
 
+    roles = roles if roles is not None else ["star"] * len(original)
+    if len(roles) != len(original) or any(r not in ("star", "extra") for r in roles):
+        return "не все лица разобраны"
     current = faces.face_embeddings(variant)
-    if not matches(original, current):
+    if len(current) != len(original):
+        return "изменилось количество лиц"
+    stars = [v for v, role in zip(original, roles) if role == "star"]
+    extras = [v for v, role in zip(original, roles) if role == "extra"]
+    if any(float(v @ r) >= faces.SAME_PERSON for v in current for r in extras):
+        return "на обложке осталось лицо случайного человека с образца"
+    if not stars:
+        return ""
+    found = [v for v in current if any(float(v @ r) >= faces.HERO_MATCH for r in stars)]
+    if not matches(stars, found):
         return "состав или внешность героев не совпадает с образцом"
     # Сходство SFace само по себе не отличает другой ракурс от копии того же снимка.
-    closest = max(float(v @ r) for v in current for r in original)
+    closest = max(float(v @ r) for v in found for r in stars)
     if closest >= 0.95:  # почти идентичный портрет, даже если его перенесли в другой угол
         return "тот же снимок героя"
     sheet, layout = cover.contact_sheet(reference, [variant])
+    if extras:
+        slots = ", ".join(str(i) for i, role in enumerate(roles, 1) if role == "star")
+        layout += (f". Слева направо на ОБРАЗЦЕ оцени только звёзд под номерами {slots}. "
+                   f"Всего ответов: {len(stars)}. Случайные люди заменены намеренно, не включай их в ответ.")
     if closest >= SAME_PHOTO:
         layout += ". Особенно внимательно проверь ракурсы: есть очень близкое совпадение лиц."
     verdict = cover._ask_image(llm, "cover_portraits", CHECK_RU, layout, sheet)
     rows = verdict.get("portraits")
-    if not isinstance(rows, list) or len(rows) != len(original):
+    if not isinstance(rows, list) or len(rows) != len(stars):
         return "не все портреты проверены"
     for row in rows:
         if not isinstance(row, dict) or row.get("same_look") is not True:
