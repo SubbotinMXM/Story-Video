@@ -17,6 +17,8 @@ PORTRAITS_EN = (
     "accessories, lookalikes or blended identities. Match each original gaze, head orientation and framing. "
     "Keep direct eye contact with the camera if present. Never turn people toward each other just for variety. "
     "Take fresh shots with different expressions, shoulder positions and wardrobe. Swapping places is optional. "
+    "Keep the original portrait scale, emotional tone, number of subjects and overall composition. Move each "
+    "person with their own signature accessories. Do not mix their features, hairstyles or outfits. "
     "These identity rules override any instruction to change the featured faces or hair."
 )
 
@@ -31,6 +33,12 @@ CHECK_RU = """Слева образец, справа новый вариант.
 Точно та же голова, просто перенесённая на новое место, — false. Надписи не оценивай.
 Только JSON: {"portraits": [{"where": "где теперь", "why": "черты, куда смотрит на каждом снимке, отличие фото",
 "same_look": true/false, "same_gaze": true/false, "new_shot": true/false}]}."""
+
+
+def cast_title(title: str) -> bool:
+    """Подсказка для старых обложек, где разбор не отличал звёзд от безымянных людей."""
+    return bool(re.search(r"телезв[её]зд|зв[её]зд[а-я]*\s+(?:ссср|тв|эстрады|шоу|кино|телевидения|аншлага)|"
+                          r"знаменитост|телеведущ|артист|celebrities|celebrity|movie stars", title, re.I))
 
 
 def cast_hint(story: str) -> str:

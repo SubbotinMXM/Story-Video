@@ -610,7 +610,8 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
     background = [b for b in _background(data.get("background_changes")) if not hedging.fiction(b)]
     return {"prompt": prompt, "text": clean, "original_text": original,
-            "people": people, "portraits": data.get("portraits") is True, "background": _background(background),
+            "people": people, "portraits": data.get("portraits") if isinstance(data.get("portraits"), bool) else None,
+            "background": _background(background),
             "wish_en": " ".join(str(data.get("wish_en") or "").split())[:600] if wish.strip() else ""}
 
 
@@ -1618,7 +1619,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                             "нарядов, та же сцена и подача.")
             a = analyze_full(cs.llm, ref, language, prompts=cs.prompts, context=context, wish=cs.wish)
             keep(prompt=a["prompt"], text=a["text"], original_text=a["original_text"], people=a["people"],
-                 portraits=info.get("portraits") or a.get("portraits", False),
+                 portraits=info.get("portraits") or a.get("portraits"),
                  background=a.get("background") or [], wish_en=a.get("wish_en") or "",
                  language=language, source=source_key, natural=True)
         else:
@@ -1633,8 +1634,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
     portraits = bool(ref and (people or info.get("portraits")))
-    if ref and not portraits and re.search(r"зв[её]зд|знаменитост|телеведущ|артист|celebrities|celebrity|movie stars",
-                                          title, re.I):
+    # Старые разборы без поля portraits: проверяем подборки звёзд, но не любое упоминание звёзд в названии.
+    if ref and not portraits and info.get("portraits") is None and cover_portraits.cast_title(title):
         from engine.slides import faces
 
         portraits = bool(faces.face_boxes(work / "образец.jpg"))

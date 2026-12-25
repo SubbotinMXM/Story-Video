@@ -348,7 +348,7 @@ class MakeCoverTest(unittest.TestCase):
                 mock.patch.object(cv.cover_portraits, "problem", return_value="подмена") as check:
             with self.assertRaisesRegex(cv.CoverError, "подмена"):
                 cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False),
-                              language="ru", title="Три звезды")
+                              language="ru", title="Три звезды ТВ")
         self.assertEqual(check.call_count, 3)
         self.assertFalse((self.tmp / "обложка.jpg").exists())
 
@@ -371,6 +371,21 @@ class MakeCoverTest(unittest.TestCase):
             self.assertEqual(cover_portraits.problem(b"ref", original, variant, self.cs.llm), "")
         with mock.patch("engine.slides.faces.face_embeddings", return_value=[a]):
             self.assertTrue(cover_portraits.problem(b"ref", original, variant, self.cs.llm))
+
+    def test_anonymous_people_keep_the_old_rules(self) -> None:
+        ref = png_bytes(800, 450, noise=False)
+        with mock.patch.object(cv, "more_people", side_effect=AssertionError("не подборка звёзд")), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")), \
+                mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 80, 80)]):
+            cv.make_cover(self.cs, self.tmp, reference=ref, language="ru", title="Звёзды в ночном небе")
+            self.assertNotIn("IDENTITY FIRST", self.prompt)
+            self.assertIn("NEW, different individual", self.prompt)
+        with mock.patch.object(cv, "analyze_full", return_value={"prompt": "P" * 100, "text": [],
+                                                                "original_text": [], "people": [], "portraits": False}), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")), \
+                mock.patch("engine.slides.faces.face_boxes", side_effect=AssertionError("безымянный герой")):
+            cv.make_cover(self.cs, self.tmp / "other", reference=ref, language="ru", title="Встреча с артистом")
+            self.assertNotIn("IDENTITY FIRST", self.prompt)
 
     def test_faces_can_move_but_not_repeat(self) -> None:
         import numpy as np
