@@ -356,14 +356,20 @@ def _list_api(url: str, keys: list[str], cached: dict | None = None) -> tuple[st
         ids: list[str] = []
         token = ""
         while len(ids) < MAX_VIDEOS:
-            page = api.get("playlistItems", {"part": "contentDetails", "playlistId": uploads, "maxResults": 50,
-                                             **({"pageToken": token} if token else {})})
+            try:
+                page = api.get("playlistItems", {"part": "contentDetails", "playlistId": uploads, "maxResults": 50,
+                                                 **({"pageToken": token} if token else {})})
+            except ChannelError as exc:
+                if not ids and "YouTube API 404" in str(exc):
+                    page = {}  # канал есть, а ленты загрузок нет: автор скрыл или удалил все ролики
+                else:
+                    raise
             got = [i["contentDetails"]["videoId"] for i in page.get("items") or []]
             ids += got
             token = page.get("nextPageToken") or ""
             if not token or (known and any(i in known for i in got)):
                 break  # дальше — уже знакомые ролики
-        if known:  # знакомые, до которых не листали, — из кэша (в том же порядке: от новых к старым)
+        if known and ids:  # знакомые, до которых не листали, — из кэша (в том же порядке: от новых к старым)
             ids += [i for i in known if i not in set(ids)][:max(0, MAX_VIDEOS - len(ids))]
         now = time.time()
         stale = [i for i in ids if full or i not in known
@@ -396,7 +402,13 @@ def _list_ytdlp(url: str) -> tuple[str, str, list[Video]]:
     base = re.sub(r"/(videos|shorts|streams|featured)$", "", base)
     with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
                            "playlistend": MAX_VIDEOS}) as ydl:
-        info = ydl.extract_info(base + "/videos", download=False)
+        try:
+            info = ydl.extract_info(base + "/videos", download=False)
+        except yt_dlp.utils.DownloadError as exc:
+            if "does not have a videos tab" not in str(exc):
+                raise
+            info = ydl.extract_info(base, download=False, process=False) or {}  # канал открыт, роликов на нём нет
+            info = {**info, "entries": []}
     cid = str(info.get("channel_id") or info.get("id") or "")
     title = str(info.get("channel") or info.get("title") or "").removesuffix(" - Videos")
     videos = [Video(id=e["id"], title=str(e.get("title") or ""), views=int(e.get("view_count") or 0),
@@ -411,14 +423,17 @@ def _cache_key(url: str) -> str:
     return re.sub(r"/(videos|shorts|streams|featured)/?$", "", (url or "").strip().rstrip("/")).lower()
 
 
-def list_channel(url: str, keys: list[str]) -> tuple[str, str, list[Video]]:
+def list_channel(url: str, keys: list[str], *, fresh: bool = False) -> tuple[str, str, list[Video]]:
     """→ (ID канала, название, ролики). Список кэшируется: моложе CACHE_FRESH_SEC — без запросов вовсе,
-    старше — дочитываются только новые ролики (см. _list_api)."""
+    старше — дочитываются только новые ролики (см. _list_api). fresh — прочитать канал целиком заново
+    (ролик из кэша оказался скрыт — значит, могли скрыть и другие)."""
     key = _cache_key(url)
     with LOCK:
         cached = (read_json(CACHE_FILE, {}) or {}).get(key)
     if cached and cached.get("v") != CACHE_VERSION:
         cached = None  # кэш старой версии (иначе посчитанный признак «эфир» остался бы навсегда) — читаем заново
+    if fresh:
+        cached = None
     if cached and time.time() - float(cached.get("at") or 0) < CACHE_FRESH_SEC:
         log(f"Каналы: «{cached.get('title')}» — список роликов из кэша (без запросов)")
         return cached["cid"], cached["title"], [Video(**v) for v in cached.get("videos") or []]
@@ -478,34 +493,69 @@ def rank(videos: list[Video], *, min_sec: float, now: float | None = None) -> li
     return sorted(ok, key=lambda v: (not v.published, -v.score))
 
 
+def recheck(vid: str, keys: list[str]) -> str:
+    """Ролик скрыт — перечитать его канал-донор. → название канала, если открытых роликов там больше нет, иначе «»."""
+    with LOCK:
+        cache = read_json(CACHE_FILE, {}) or {}
+    name = str((ledger().get(vid) or {}).get("channel") or "")
+    for key, rec in cache.items():
+        if not any(v.get("id") == vid for v in rec.get("videos") or []) and not (name and rec.get("title") == name):
+            continue
+        if not rec.get("videos"):
+            return str(rec.get("title") or key)  # уже знаем: канал пуст
+        try:
+            cid, title, videos = list_channel(f"https://www.youtube.com/channel/{rec['cid']}", keys, fresh=True)
+        except ChannelError as exc:
+            log(f"Донор «{rec.get('title')}»: перечитать не вышло ({exc})")
+            return ""
+        _remember(key, cid, title, videos, api=bool(rec.get("api") and keys), full_at=time.time())
+        return title if not videos else ""
+    return ""
+
+
+def empty_note(title: str) -> str:
+    return f"у донора «{title}» не осталось открытых роликов: автор скрыл или удалил их. Нужен другой донор"
+
+
 def pick(url: str, count: int, *, section: str, keys: list[str], jobs: dict | None = None,
-         exclude: set[str] | None = None, targets=None) -> dict:
+         exclude: set[str] | None = None, targets=None, fresh: bool = False) -> dict:
     """count следующих залетевших роликов канала, которых ещё не брали. → {"channel", "id", "videos": [Video],
     "left": сколько подходящих ещё останется, "skipped_short": …}."""
-    cid, title, videos = list_channel(url, keys)
+    cid, title, videos = list_channel(url, keys, fresh=True) if fresh else list_channel(url, keys)
     ranked = rank(videos, min_sec=MIN_SEC.get(section, 8 * 60))
     held = set(taken(jobs, targets)) | set(exclude or ())  # exclude — уже выбранные в этом же запуске (другой ссылкой)
-    fresh = [v for v in ranked if v.id not in held]
-    chosen = fresh[:max(0, int(count))]
-    left = len(fresh) - len(chosen)
+    free = [v for v in ranked if v.id not in held]
+    chosen = free[:max(0, int(count))]
+    left = len(free) - len(chosen)
     _save_channel(cid, title=title, url=url, total=len(ranked), left=left,
                   taken=len([v for v in ranked if v.id in held]) + len(chosen), checked_at=time.time())
-    log(f"Каналы: «{title}» — подходящих {len(ranked)}, уже взято {len(ranked) - len(fresh)}, беру {len(chosen)}, "
+    log(f"Каналы: «{title}» — подходящих {len(ranked)}, уже взято {len(ranked) - len(free)}, беру {len(chosen)}, "
         f"останется {left}")
     return {"channel": title, "id": cid, "videos": chosen, "left": left, "total": len(ranked),
-            "all": len(videos), "taken_before": len(ranked) - len(fresh)}
+            "all": len(videos), "taken_before": len(ranked) - len(free)}
 
 
-def replacement(channel_url: str, *, section: str, keys: list[str], jobs: dict | None = None,
-                targets=None) -> Video | None:
-    """Следующий залетевший ролик того же канала вместо отбракованного (нет речи и т. п.); None — брать нечего или
-    канал не ответил (задача тогда просто закроется без замены)."""
-    try:
-        got = pick(channel_url, 1, section=section, keys=keys, jobs=jobs, targets=targets)
-    except ChannelError as exc:
-        log(f"Замена донора: канал не ответил ({exc})")
-        return None
-    return got["videos"][0] if got["videos"] else None
+def replacement(donors: list[str], *, section: str, keys: list[str], jobs: dict | None = None,
+                targets=None, fresh: bool = False) -> tuple[dict | None, Video | None, list[str]]:
+    """Следующий залетевший ролик вместо отбракованного (нет речи, скрыт автором) — по тому же рейтингу, что и при
+    запуске: лучший из всех доноров. → (донор, ролик, почему доноры ничего не дали); fresh — первый канал читать заново."""
+    entries, why, seen = [], [], set()
+    for k, url in enumerate(dict.fromkeys(u for u in donors if u)):
+        try:
+            got = pick(url, 1, section=section, keys=keys, jobs=jobs, targets=targets, fresh=fresh and k == 0)
+        except ChannelError as exc:
+            log(f"Замена донора: канал не ответил ({exc})")
+            why.append(f"{url}: канал не ответил ({str(exc)[:120]})")
+            continue
+        if got["id"] in seen:
+            continue
+        seen.add(got["id"])
+        entries.append({**got, "url": url})
+        if not got["videos"]:
+            why.append(empty_note(got["channel"]) if not got["all"] else
+                       f"у донора «{got['channel']}» все подходящие ролики уже переписаны")
+    best = spread(entries, 1)
+    return (*best[0], why) if best else (None, None, why)
 
 
 def spread(entries: list[dict], count: int) -> list[tuple[dict, Video]]:
@@ -546,14 +596,14 @@ def stock(donors: list[str], *, section: str, targets=None, jobs: dict | None = 
     for url in donors:
         rec = cache.get(_cache_key(url))
         if not rec or rec.get("v") != CACHE_VERSION:  # не читали или кэш старой версии (до перечитывания не пугаем)
-            out.append({"url": url, "title": "", "left": None, "at": 0})
+            out.append({"url": url, "title": "", "left": None, "at": 0, "empty": False})
             continue
         if rec.get("cid") in seen:  # один канал двумя ссылками — считаем раз
             continue
         seen.add(rec.get("cid"))
         ranked = rank([Video(**v) for v in rec.get("videos") or []], min_sec=MIN_SEC.get(section, 8 * 60))
         out.append({"url": url, "title": rec.get("title") or url, "left": sum(v.id not in held for v in ranked),
-                    "at": float(rec.get("at") or 0)})
+                    "at": float(rec.get("at") or 0), "empty": not rec.get("videos")})
     return out
 
 

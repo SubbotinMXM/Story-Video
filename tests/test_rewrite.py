@@ -830,7 +830,8 @@ class QueueTests(unittest.TestCase):
         mgr.list.return_value = []
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch("engine.rewrite.run.rewrite_video", fake), \
-             mock.patch("engine.rewrite.channels.replacement", side_effect=lambda *a, **k: reps.pop(0) if reps else None), \
+             mock.patch("engine.rewrite.channels.replacement", side_effect=lambda *a, **k: (
+                 ({"url": "https://youtube.com/@k", "channel": "Канал"}, reps.pop(0), []) if reps else (None, None, []))), \
              mock.patch("server.jobs.get_manager", return_value=mgr), \
              mock.patch("engine.slides.paths.DESKTOP", Path(tmp) / "desk"):
             params = {"url": "https://youtu.be/aaaaaaaaaaa", "section": "broll", "video_title": "Музыка",

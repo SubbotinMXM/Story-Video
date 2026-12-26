@@ -128,7 +128,7 @@ export type LowDonor = {
   section: string;
   left: number;
   channels: string[];
-  donors: { url: string; title: string; left: number }[];
+  donors: { url: string; title: string; left: number; empty?: boolean }[];
 };
 
 export type AnalyticsPoint = { t: number; subscribers: number | null; views_48h: number | null; watch_hours: number | null; views_total: number | null };

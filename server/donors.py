@@ -62,13 +62,14 @@ def low(jobs: dict | None = None) -> list[dict[str, Any]]:
         if left <= ch.LOW_LEFT:
             out.append({"name": item["name"], "section": item["section"], "left": left,
                         "channels": [names(c) for c in ch.channel_ids(item["targets"])],
-                        "donors": [{"url": d["url"], "title": d["title"], "left": d["left"]} for d in stock]})
+                        "donors": [{"url": d["url"], "title": d["title"], "left": d["left"],
+                                    "empty": bool(d.get("empty"))} for d in stock]})
     return sorted(out, key=lambda r: r["left"])
 
 
 def warning(row: dict) -> str:
     who = f"«{row['name']}»" if row["name"] else ", ".join(row["channels"])
-    donors = ", ".join(d["title"] for d in row["donors"])
+    donors = ", ".join(d["title"] + (" — автор скрыл или удалил все ролики" if d.get("empty") else "") for d in row["donors"])
     head = "роликов для рерайта БОЛЬШЕ НЕТ" if not row["left"] else f"роликов для рерайта осталось всего {row['left']}"
     return f"⚠ {who}: {head} (доноры: {donors}). Найди и добавь ещё канал-донор."
 

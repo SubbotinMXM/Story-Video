@@ -649,7 +649,7 @@ def list_jobs() -> list[dict[str, Any]]:
 def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
     """«По каналам»: ровно count лучших роликов из всех каналов-доноров вместе (как с одного канала), которых ещё не
     брали для каналов выкладки этого раздела → рерайты в очередь."""
-    from engine.rewrite.channels import ChannelError, pick, spread, targets_of
+    from engine.rewrite.channels import ChannelError, empty_note, pick, spread, targets_of
     from engine.slides.stocks_base import parse_keys
 
     from engine.rewrite.inputs import check_links
@@ -678,13 +678,14 @@ def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
             report.append({"url": url, "error": str(exc)})
             continue
         chosen.update(v.id for v in got["videos"])  # дубли между ссылками — только по кандидатам
-        entry = {**got, "url": url}
+        entry = {**got, "url": url, **({} if got.get("all", 1) else {"error": empty_note(got["channel"])})}
         entries.append(entry)
     for ent, v in spread(entries, count):
         items.append(JobIn(kind="rewrite", params={**body.params, "url": v.url, "video_title": v.title,
                                                    "channel_title": ent["channel"], "channel_url": ent["url"], "force": True}))
     for ent in entries:
         report.append({"url": ent["url"], "channel": ent["channel"], "taken": ent["taken"], "left": ent["left"],
+                       **({"error": ent["error"]} if ent.get("error") else {}),
                        "titles": [v.title for v in ent["videos"][:ent["taken"]]]})
     if not items:
         errors = "; ".join(r["error"] for r in report if r.get("error"))
@@ -823,7 +824,7 @@ def templates_launch(tid: str, body: TemplateLaunchIn) -> dict[str, Any]:
     """«Сделать N роликов по шаблону»: с каналов-конкурентов шаблона берутся N следующих ещё не переписанных роликов
     (каналы — по очереди), для каждого — рерайт → ролик → выкладка по настройкам шаблона."""
     from engine.publish.schedule import clamp_step
-    from engine.rewrite.channels import ChannelError, pick, spread, targets_of
+    from engine.rewrite.channels import ChannelError, empty_note, pick, spread, targets_of
     from engine.rewrite.prompts import DEFAULT_PROMPTS
     from engine.slides.stocks_base import parse_keys
     from server import templates as tp
@@ -876,7 +877,7 @@ def templates_launch(tid: str, body: TemplateLaunchIn) -> dict[str, Any]:
             report.append({"url": url, "error": str(exc)})
             continue
         seen.update(v.id for v in got["videos"])
-        entry = {**got, "url": url}
+        entry = {**got, "url": url, **({} if got.get("all", 1) else {"error": empty_note(got["channel"])})}
         lists.append(entry)
         report.append(entry)
     items: list[JobIn] = []

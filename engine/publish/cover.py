@@ -81,6 +81,11 @@ class UnsafeOnly(NothingMade):
     Автоматически не повторяем: каждый повтор — снова платные картинки; решает человек."""
 
 
+class PortraitsFailed(CoverError):
+    """Во всех вариантах, и после переделки, лица не прошли проверку. Автоматически не повторяем: повтор
+    проверял бы те же картинки (26.12.2026: пять раз подряд), решает человек."""
+
+
 class TextOnFace(CoverError):
     """Надпись закрывает лицо человека во всех вариантах и после правки — такую обложку не ставим никогда.
     Автоматически не повторяем (картинки платные); решает человек."""
@@ -253,41 +258,45 @@ def fresh_text(llm, text: list[str], original: list[str], language: str, *, wish
     return text
 
 
-_STRONG = """Ты — редактор надписей на YouTube-обложках. Сравни надписи НАШЕЙ обложки с надписями ОБРАЗЦА по градусу.
-Наша надпись СЛАБЕЕ, если по сравнению с образцом она:
-- потеряла конфликт, обвинение, предательство, разоблачение, угрозу или срочность («СДАЛА КИРКОРОВА» → «ПУГАЧЁВА И
-  КИРКОРОВ», «ВСКРЫЛАСЬ ПРАВДА» → «ГОЛОСА ЭПОХИ», «ЗАДЕРЖАНА» → «В ОБЪЕКТИВЕ», «СРОЧНО» → «ЗА КУЛИСАМИ»);
-- стала нейтральной, описательной, расплывчатой или «музейной» (подпись к фото вместо заявления);
-- потеряла ключевой образ образца (ПЛЁНКА, ДОПРОС, ПРАВДА, АРХИВ, ЗВОНОК, АРЕСТ) или главный глагол-действие.
-Другие слова того же накала — это НЕ слабее («ВСКРЫЛАСЬ ПРАВДА» → «ПРАВДА ВСПЛЫЛА» — норма).
-Если слабее — перепиши наши надписи так, чтобы градус был как у образца: та же суть, тот же конфликт, тот же
-ключевой образ и та же резкость, но ДРУГИМИ словами, чем на образце (ни одна строка из двух и больше слов не
-совпадает с образцом дословно; строка из одних имён — имена в другом порядке). Язык: {язык}. Тот же регистр
-(ЗАГЛАВНЫЕ — так же), то же число строк, каждая не длиннее соответствующей строки образца больше чем на пару
-слов. Строки — это переносы: думай целыми фразами, вслух они звучат естественно для носителя языка, без повторов слов.
-Утвердительно, как случившееся на самом деле. Мат образца остаётся матом. Новых обвинений, которых нет на
-образце, не добавляй — градус ровно как у образца, не выше.
-Если не слабее — верни наши надписи как есть.
-Ответ — только JSON: {"weaker": true/false, "why": "коротко", "text": ["строка 1", …]}"""
+_STRONG = """Ты — редактор надписей на YouTube-обложках. Язык: {язык}. Сравни НАШИ надписи с надписями ОБРАЗЦА.
+
+1. Найди КРЮЧОК образца — самое сильное утверждение, ради которого кликают: обычно это первая, самая крупная фраза
+   («ЗА ЭТО ЕЁ НЕНАВИДЕЛА ВСЯ МОСКВА!»). Остальное — дополнение («КАКУЮ ПОСТЫДНУЮ ПРАВДУ АКТРИСА СКРЫВАЛА 20 ЛЕТ?»).
+2. Наша надпись НЕ СЛАБЕЕ, только если верно всё:
+   - НАЧИНАЕТСЯ с того же крючка другими словами («ВСЯ СТОЛИЦА ЕЁ ПРЕЗИРАЛА!»), а не с дополнения;
+   - сохранила того, кто действует, масштаб и чувство крючка (вся Москва, ненависть), конфликт, угрозу, срочность;
+   - сохранила интригу дополнения, если на образце она есть;
+   - незнакомый зритель захочет кликнуть не меньше, чем на образец.
+   Пересказ одного дополнения («АКТРИСА ТАИЛА ПОЗОРНУЮ ПРАВДУ»), подпись к фото, нейтральная или расплывчатая фраза — слабее.
+3. Слабее — перепиши: сначала крючок, потом дополнение. Тот же смысл и накал, другие слова: ни одна строка из двух и
+   больше слов не совпадает с образцом дословно (строка из одних имён может остаться). Строк столько же, сколько на
+   образце, длина примерно та же, регистр тот же. Строки — это переносы: фразы целиком звучат живо и естественно для
+   носителя языка, без повторов слов. Мат образца остаётся матом. Обвинений, которых нет на образце, не добавляй.
+Не слабее — верни наши надписи как есть.
+Ответ — только JSON: {"hook": "крючок образца", "ours_first": "с чего начинается наша", "weaker": true/false,
+"why": "коротко", "text": ["строка 1", …]}"""
+
+STRONG_TRIES = 4
 
 
 def strong_text(llm, text: list[str], original: list[str], language: str, *, wish: str = "") -> list[str]:
-    """Надпись не может выйти слабее образца (правило пользователя 10.12.2026: у Киркорова вместо «СДАЛА КИРКОРОВА /
-    ВСКРЫЛАСЬ ПРАВДА» вышло «ГОЛОСА ЭПОХИ», у Долиной — «В ОБЪЕКТИВЕ / ЗА КУЛИСАМИ»): нейросеть сверяет градус
-    с образцом и, если надпись смягчена, возвращает ей резкость другими словами. Не вышло — надпись как была."""
+    """Надпись не слабее образца и начинается с его крючка (10.12.2026: «СДАЛА КИРКОРОВА» → «ГОЛОСА ЭПОХИ»;
+    26.12.2026: вместо «ЗА ЭТО ЕЁ НЕНАВИДЕЛА ВСЯ МОСКВА!» — «АКТРИСА ТАИЛА ПОЗОРНУЮ ПРАВДУ»). Переписанное
+    сверяется с образцом заново, пока не признано равным по силе. Не вышло — последний вариант без явных ошибок."""
     if not text or not original:
         return text
-    user = ("Надписи образца (JSON): " + json.dumps(original, ensure_ascii=False)
-            + "\nНадписи нашей обложки (JSON): " + json.dumps(text, ensure_ascii=False))
     system = _STRONG.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU + wish_note(wish)
-    for _ in range(2):
+    current, remark = text, ""
+    for _ in range(STRONG_TRIES):
+        user = ("Надписи образца (JSON): " + json.dumps(original, ensure_ascii=False)
+                + "\nНадписи нашей обложки (JSON): " + json.dumps(current, ensure_ascii=False) + remark)
         try:
             data = _ask_text(llm, "cover_strength", system, user)
         except Exception as exc:
             log(f"Обложка: сверить градус надписи с образцом не вышло ({str(exc)[:100]})")
-            return text
+            return current
         if not data.get("weaker"):
-            return text
+            return current
         new = _lines(data.get("text"))
         problems = []
         if not new:
@@ -296,12 +305,25 @@ def strong_text(llm, text: list[str], original: list[str], language: str, *, wis
             problems.append("слова-оговорки: " + ", ".join(hedging.found(new)))
         if copied_lines(new, original):
             problems.append("дословно как у образца: " + ", ".join(copied_lines(new, original)))
-        if not problems:
-            why = " ".join(str(data.get("why") or "").split())[:120]
-            log(f"Обложка: надпись слабее образца ({why or 'смягчена'}) — стала: {' / '.join(new)}")
-            return new
-        user += "\nТвой прошлый ответ не годится (" + "; ".join(problems) + "). Перепиши."
-    log("Обложка: резкую надпись получить не вышло — оставляю как было")
+        if new and new == current:
+            problems.append("слабая надпись осталась без изменений")
+        if problems:
+            remark = (f"\nТвой прошлый ответ {json.dumps(new, ensure_ascii=False)} не годится (" + "; ".join(problems)
+                      + "). Перепиши.")
+            continue
+        why = " ".join(str(data.get("why") or "").split())[:120]
+        log(f"Обложка: надпись слабее образца ({why or 'смягчена'}) — стала: {' / '.join(new)}")
+        current, remark = new, ""
+    return current
+
+
+def polish_text(llm, text: list[str], original: list[str], language: str, *, wish: str = "") -> list[str]:
+    """Сила и живая речь вместе: редактор речи мог снова ослабить надпись — тогда сверяем с образцом ещё раз."""
+    for _ in range(2):
+        strong = strong_text(llm, text, original, language, wish=wish)
+        text = natural_text(llm, strong, original, language, wish=wish)
+        if text == strong or not original:
+            break
     return text
 
 
@@ -604,7 +626,7 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     text = _lines(data.get("text"))
     original = _lines(data.get("original_text"))
     clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language, wish=wish)
-    clean = natural_text(llm, strong_text(llm, clean, original, language, wish=wish), original, language, wish=wish)
+    clean = polish_text(llm, clean, original, language, wish=wish)
     clean = keep_wish(llm, "надписи обложки", clean, wish, language)
     prompt = _apply_text(prompt, text, clean)
     people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
@@ -979,6 +1001,24 @@ def _bad_glyphs(text: str) -> bool:
 _RU_ONLY = set("АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
 
 
+# латинские буквы, неотличимые на вид от русских: «ВCE» и «ВСЕ» на картинке — одно и то же
+_LOOKALIKE = str.maketrans("ABCEHKMOPTXY", "АВСЕНКМОРТХУ")
+
+
+def _extra_mark(got: str, want: str) -> bool:
+    """Лишний значок над буквой («ТАЙЛА» вместо «ТАИЛА», «É» вместо «E»): распознавание значки теряет, но не
+    выдумывает — это точно нарисовано."""
+    import unicodedata
+
+    def split(word: str) -> tuple[str, int]:
+        chars = unicodedata.normalize("NFD", word)
+        plain = "".join(c for c in chars if not unicodedata.combining(c))
+        return plain, len(chars) - len(plain)
+
+    (g, more), (w, less) = split(got), split(want)
+    return g == w and more > less
+
+
 def suspects(read: list, expected: list[str], language: str) -> list[tuple[str, str, object, bool]]:
     """Сверка буквального чтения (macOS Vision, без автокоррекции) с заданной надписью по словам.
     → подозрения: (как прочитано, как должно быть, строка ocr.Line, чужая буква?). Слово прочитано почти как заданное,
@@ -992,6 +1032,9 @@ def suspects(read: list, expected: list[str], language: str) -> list[tuple[str, 
 
     want = _norm_text(expected).split()
     words = [(w, ln) for ln in read for w in _norm_text([ln.text]).split()]
+    ru = (language or "").split("-")[0].lower() == "ru"
+    if ru:
+        words = [(w.translate(_LOOKALIKE) if re.search("[А-Я]", w) else w, ln) for w, ln in words]
     got = [w for w, _ in words]
     if not want or not got:
         return []
@@ -999,7 +1042,7 @@ def suspects(read: list, expected: list[str], language: str) -> list[tuple[str, 
     found = [w for w in want if w in got or w in glued]
     if len(found) * 2 < len(want):
         return []
-    ru = (language or "").split("-")[0].lower() == "ru"
+
     def foreign(g: str) -> bool:
         letters = [c for c in g if c.isalpha()]
         return ru and any("\u0400" <= c <= "\u04ff" for c in letters) and any(c not in _RU_ONLY for c in letters)
@@ -1011,7 +1054,7 @@ def suspects(read: list, expected: list[str], language: str) -> list[tuple[str, 
         g, ln = max(words, key=lambda x: difflib.SequenceMatcher(None, w, x[0]).ratio())
         if w in g or difflib.SequenceMatcher(None, w, g).ratio() < 0.7:
             continue
-        out.append((g, w, ln, foreign(g)))
+        out.append((g, w, ln, foreign(g) or _extra_mark(g, w)))
     for g, ln in words:  # буквы не из алфавита языка в слове, которого в надписи нет
         if foreign(g) and g not in want and not any(g == o[0] for o in out):
             close = max(want, key=lambda w: difflib.SequenceMatcher(None, w, g).ratio())
@@ -1050,7 +1093,16 @@ def check_text(llm, image: Path, expected: list[str], language: str) -> tuple[bo
     literal = ocr.read(image, language)
     if literal:  # буквальное чтение есть — проверяем по нему, нейросеть разбирает подозрения
         problems = []
-        for read, want, line, alien in suspects(literal, expected, language):
+        doubts = suspects(literal, expected, language)
+        # мелкий значок (кратка, точки, акцент) видно не на каждом размере — читаем картинку ещё в двух
+        # и берём оттуда только лишние значки: их распознавание не выдумывает
+        known = {(g, w) for g, w, _, _ in doubts}
+        for again in ocr.read_resized(image, language):
+            for d in suspects(again, expected, language):
+                if _extra_mark(d[0], d[1]) and (d[0], d[1]) not in known:
+                    known.add((d[0], d[1]))
+                    doubts.append(d)
+        for read, want, line, alien in doubts:
             bad, why = True, f"«{read}» вместо «{want}»"
             if not alien:  # пропущенная/лишняя буква — может, ошиблось распознавание: верно — только если
                 try:       # нейросеть дважды подряд увидела слово целым
@@ -1810,7 +1862,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                     return make_cover(replace(cs, variants=REDO_VARIANTS), work, reference=reference,
                                       language=language, story=story, title=title, cancel=cancel, progress=progress,
                                       _redo=notes[-1])
-                raise CoverError(f"обложка не прошла проверку портретов: {notes[-1]}")
+                raise PortraitsFailed(f"обложка не прошла проверку портретов: {notes[-1]}")
             got = good
         variants += got
         if not variants:
@@ -1938,40 +1990,39 @@ def translate_cover(cs: CoverSettings, image: Path, text: list[str], language: s
 
 
 def youtube_original(url: str, *, with_image: bool = True) -> tuple[str, bytes | None, str]:
-    """Ролик-оригинал → (название, обложка в максимальном размере, язык)."""
-    from engine.rewrite.source import SourceError, video_info
+    """Ролик-оригинал → (название, обложка в максимальном размере, язык). Ролик уже скрыт — из запаса, сделанного при
+    рерайте (donor_store); запаса нет — VideoGone."""
+    from engine.publish import donor_store
+    from engine.rewrite.source import SourceError, VideoGone, video_info
 
+    gone: VideoGone | None = None
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([\w-]{11})", url or "")
     try:
         info = video_info(url)
-    except SourceError:
+    except SourceError as exc:
         # Страница не открылась (проверка на робота и т.п.), но картинка обложки лежит на i.ytimg.com
         # по id ролика и от этой проверки не зависит: без неё обложка не должна теряться.
-        m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([\w-]{11})", url or "")
-        if not with_image or not m:
+        gone = exc if isinstance(exc, VideoGone) else None
+        if not m or not (with_image or donor_store.load(m.group(1))[0]):
             raise
         info = {"id": m.group(1)}
-    if not with_image:
-        return str(info.get("title") or ""), None, str(info.get("language") or "")
     vid = str(info.get("id") or "")
-    candidates = [f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"] if vid else []
+    title, language = str(info.get("title") or ""), str(info.get("language") or "")
+    saved_title, saved = donor_store.load(vid)
+    if not with_image:
+        return title or saved_title, None, language
     thumbs = sorted((t for t in info.get("thumbnails") or [] if t.get("url")),
                     key=lambda t: int(t.get("width") or 0) * int(t.get("height") or 0), reverse=True)
-    candidates += [str(t["url"]) for t in thumbs[:3]]
-    if info.get("thumbnail"):
-        candidates.append(str(info["thumbnail"]))
-    if vid:
-        candidates.append(f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
-    image = None
-    with httpx.Client(timeout=30, follow_redirects=True, trust_env=False) as http:
-        for u in dict.fromkeys(candidates):
-            try:
-                r = http.get(u)
-            except httpx.HTTPError:
-                continue
-            if r.status_code == 200 and len(r.content) > 5000:
-                image = r.content
-                break
-    return str(info.get("title") or ""), image, str(info.get("language") or "")
+    extra = [str(t["url"]) for t in thumbs[:3]] + ([str(info["thumbnail"])] if info.get("thumbnail") else [])
+    image = donor_store.download(vid, extra)
+    if image:
+        donor_store.save(vid, title, image)
+    if image is None and saved:
+        log(f"Обложка донора {vid}: взял сохранённую при рерайте")
+        image = saved
+    if image is None and gone is not None:
+        raise gone
+    return title or saved_title, image, language
 
 
 # ---------- раздел «Обложки» ----------

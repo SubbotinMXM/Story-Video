@@ -17,7 +17,7 @@ TAIL_MIN = 120  # после коротких пауз — раз в 2 часа
 SLOW_MIN = 180  # проблемы, которые человек может исправить издалека
 SHORT_MAX = 2  # слишком короткий текст: каждая попытка — это полный рерайт, много раз не повторяем
 UNKNOWN_MAX = 12  # неопознанная ошибка: не больше попыток
-NO_RETRY_TAGS = frozenset({"verify", "phone", "nospeech", "plan", "refused"})  # нужен человек (вход в Google, телефон канала, ролик без речи, отказ писать текст): повторы не помогут
+NO_RETRY_TAGS = frozenset({"verify", "phone", "nospeech", "plan", "refused", "donor", "gone", "portraits"})  # нужен человек (вход в Google, телефон канала, ролик без речи, отказ писать текст): повторы не помогут
 SLOW_TAGS = frozenset({"adspower", "money", "key", "disk"})
 # тихие задачи сами запускаются по расписанию — их повторять не нужно
 QUIET_KINDS = frozenset({"analytics", "scan", "niches", "competition", "collabs"})

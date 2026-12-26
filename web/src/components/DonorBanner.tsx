@@ -47,7 +47,7 @@ export function DonorBanner() {
                 <span key={d.url}>
                   {i > 0 && ", "}
                   <a href={d.url} target="_blank" rel="noreferrer">{d.title}</a>
-                  {r.donors.length > 1 && ` — ${d.left}`}
+                  {d.empty ? " — автор скрыл или удалил все ролики, нужен другой донор" : r.donors.length > 1 && ` — ${d.left}`}
                 </span>
               ))}
             </span>

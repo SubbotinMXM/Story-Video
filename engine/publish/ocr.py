@@ -78,6 +78,25 @@ def read(image: Path, language: str) -> list[Line] | None:
     return out
 
 
+def read_resized(image: Path, language: str, widths: tuple[int, ...] = (1000, 1920)) -> list[list[Line]]:
+    """Строки надписей с той же картинки в других размерах — отдельно по каждому. Мелкий значок над буквой распознавание видит не на
+    каждом размере (26.12.2026: «ТАЙЛА» вместо «ТАИЛА» — на 1000 точках видно, на 1376 нет, на другом варианте наоборот)."""
+    import tempfile
+
+    from PIL import Image
+
+    out: list[list[Line]] = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp, Image.open(image) as im:
+            for width in widths:
+                path = Path(tmp) / f"{width}.png"
+                im.convert("RGB").resize((width, round(im.height * width / im.width)), Image.LANCZOS).save(path)
+                out.append(read(path, language) or [])
+    except OSError as exc:
+        log(f"Обложка: прочитать надпись в другом размере не вышло ({str(exc)[:100]})")
+    return out
+
+
 def crop(image: Path, box: tuple[float, float, float, float], *, pad: float = 0.35, width: int = 1600) -> bytes:
     """Крупный фрагмент картинки вокруг строки (с полями) — JPEG, чтобы буквы было видно под лупой."""
     import io

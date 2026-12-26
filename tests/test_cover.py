@@ -525,17 +525,40 @@ class MakeCoverTest(unittest.TestCase):
             asked.append(label)
             if len(asked) == 1:  # сначала скопировала образец и вставила оговорку — не годится
                 return {"weaker": True, "text": ["СРОЧНО", "ВСКРЫЛАСЬ ПРАВДА", "ЯКОБЫ СДАЛА", "ПЛЕНКА"]}
-            return {"weaker": True, "why": "пропал конфликт", "text": sharp}
+            if len(asked) == 2:
+                return {"weaker": True, "why": "пропал конфликт", "text": sharp}
+            self.assertIn("ПРАВДА ВСПЛЫЛА", user, "переписанное сверяется с образцом заново")
+            return {"weaker": False}
 
         with mock.patch.object(cv, "_ask_text", ask):
             self.assertEqual(cv.strong_text(("k",), soft, original, "ru"), sharp)
-        self.assertEqual(asked, ["cover_strength"] * 2)
+        self.assertEqual(asked, ["cover_strength"] * 3)
         with mock.patch.object(cv, "_ask_text", lambda *a: {"weaker": False, "text": ["ДРУГОЕ"]}):
             self.assertEqual(cv.strong_text(("k",), sharp, original, "ru"), sharp, "не слабее — не трогаем")
         with mock.patch.object(cv, "_ask_text", lambda *a: self.fail("без образца не спрашиваем")):
             self.assertEqual(cv.strong_text(("k",), soft, [], "ru"), soft)
         with mock.patch.object(cv, "_ask_text", side_effect=RuntimeError("down")):
             self.assertEqual(cv.strong_text(("k",), soft, original, "ru"), soft, "сбой — надпись как была")
+
+    def test_main_hook_is_not_lost(self) -> None:
+        """26.12.2026: «ЗА ЭТО ЕЁ НЕНАВИДЕЛА ВСЯ МОСКВА!» стало «АКТРИСА ТАИЛА ПОЗОРНУЮ ПРАВДУ»: сверка нашла
+        надпись слабой, но свой же слабый вариант приняла без проверки. И правка речи не может снова ослабить."""
+        original = ["ЗА ЭТО ЕЁ", "НЕНАВИДЕЛА", "ВСЯ МОСКВА!", "КАКУЮ ПОСТЫДНУЮ", "ПРАВДУ АКТРИСА", "СКРЫВАЛА 20 ЛЕТ?"]
+        weak = ["АКТРИСА ТАИЛА", "ПОЗОРНУЮ ПРАВДУ ДВА ДЕСЯТИЛЕТИЯ"]
+        strong = ["ВСЯ СТОЛИЦА", "ЕЁ ПРЕЗИРАЛА!", "КАКОЙ ПОЗОР", "ЗВЕЗДА ПРЯТАЛА", "ДВА ДЕСЯТИЛЕТИЯ?"]
+        answers = [weak, strong]
+
+        def ask(llm, label, system, user):
+            self.assertIn("КРЮЧОК", system)
+            return {"weaker": False} if "ПРЕЗИРАЛА" in user else {"weaker": True, "text": answers.pop(0)}
+
+        with mock.patch.object(cv, "_ask_text", ask):
+            self.assertEqual(cv.strong_text(("k",), ["ПРАВДА АКТРИСЫ"], original, "ru"), strong)
+        natural = [weak, strong]  # редактор речи сначала ослабил надпись
+        with mock.patch.object(cv, "strong_text", lambda llm, t, o, lang, wish="": strong), \
+             mock.patch.object(cv, "natural_text", lambda llm, t, o, lang, wish="": natural.pop(0)):
+            self.assertEqual(cv.polish_text(("k",), weak, original, "ru"), strong)
+        self.assertFalse(natural)
 
     def test_unnatural_text_is_rewritten_and_read_again(self) -> None:
         """22.12.2026: «ОНА ГОДАМИ МОЛЧАЛА / ЭТО СКРЫВАЛА ГОДАМИ! / ПОЗОРНЫЙ СЕКРЕТ / СЕКРЕТ ПЕРВОЙ ЗВЕЗДЫ» —
@@ -1498,6 +1521,22 @@ class CoverTextCheckTest(unittest.TestCase):
 
     def lines(self, *texts: str) -> list:
         return [self.ocr.Line(t, (0.1, 0.1 + i * 0.3, 0.8, 0.2)) for i, t in enumerate(texts)]
+
+    def test_extra_letter_mark_is_a_mistake(self) -> None:
+        """«ТАЙЛА» вместо «ТАИЛА» — ошибка без переспроса; потерянная распознаванием кратка — нет."""
+        from engine.publish import ocr
+
+        line = lambda t: [ocr.Line(t, (0, 0, 1, 1))]
+        image = Path("нет.png")
+        with mock.patch.object(ocr, "read", lambda i, lang: line("АКТРИСА ТАИЛА")), \
+             mock.patch.object(ocr, "read_resized", lambda i, lang: [line("АКТРИСА ТАИЛА"), line("АКТРИСА ТАЙЛА")]), \
+             mock.patch.object(cv, "_arbitrate", side_effect=AssertionError("спрашивать не нужно")):
+            ok, why = REAL_CHECK_TEXT(("k",), image, ["АКТРИСА ТАИЛА"], "ru")
+        self.assertFalse(ok)
+        self.assertIn("ТАЙЛА", why)
+        self.assertFalse(cv.suspects(line("ТАЙНА ОЛЕИНИКОВА"), ["ТАЙНА ОЛЕЙНИКОВА"], "ru")[0][3])
+        self.assertEqual(cv.suspects(line("ВCE HAС"), ["ВСЕ НАС"], "ru"), [], "латинские двойники — не ошибка")
+        self.assertTrue(cv.suspects(line("SÉCRET NOIR"), ["SECRET NOIR"], "fr")[0][3])
 
     def check(self, read: list[str], arbiter: list[bool] | None = None, lang: str = "ru"):
         answers = iter(arbiter or [])

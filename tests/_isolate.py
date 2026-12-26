@@ -21,6 +21,7 @@ os.environ["STORY_VIDEO_JOBS_FILE"] = os.path.join(tempfile.mkdtemp(prefix="stor
 os.environ["STORY_VIDEO_OCR_OFF"] = "1"
 # баланс RoyalTechno при постановке задач — без запроса в сеть
 os.environ["STORY_VIDEO_ROYAL_OFFLINE"] = "1"
+os.environ["STORY_VIDEO_DONOR_OFFLINE"] = "1"  # обложка донора в запас при рерайте — без сети
 # уведомления macOS о конце очереди — не в тестах
 os.environ["STORY_VIDEO_NO_NOTIFY"] = "1"
 os.environ["STORY_VIDEO_NO_GUARD"] = "1"  # сторож зависаний браузера в тестах не нужен

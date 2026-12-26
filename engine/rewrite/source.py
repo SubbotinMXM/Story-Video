@@ -46,6 +46,20 @@ class NoSpeech(SourceError):
     Такой ролик попадает в чёрный список доноров (engine.rewrite.channels.block)."""
 
 
+class VideoGone(SourceError):
+    """Автор скрыл или удалил ролик: повторы не помогут — берём следующий ролик донора."""
+
+
+# ответы YouTube «ролика больше нет»; недоступность по стране, сбои и проверка «вы не робот» сюда не входят
+_GONE = ("private video", "video is private", "has been removed", "removed by the uploader", "no longer available",
+         "account associated with this video has been terminated", "members-only", "join this channel")
+
+
+def is_gone(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(w in low for w in _GONE)
+
+
 def _ydl_opts() -> dict:
     from engine.slides.source_youtube import _SilentLogger
 
@@ -59,7 +73,7 @@ _FALLBACK_CLIENTS = (["tv_embedded"], ["android_vr"], ["mweb", "web_safari"])
 
 
 def _is_bot_check(msg: str) -> bool:
-    return "not a bot" in msg or "Sign in" in msg
+    return not is_gone(msg) and ("not a bot" in msg or "Sign in" in msg)
 
 
 def video_info(url: str) -> dict:
@@ -83,6 +97,8 @@ def video_info(url: str) -> dict:
             if not _is_bot_check(str(exc)):
                 break  # другая беда (ролик удалён, закрыт) — другие клиенты не помогут
     msg = str(first)
+    if is_gone(msg):
+        raise VideoGone(f"Автор скрыл или удалил ролик: {url}") from first
     if _is_bot_check(msg):
         raise SourceError("YouTube просит подтвердить, что это не робот (временное ограничение с этого адреса) — "
                           "повторю сам позже; если не пройдёт — другая сеть или повтор через пару часов") from first
@@ -230,6 +246,9 @@ def fetch_source(url: str, *, cancel: CancelToken | None = None, progress: Progr
     if info.get("_type") == "playlist" or info.get("entries"):
         raise SourceError("Это ссылка на канал или плейлист, а нужна ссылка на один ролик")
     title = str(info.get("title") or "ролик")
+    from engine.publish import donor_store
+
+    donor_store.grab(str(info.get("id") or ""), title)  # автор может скрыть ролик раньше, чем дойдёт до обложки
     lang = str(info.get("language") or "").split("-")[0]
     track = _pick_track(info)
     text, origin, spare = "", "", ""

@@ -59,7 +59,7 @@ def _tts(cfg: dict) -> tuple[str, dict[str, Any]]:
     return provider_id, provider_options(cfg, provider_id)
 
 
-MAX_DONOR_SWAPS = 3  # сколько раз подряд заменяем донора без речи, прежде чем остановиться
+MAX_DONOR_SWAPS = 3  # сколько раз подряд заменяем негодный ролик донора (без речи, скрыт), прежде чем остановиться
 
 
 def _copies(cfg: dict) -> int:
@@ -496,11 +496,13 @@ def _publish_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         req.prepare = _broll_materials(cfg, params, req)
 
     def run(job: Job, progress, cancel: CancelToken) -> dict[str, Any]:
+        from engine.publish.slides_materials import DONOR_GONE
+
         try:
             res = run_publish(req, job.state, job.save_state, cancel=cancel, progress=progress)
             if isinstance(res, dict) and _redraws_cover(params):
                 res["warnings"] = [w + " Программа ещё сама попробует сделать и поставить её («Доделать ролик»)."
-                                   if str(w).startswith("⚠ Нет обложки") else w for w in res.get("warnings") or []]
+                                   if str(w).startswith("⚠ Нет обложки") and DONOR_GONE not in str(w) else w for w in res.get("warnings") or []]
             donor = str(params.get("donor_url") or params.get("source_url") or "")
             if donor and isinstance(res, dict):
                 res["lines"] = [f"Ролик-донор (рерайт): {donor}", *(res.get("lines") or [])]
@@ -523,7 +525,7 @@ def fixes_for(params: dict, results: dict, done: list[str], assign: dict | None 
     «обложка не поставилась / не сгенерировалась» (слайды с генерацией обложки по оригиналу) или «плейлист не стоит».
     done — каналы, для которых доделка уже поставлена; assign — какая версия (язык) ушла на какой канал."""
     from engine.publish.registry import resolve
-    from engine.publish.slides_materials import COVER_FAILED
+    from engine.publish.slides_materials import COVER_FAILED, DONOR_GONE
     from engine.publish.youtube import COVER_NOT_SET
 
     out = []
@@ -536,6 +538,8 @@ def fixes_for(params: dict, results: dict, done: list[str], assign: dict | None 
         no_playlist = any("плейлист" in n and ("не стоит" in n or "не выбрался" in n) for n in notes) \
             and not any("плейлист" in n and "поставил после сохранения" in n for n in notes)
         cover = None
+        if any(DONOR_GONE in n for n in notes):
+            no_cover = False  # обложку донора взять неоткуда — ставит человек, повторы не помогут
         if no_cover and _redraws_cover(params):
             lang = str(((assign or {}).get(key) or {}).get("lang") or params.get("language") or "")
             folder = next((v.get("folder") for v in params.get("versions") or []
@@ -744,7 +748,8 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
     """Обложка по ролику конкурента (как при выкладке): та же генерация, лучший вариант. Не вышло — ошибка
     (задача повторится; обрыв связи — подождёт её), а не «без обложки»."""
     from engine.publish import cover as cv
-    from engine.publish.slides_materials import COVER_DIR
+    from engine.publish.slides_materials import COVER_DIR, donor_gone_message
+    from engine.rewrite.source import VideoGone
 
     folder = Path(str(cover.get("folder") or ""))
     if not folder.is_dir():
@@ -759,7 +764,10 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
         raise ValueError("у ролика нет ролика-донора — обложка делается только перерисовкой обложки конкурента")
     title, image = "", None
     if source:
-        title, image, _ = cv.youtube_original(source)
+        try:
+            title, image, _ = cv.youtube_original(source)
+        except VideoGone:
+            raise ValueError(donor_gone_message(source)) from None
         if image is None:  # обложку только перерисовываем с донора — по тексту не придумываем; повтор позже
             raise RuntimeError(f"обложка ролика-донора временно не скачивается ({source}) — повторю позже")
     lang = str(cover.get("language") or "ru")
@@ -770,6 +778,9 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
         # надпись на лице во всех вариантах и после правки: ставить нельзя, автоповтор — снова платные картинки
         raise ValueError(f"обложка: {exc}. Сам не повторяю (каждый повтор — новые платные картинки). Варианты в "
                          f"папке «{folder / COVER_DIR}»; поставь обложку сам или нажми «Продолжить»") from None
+    except cv.PortraitsFailed as exc:
+        raise ValueError(f"{exc}. Сам не повторяю: проверялись бы те же картинки. Варианты в папке "
+                         f"«{folder / COVER_DIR}»; поставь подходящую сам или сделай новую в разделе «Обложки»") from None
     except cv.UnsafeOnly as exc:
         # картинки уже оплачены и все забракованы — автоповтор только жёг бы деньги (11 повторов 13.12):
         # ValueError очередь сама не повторяет, «Продолжить» запустит заново по решению человека
@@ -1693,8 +1704,9 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         from dataclasses import replace as _replace
 
         from engine.rewrite.channels import block, replacement, reserve, targets_of, video_id
+        from engine.rewrite.inputs import classify, tokens
         from engine.rewrite.prompts import SECTIONS
-        from engine.rewrite.source import NoSpeech
+        from engine.rewrite.source import NoSpeech, VideoGone
         from engine.slides.stocks_base import parse_keys
 
         targets = targets_of(cfg, section)  # для каких наших каналов — повторы доноров считаются по ним
@@ -1703,42 +1715,51 @@ def _rewrite_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
             try:
                 out = rewrite_video(req, cancel=cancel, progress=progress)
                 break
-            except NoSpeech as exc:
-                # у ролика нет речи — повторы и ожидание человека бессмысленны: в чёрный список доноров; ролик с канала —
-                # заменяем следующим залетевшим, иначе задача закрывается без ошибки, очередь идёт дальше
+            except (NoSpeech, VideoGone) as exc:
+                # у ролика нет речи или автор его скрыл — повторы бессмысленны: в чёрный список доноров; ролик с канала —
+                # заменяем следующим залетевшим; заменить некем — задача закрывается, очередь идёт дальше
+                gone = isinstance(exc, VideoGone)
                 vid = video_id(url or "")
                 if not vid:
                     raise  # свой текст/файл: донора нет — это ошибка данных, пусть покажется
                 old_title = str(params.get("video_title") or "") or url
                 block(vid, title=str(params.get("video_title") or ""), channel=str(params.get("channel_title") or ""),
-                      reason="в ролике нет речи (музыка или тишина)")
-                nxt = None
+                      reason="автор скрыл или удалил ролик" if gone else "в ролике нет речи (музыка или тишина)")
+                nxt, donor, empty = None, None, []
                 if params.get("channel_url") and len(swaps) < MAX_DONOR_SWAPS:
                     from server.jobs import get_manager
 
                     keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
                     states = {j["id"]: j["status"] for j in get_manager().list()}
-                    nxt = replacement(str(params["channel_url"]), section=section, keys=keys, jobs=states, targets=targets)
+                    links = [u for u in tokens(str((cfg.get("rewrite_channels") or {}).get(section) or ""))
+                             if classify(u) == "channel"]
+                    donor, nxt, empty = replacement([str(params["channel_url"]), *links], section=section, keys=keys,
+                                                    jobs=states, targets=targets, fresh=gone)
                 if nxt is None:
                     why = ("замены на этом канале нет" if params.get("channel_url")
                            else "ролик указан ссылкой — заменить некем")
                     if len(swaps) >= MAX_DONOR_SWAPS:
                         why = f"подряд отбракованы {MAX_DONOR_SWAPS + 1} ролика — на канале что-то не то"
+                    if gone:  # решает человек: другая ссылка или другой донор. ValueError очередь сама не повторяет
+                        tail = ("; ".join(empty) or why) if params.get("channel_url") else why
+                        raise ValueError(f"Автор скрыл или удалил ролик «{old_title}» ({url}), замены нет: {tail}. "
+                                         "Выбери другой ролик или канал-донор и запусти рерайт заново") from None
                     return {"summary": "Ролик без речи — пропущен, добавлен в чёрный список доноров",
                             "lines": [*swaps, f"Ролик-донор: {url}", f"Причина: {exc}",
                                       f"Ролик добавлен в чёрный список: с каналов он больше не берётся ({why}).",
                                       "Ничего исправлять не нужно — эту задачу можно удалить."]}
-                swaps.append(f"Без речи: «{old_title}» — в чёрном списке; вместо него «{nxt.title}»")
-                log(f"Донор без речи ({vid}) заменён на {nxt.id} «{nxt.title}»")
+                label = "Скрыт автором" if gone else "Без речи"
+                swaps.append(f"{label}: «{old_title}» — в чёрном списке; вместо него «{nxt.title}» ({donor['channel']})")
+                log(f"Ролик донора {vid} ({label.lower()}) заменён на {nxt.id} «{nxt.title}»")
                 url = nxt.url
                 req = _replace(req, url=url)
-                params.update(url=url, video_title=nxt.title)
+                params.update(url=url, video_title=nxt.title, channel_url=donor["url"], channel_title=donor["channel"])
                 if job is not None:
                     reserve(nxt.id, title=nxt.title, channel=str(params.get("channel_title") or ""), section=section,
                             job=job.id, targets=targets)
                     job.title = f"Рерайт ({SECTIONS[section]}): {url}"
                     job.save_state(donor_url=url)  # сохраняет очередь вместе с новой ссылкой: повтор возьмёт её
-                progress(0.0, f"Донор без речи — беру следующий: «{nxt.title}»")
+                progress(0.0, f"{label} — беру следующий ролик: «{nxt.title}»")
         if out.source.origin != "text":  # ролик переписан — с канала конкурента повторно не возьмётся
             from engine.rewrite.channels import mark_done
 

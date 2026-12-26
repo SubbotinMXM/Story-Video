@@ -84,7 +84,7 @@ class CoverWithoutPage(unittest.TestCase):
                 return Resp()
 
         with mock.patch("engine.rewrite.source.video_info", side_effect=src.SourceError("bot")), \
-                mock.patch.object(cv.httpx, "Client", Http):
+                mock.patch("engine.publish.donor_store.httpx.Client", Http):
             title, image, _ = cv.youtube_original("https://www.youtube.com/watch?v=abcdefghijk")
         self.assertTrue(image)
         self.assertIn("abcdefghijk", Http.urls[0])

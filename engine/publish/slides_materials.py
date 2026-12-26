@@ -21,7 +21,9 @@ from weakref import WeakValueDictionary
 
 from engine.core.cancel import CancelledError, CancelToken
 from engine.core.logutil import log
-from engine.publish import cover as cv
+from engine.publish import cover as cv, donor_store
+from engine.rewrite.channels import video_id
+from engine.rewrite.source import VideoGone
 
 ProgressCb = Callable[[float, str], None]
 
@@ -120,6 +122,25 @@ def _cta_file(cache: Path) -> dict:
 COVER_FAILED = "⚠ Обложка не сгенерировалась"
 
 
+DONOR_GONE = "автор скрыл или удалил ролик-донор"
+
+
+def donor_gone_message(url: str) -> str:
+    """Ролик донора скрыт, его обложки в запасе нет. Заодно перечитываем канал: может, роликов там больше нет вовсе."""
+    from engine.core.config import load_config
+    from engine.rewrite import channels as ch
+    from engine.slides.stocks_base import parse_keys
+
+    cfg = load_config()
+    try:
+        empty = ch.recheck(ch.video_id(url), parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key")))
+    except Exception as exc:  # noqa: BLE001 — только уточнение к сообщению
+        log(f"Донор {url}: канал не перечитался ({str(exc)[:120]})")
+        empty = ""
+    return (f"Обложку перерисовать не с чего: {DONOR_GONE} ({url}). Сам не повторяю — поставь обложку в Studio "
+            "или сделай её в разделе «Обложки»" + (f". Кроме того, {ch.empty_note(empty)}" if empty else ""))
+
+
 def cover_failed_warning(exc: BaseException, source_url: str) -> str:
     """Понятная строка «ролик без обложки»: почему и где оригинал — чтобы сделать обложку самому."""
     from engine.slides.ai_fill import reason_of
@@ -169,7 +190,7 @@ def title_and_cover(*, folder: Path, source_url: str, language: str, story: str,
     work = folder / COVER_DIR
     lines: list[str] = []
     orig_title, image = "", None
-    donor_cover_missing = False
+    donor_cover_missing = donor_gone = False
     if source_url and (not make_cover or base is not None):
         try:  # без обложки нужно только название оригинала
             orig_title = cv.youtube_original(source_url, with_image=False)[0]
@@ -180,11 +201,15 @@ def title_and_cover(*, folder: Path, source_url: str, language: str, story: str,
     elif source_url:
         try:
             orig_title, image, _ = cv.youtube_original(source_url)
+        except VideoGone:
+            donor_gone = True
+            orig_title = donor_store.load(video_id(source_url))[0]  # название помним с рерайта
+            log(f"Выкладка: {DONOR_GONE} ({source_url})")
         except Exception as exc:
             _wait_net_or(exc, "оригинал не открылся")
             log(f"Выкладка: оригинал не открылся ({exc}) — обложку и название придумаю по тексту")
             lines.append(f"оригинал не открылся ({str(exc)[:120]}) — обложка и название по тексту ролика")
-        if image is None and orig_title:
+        if image is None and orig_title and not donor_gone:
             time.sleep(5)  # обложка донора — единственный образец: ещё одна попытка
             try:
                 image = cv.youtube_original(source_url)[1]
@@ -210,6 +235,9 @@ def title_and_cover(*, folder: Path, source_url: str, language: str, story: str,
     elif make_cover and not source_url:
         # обложка делается ТОЛЬКО перерисовкой обложки конкурента; по тексту не придумываем (такого режима нет)
         lines.append("Обложка не делалась: у ролика нет ролика-донора (обложка делается только по обложке конкурента)")
+    elif make_cover and donor_gone:
+        lines.append(f"{COVER_FAILED} ({DONOR_GONE}: {source_url}) — ролик выйдет без обложки, поставь её сам в Studio "
+                     "или сделай в разделе «Обложки»")
     elif make_cover and source_url and donor_cover_missing:
         # обложка — это перерисованная обложка донора; без неё по тексту не придумываем: выходим без обложки,
         # «Доделать ролик» перерисует её с донора, когда та скачается
