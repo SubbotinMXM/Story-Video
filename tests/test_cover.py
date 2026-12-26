@@ -274,6 +274,9 @@ class CoverGenerateTest(unittest.TestCase):
 
 class MakeCoverTest(unittest.TestCase):
     def setUp(self) -> None:
+        alike = mock.patch.object(cv.cover_portraits, "most_alike", lambda ref, roles, variants, photos=(): variants)
+        alike.start()  # лица здесь — заглушки, сравнивать их нечем; сам отбор — в test_less_alike_variants_are_dropped
+        self.addCleanup(alike.stop)
         self.tmp = Path(tempfile.mkdtemp())
         self.cs = cv.CoverSettings(api_key="k", variants=2, llm=("k", "u", "m"))
         self.rounds = 0
@@ -390,6 +393,67 @@ class MakeCoverTest(unittest.TestCase):
         with mock.patch("engine.slides.faces.face_embeddings", return_value=[a]):
             self.assertTrue(cover_portraits.problem(b"ref", original, variant, self.cs.llm))
 
+    def test_real_photo_given_to_generator_is_shown_to_checker(self) -> None:
+        """26.12.2026: Мордюкова на образце со стрижкой, на найденном фото с косами — генератор нарисовал косы,
+        а проверка видела только образец и браковала все варианты."""
+        import io
+
+        import numpy as np
+        from PIL import Image
+        from engine.publish import cover_portraits as cp
+
+        a, b = np.eye(2)
+        ref, variant, photo = png_bytes(800, 450, noise=False), self.tmp / "в.png", self.tmp / "фото.jpg"
+        variant.write_bytes(ref)
+        Image.new("RGB", (300, 900), "blue").save(photo)
+        seen = []
+
+        def ask(llm, label, system, user, sheet):
+            seen.append((user, Image.open(io.BytesIO(sheet)).size[1]))
+            return {"portraits": [{"same_look": True, "same_gaze": True, "new_shot": True}]}
+
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[0.8 * a + 0.6 * b]), \
+                mock.patch.object(cv, "_ask_image", ask):
+            self.assertEqual(cp.problem(ref, [a], variant, self.cs.llm), "")
+            self.assertEqual(cp.problem(ref, [a], variant, self.cs.llm, photos=[photo]), "")
+        self.assertNotIn("НАСТОЯЩ", seen[0][0])
+        self.assertIn("НАСТОЯЩ", seen[1][0])
+        self.assertGreater(seen[1][1], seen[0][1], "фото героя добавлено на лист")
+        # чужое лицо отсеивается сравнением лиц ещё до нейросети, фото этого не отменяет
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[b]), \
+                mock.patch.object(cv, "_ask_image", side_effect=AssertionError("спрашивать не нужно")):
+            self.assertTrue(cp.problem(ref, [a], variant, self.cs.llm, photos=[photo]))
+
+    def test_incomplete_portrait_answer_is_asked_again(self) -> None:
+        """26.12.2026: «не все портреты проверены» — нейросеть ответила не про всех героев, и годная обложка
+        браковалась. Теперь число героев названо, неполный ответ переспрашивается; настоящий отказ — нет."""
+        import numpy as np
+        from engine.publish import cover_portraits as cp
+
+        a, b, c = np.eye(3)
+        good = {"same_look": True, "same_gaze": True, "new_shot": True}
+        users = []
+
+        def run(*answers):
+            queue = list(answers)
+            users.clear()
+
+            def ask(llm, label, system, user, image):
+                users.append(user)
+                return {"portraits": queue.pop(0)}
+
+            with mock.patch("engine.slides.faces.face_embeddings",
+                            return_value=[0.8 * a + 0.6 * c, 0.8 * b + 0.6 * c]), \
+                    mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
+                    mock.patch.object(cv, "_ask_image", ask):
+                return cp.problem(b"ref", [a, b], self.tmp / "в.png", self.cs.llm)
+
+        self.assertEqual(run([good], [good, {"same_look": True}], [good, good]), "")
+        self.assertEqual(len(users), 3)
+        self.assertIn("portraits: 2", users[0])
+        self.assertIn("не все", run([good], [], None), "так и не ответила — не ставим")
+        self.assertIn("сходство", run([good, {**good, "same_look": False}]), "настоящий отказ не переспрашиваем")
+
     def test_same_person_is_not_proof_of_same_photo(self) -> None:
         import numpy as np
         from engine.publish import cover_portraits as cp
@@ -462,6 +526,22 @@ class MakeCoverTest(unittest.TestCase):
             self.assertIn("героев", reason([stranger, stranger]))
             self.assertIn("героев", reason([new_shot, new_shot]))
             self.assertIn("количество", reason([new_shot]))
+
+    def test_pick_sees_only_the_most_alike(self) -> None:
+        seen = []
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[object()]), \
+                mock.patch.object(cv, "analyze_full", lambda *a, **k: {"prompt": "P" * 60, "text": ["А"],
+                                  "original_text": ["Б"], "people": [], "portraits": True}), \
+                mock.patch.object(cv.cover_portraits, "classify", return_value=["star"]), \
+                mock.patch.object(cv, "more_people", lambda llm, ref, path, people, **k: people), \
+                mock.patch.object(cv.cover_portraits, "problem", return_value=""), \
+                mock.patch.object(cv.cover_portraits, "most_alike", lambda ref, roles, v, photos=(): v[1:]), \
+                mock.patch.object(cv, "pick_best", lambda llm, ref, v, *a, **k: seen.append((
+                    [x.name for x in v], k["stars"])) or (0, True, "ок")):
+            res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertNotIn("вариант1_1.png", seen[0][0])
+        self.assertTrue(seen[0][1])
+        self.assertTrue(res.path.is_file())
 
     def test_mixed_prompt_uses_original_positions(self) -> None:
         with mock.patch("engine.slides.faces.face_embeddings", return_value=[object(), object()]), \
@@ -743,11 +823,11 @@ class MakeCoverTest(unittest.TestCase):
         self.assertTrue(res.path.is_file())
 
     def test_settings_cannot_raise_variants(self) -> None:
-        self.assertEqual(cv.CoverSettings(api_key="k", variants=6).variants, 2)
+        self.assertEqual(cv.CoverSettings(api_key="k", variants=6).variants, 3)
         from server.runners import _cover_settings
 
         cs = _cover_settings({"royaltechno_api_key": "k", "llm_api_key": "k", "cover_model": "nano-banana-pro-2k", "cover_variants": 6})
-        self.assertEqual((cs.model, cs.variants), ("nano-banana-2", 2))
+        self.assertEqual((cs.model, cs.variants), ("nano-banana-2", 3))
 
     def test_never_good_takes_best_with_note(self) -> None:
         with mock.patch.object(cv, "pick_best", lambda *a, **k: (0, False, "так себе")):
@@ -802,6 +882,45 @@ class CoverHelpersTest(unittest.TestCase):
         out = cv.save_for_youtube(src, tmp / "o.jpg")
         self.assertLessEqual(out.stat().st_size, cv.YT_MAX_BYTES)
         self.assertEqual(Image.open(out).size, (1920, 1080))
+
+    def test_less_alike_variants_are_dropped(self) -> None:
+        """Сходство считается числом: 0.63 против 0.88 — менее похожий вариант в выбор не идёт, близкие остаются."""
+        import numpy as np
+        from engine.publish import cover_portraits as cp
+
+        a, b, c = np.eye(3)
+        near = lambda v, k: k * v + (1 - k * k) ** 0.5 * c
+        found = {"1": [near(a, 0.63)], "2": [near(a, 0.88)], "3": [near(a, 0.80)],
+                 "фото": [near(b, 0.9)], "косы": [near(b, 0.9)], "двое": [near(a, 0.9), near(b, 0.5)],
+                 "двое+": [near(a, 0.8), near(b, 0.8)]}
+        with mock.patch("engine.slides.faces.face_embeddings", lambda p, **k: found[Path(p).name]):
+            names = lambda *a_, **k: [v.name for v in cp.most_alike(*a_, **k)]
+            p = lambda *n: [Path(x) for x in n]
+            self.assertEqual(names([a], ["star"], p("1", "2", "3")), ["2", "3"])
+            self.assertEqual(names([a, b], ["star", "star"], p("двое", "двое+")), ["двое+"], "судим по худшему герою")
+            self.assertEqual(names([a, b], ["star", "extra"], p("двое", "двое+")), ["двое", "двое+"])
+            self.assertEqual(names([near(b, 0.5)], ["star"], p("косы", "2"), p("фото")), ["косы"], "похож на фото")
+            self.assertEqual(names([a], ["star"], p("1")), ["1"], "один вариант — не трогаем")
+
+    def test_star_likeness_goes_before_difference(self) -> None:
+        """26.12.2026: из двух обложек Кустинской выбрана менее похожая — перевесило «больше отличий от образца»."""
+        files = []
+        for i in range(3):
+            files.append(Path(tempfile.mkdtemp()) / f"{i}.png")
+            files[-1].write_bytes(png_bytes(320, 180, noise=False))
+        asked = []
+
+        def ask(llm, label, system, user, image):
+            asked.append(system)
+            return {"best": 3, "acceptable": True, "reason": "ok"}
+
+        with mock.patch.object(cv, "_ask_image", ask):
+            best = cv.pick_best(("k",), files[0].read_bytes(), files, ["A"], "ru", stars=True, photos=[files[0]])
+            cv.pick_best(("k",), None, files, ["A"], "ru")
+        self.assertEqual(best[0], 2)
+        self.assertLess(asked[0].index("1. Узнаваемость"), asked[0].index("2. Кликбейтность"))
+        self.assertIn("НАСТОЯЩЕЕ ФОТО", asked[0])
+        self.assertNotIn("1. Узнаваемость", asked[1], "обычные сюжеты выбираются как раньше")
 
     def test_pick_best_parses_number(self) -> None:
         tmp = Path(tempfile.mkdtemp())
@@ -1474,8 +1593,8 @@ class CoverFailsTest(unittest.TestCase):
         no_net.start()
         self.addCleanup(no_net.stop)
         need, parts = runners.royal_need(cfg, jobs)
-        # модель (2 цента) и 2 варианта закреплены в коде — cover_model / cover_variants из настроек не действуют
-        self.assertEqual(need, 2 * 40 + 2 * 2 * 2)
+        # модель (2 цента) и 3 варианта закреплены в коде — cover_model / cover_variants из настроек не действуют
+        self.assertEqual(need, 2 * 40 + 2 * 3 * 2)
         from engine.slides import royal_plan as rp
 
         def acc(bal: int, daily: list | None = None):
@@ -1490,7 +1609,7 @@ class CoverFailsTest(unittest.TestCase):
         # подписка на картинки: деньги на них не считаем, сверяем число картинок с остатком на сегодня
         day = lambda rem: [{"kind": "nano_banana", "label": "Nano Banana 3 / 2.1", "limit": 500,  # noqa: E731
                             "used_today": 500 - rem, "remaining_today": rem, "reset_at": "2026-12-15T22:00:00Z"}]
-        self.assertEqual(runners.royal_images(cfg, jobs), 2 * 20 + 2 * 3)
+        self.assertEqual(runners.royal_images(cfg, jobs), 2 * 20 + 2 * 4)
         with mock.patch.object(rp, "status", acc(0, day(500))):
             self.assertEqual(runners.royal_warning(cfg, jobs), "", "баланс $0, но подписка покрывает")
         with mock.patch.object(rp, "status", acc(0, day(30))):
@@ -1607,7 +1726,7 @@ class CoverTextCheckTest(unittest.TestCase):
                 mock.patch.object(cv, "analyze_full", lambda llm, ref, lang, **k: {
                     "prompt": "P" * 100, "text": self.EXP, "original_text": ["X"], "people": []}):
             res = cv.make_cover(cs, tmp, reference=png_bytes(800, 450, noise=False), language="ru")
-        self.assertEqual(picked[0], ["вариант1_2.png"], "вариант с ошибкой в выбор не попадает")
+        self.assertEqual(picked[0], ["вариант1_2.png", "вариант1_3.png"], "вариант с ошибкой в выбор не попадает")
         self.assertFalse(any("ошибка" in n for n in res.notes))
 
 

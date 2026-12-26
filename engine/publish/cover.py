@@ -4,11 +4,11 @@
 1. Обложка-образец (оригинал конкурента или своя картинка) уходит нейросети с «глазами»: она пишет промпт
    для генератора — та же композиция, ракурс, эмоции, обстановка, приёмы кликбейта, новые лица только у безымянных людей,
    немного другая расстановка и текст с тем же смыслом (на языке ролика), цветокоррекция и фигуры героев — как на образце.
-2. Генератор (RoyalTechno: Nano Banana 2.1, жёстко в коде) делает 2 варианта; образец идёт ему как картинка-референс.
-3. Нейросеть смотрит на образец и оба варианта одним листом и выбирает лучший: цепляет, текст читается
+2. Генератор (RoyalTechno: Nano Banana 2.1, жёстко в коде) делает 3 варианта; образец идёт ему как картинка-референс.
+3. Нейросеть смотрит на образец и все варианты одним листом и выбирает лучший: цепляет, текст читается
    и без ошибок, нет уродливых рук и одинаковых лиц. Второго круга нет (MAX_ROUNDS = 1). Лучший слабее
-   образца — ОДИН повторный разбор образца с замечаниями редактора и ещё 1 вариант, потом лучший из трёх:
-   на обложку не больше 3 платных картинок (цель — 2). Бесплатно повторяются только задачи, которые генератор отклонил или уронил
+   образца — ОДИН повторный разбор образца с замечаниями редактора и ещё 1 вариант, потом лучший из четырёх:
+   на обложку не больше 4 картинок (цель — 3). Бесплатно повторяются только задачи, которые генератор отклонил или уронил
    (за них RoyalTechno деньги возвращает).
 4. Перевод: та же картинка, меняется только текст (генератор правит готовую обложку).
 
@@ -25,7 +25,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -41,13 +41,14 @@ from engine.publish.cover_prompts import render as _P
 
 ProgressCb = Callable[[float, str], None]
 
-# Жёстко в коде (13.12.2026): одна модель и 2 варианта на обложку на всех компьютерах — настройки и шаблоны
+# Жёстко в коде (13.12.2026): одна модель и одно число вариантов на всех компьютерах — настройки и шаблоны
 # этого не меняют. Раньше модель/число вариантов брались из настроек, и у другого клиента стояла Pro 2K × 3.
+# 26.12.2026: вариантов снова 3 (решение пользователя) — картинки по подписке, 500 в день и до 3 одновременно.
 COVER_MODEL = "nano-banana-2"  # Nano Banana 2.1, 2 цента за картинку
 DEFAULT_MODEL = COVER_MODEL
-DEFAULT_VARIANTS = 2
-MAX_VARIANTS = 2  # вариантов за первый заход
-REDO_VARIANTS = 1  # первый заход слабее образца — ещё столько; всего на обложку не больше 3 платных картинок
+DEFAULT_VARIANTS = 3
+MAX_VARIANTS = 3  # вариантов за первый заход
+REDO_VARIANTS = 1  # первый заход слабее образца — ещё столько; всего на обложку не больше 4 картинок
 FILTER_TRIES = 3  # спокойный вариант обложки — только после стольких отказов фильтра генератора
 CALM_TAG = "-спокойно"
 _FILTER_WORDS = ("content filter", "content policy", "moderat", "safety")
@@ -936,9 +937,10 @@ def data_uri(jpeg: bytes) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
 
 
-def contact_sheet(original: bytes | None, variants: list[Path]) -> tuple[bytes, str]:
-    """Образец и варианты на одном листе с номерами (нейросеть с «глазами» видит одну картинку за раз)."""
-    from PIL import Image, ImageDraw, ImageFont
+def contact_sheet(original: bytes | None, variants: list[Path], photos: Sequence[Path] = ()) -> tuple[bytes, str]:
+    """Образец и варианты на одном листе с номерами (нейросеть с «глазами» видит одну картинку за раз).
+    photos — настоящие фото героев, которые получил генератор."""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
 
     tiles: list[tuple[str, Image.Image]] = []
     if original:
@@ -946,6 +948,8 @@ def contact_sheet(original: bytes | None, variants: list[Path]) -> tuple[bytes, 
     for n, v in enumerate(variants, 1):
         tiles.append((f"ВАРИАНТ {n}", Image.open(v).convert("RGB")))
     w, h = 800, 450
+    for n, p in enumerate(photos, 1):  # фото бывает вертикальным — вписываем с полями, лицо не сплющиваем
+        tiles.append((f"НАСТОЯЩЕЕ ФОТО {n}", ImageOps.pad(Image.open(p).convert("RGB"), (w, h), color="white")))
     cols = 2
     rows = (len(tiles) + cols - 1) // cols
     sheet = Image.new("RGB", (cols * w + (cols + 1) * 10, rows * (h + 50) + 10), "white")
@@ -963,6 +967,8 @@ def contact_sheet(original: bytes | None, variants: list[Path]) -> tuple[bytes, 
     sheet.save(buf, "JPEG", quality=85)
     layout = ("слева сверху — ОБРАЗЕЦ (оригинал), дальше ВАРИАНТ 1, ВАРИАНТ 2… (номера подписаны над картинками)"
               if original else "ВАРИАНТ 1, ВАРИАНТ 2… (номера подписаны над картинками)")
+    if photos:
+        layout += "; в конце — НАСТОЯЩЕЕ ФОТО героев"
     return buf.getvalue(), layout
 
 
@@ -1211,17 +1217,19 @@ def move_text_off_face(cs: "CoverSettings", image: Path, text: list[str], langua
 
 
 def pick_best(llm, original: bytes | None, variants: list[Path], text: list[str], language: str, *,
-              prompts: dict | None = None, calm: bool = False, wish: str = "") -> tuple[int, bool, str]:
-    """→ (индекс лучшего, годится ли, почему). Нейросеть без «глаз» / недоступна — первый, «годится»."""
-    from engine.publish.cover_prompts import CALM_PICK
+              prompts: dict | None = None, calm: bool = False, wish: str = "", stars: bool = False,
+              photos: Sequence[Path] = ()) -> tuple[int, bool, str]:
+    """→ (индекс лучшего, годится ли, почему). Нейросеть без «глаз» / недоступна — первый, «годится».
+    stars — на обложке известные люди: сначала узнаваемость, потом кликбейтность; photos — их настоящие фото."""
+    from engine.publish.cover_prompts import CALM_PICK, STARS_PICK
 
     if len(variants) == 1:
         return 0, True, "один вариант"
-    sheet, layout = contact_sheet(original, variants)
+    sheet, layout = contact_sheet(original, variants, photos)
     try:
         data = _ask_image(llm, "cover_pick", _P(prompts, "pick", лист=layout, язык=lang_label(language),
                                                     надписи=" / ".join(text) or "—")
-                          + (CALM_PICK if calm else "") + wish_note(wish, WISH_PICK),
+                          + (STARS_PICK if stars else "") + (CALM_PICK if calm else "") + wish_note(wish, WISH_PICK),
                           "Выбери лучший вариант.", sheet)
     except Exception as exc:
         log(f"Обложка: выбрать лучший не вышло ({exc}) — беру вариант 1")
@@ -1835,7 +1843,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                          "(надписи те же)")
         got = drop_unsafe(cs.llm, got, notes)
         if not got and not variants and not calmed and not _redo:
-            # все варианты забракованы проверкой безопасности — ОДИН спокойный вариант (всего ≤ 3 картинок)
+            # все варианты забракованы проверкой безопасности — ОДИН спокойный вариант (всего ≤ 4 картинок)
             log(f"Обложка: все варианты забракованы проверкой — пробую {REDO_VARIANTS} спокойный вариант")
             calmed = True
             full, refs = calm_request()
@@ -1850,7 +1858,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         if roles and got:
             good = []
             for v in got:
-                reason = cover_portraits.problem(ref, ref_faces, v, cs.llm, roles)
+                reason = cover_portraits.problem(ref, ref_faces, v, cs.llm, roles, photos=people_files)
                 if reason:
                     notes.append(f"{v.name}: {reason}")
                     log(f"Обложка: {notes[-1]}")
@@ -1883,8 +1891,11 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                              "— генерирую ещё")
                 continue
             clean = [v for v in variants if not face_hit.get(v)] or variants
+        if portraits:
+            clean = cover_portraits.most_alike(ref_faces, roles, clean, people_files)
         step(0.5, "Обложка: нейросеть выбирает лучший вариант…")
-        k, ok, why = pick_best(cs.llm, ref, clean, text, language, prompts=cs.prompts, calm=calmed, wish=cs.wish)
+        k, ok, why = pick_best(cs.llm, ref, clean, text, language, prompts=cs.prompts, calm=calmed, wish=cs.wish,
+                               stars=portraits, photos=people_files)
         best = variants.index(clean[k])
         log(f"Обложка: лучший — {variants[best].name}{'' if ok else ' (с замечаниями)'}: {why}")
         if ok and text_ok.get(variants[best], (True, ""))[0] and not face_hit.get(variants[best]):
@@ -1910,7 +1921,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                 raise TextOnFace(f"надпись «{hit}» заходит на лицо во всех вариантах и после правки — такую "
                                  f"обложку не ставлю")
             if roles:
-                reason = cover_portraits.problem(ref, ref_faces, fixed, cs.llm, roles)
+                reason = cover_portraits.problem(ref, ref_faces, fixed, cs.llm, roles, photos=people_files)
                 if reason:
                     raise CoverError(f"при правке надписи изменились портреты: {reason}")
             variants.append(fixed)
@@ -1922,7 +1933,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                      "описанию образца (сходство ниже)")
     if not ok and ref and not _redo and not calmed and not text_fixed:
         # лучший вариант слабее образца — ОДИН раз разбираем образец заново (с замечаниями редактора) и делаем
-        # ещё ОДИН вариант; потом лучший из всех. На обложку не больше 3 платных картинок (REDO_VARIANTS)
+        # ещё ОДИН вариант; потом лучший из всех. На обложку не больше 4 картинок (REDO_VARIANTS)
         log(f"Обложка: лучший вариант слабее образца ({why[:160]}) — разбираю образец заново, ещё {REDO_VARIANTS} вариант")
         before = dict(info)
         keep(prompt="", text=[], calm_prompt="")
@@ -1942,7 +1953,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             # и новый вариант с замечаниями — редактор выбирает лучший из всех сделанных
             # варианты, где надпись на лице, в выбор не идут вовсе
             pool = [variants[best], *(v for v in again.variants if not text_on_face(v, language, again.text))]
-            k, ok2, why2 = pick_best(cs.llm, ref, pool, again.text, language, prompts=cs.prompts, wish=cs.wish)
+            k, ok2, why2 = pick_best(cs.llm, ref, pool, again.text, language, prompts=cs.prompts, wish=cs.wish,
+                                      stars=portraits, photos=people_files)
             if k == 0:
                 keep(**{**before, "chosen": variants[best].name})
                 notes.append(f"повторный вариант не лучше первого ({why2[:120]}) — взял вариант первой попытки")

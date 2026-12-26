@@ -128,9 +128,9 @@ DEFAULTS: dict[str, Any] = {
     # первым абзацем описания (дальше — главы с тайм-кодами); переводится на язык ролика
     "slides_publish_desc_cta": "🔔 ПОДПИШИТЕСЬ НА КАНАЛ И ВКЛЮЧИТЕ КОЛОКОЛЬЧИК — новые истории выходят каждый день!",
     # обложки по образцу (раздел «Обложки» и выкладка слайдов): модель RoyalTechno и число вариантов
-    # больше не действуют: модель (Nano Banana 2.1) и 2 варианта — жёстко в коде (engine/publish/cover.py)
+    # больше не действуют: модель (Nano Banana 2.1) и 3 варианта — жёстко в коде (engine/publish/cover.py)
     "cover_model": "nano-banana-2",
-    "cover_variants": 2,
+    "cover_variants": 3,
     "cover_prompts": [],  # свои промпты обложек [{id, name, role, text}]; пусто — стандартные
     "cover_prompt": {},  # выбранный промпт роли {роль: id}
     "ai_gen_enabled": False,

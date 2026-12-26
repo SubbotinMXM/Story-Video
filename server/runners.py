@@ -1055,7 +1055,7 @@ def royal_need(cfg: dict, jobs: list) -> tuple[int, list[str]]:
 
 def royal_images(cfg: dict, jobs: list) -> int:
     """Сколько картинок Nano Banana могут занять эти задачи (для лимита подписки): AI-кадры — сколько влезет
-    в бюджет ролика по цене картинки, обложка — до 3 (2 варианта + 1 повтор или правка надписи)."""
+    в бюджет ролика по цене картинки, обложка — до 4 (3 варианта + 1 повтор или правка надписи)."""
     from engine.publish.cover import DEFAULT_VARIANTS, REDO_VARIANTS
     from engine.slides.ai_gen import AI_BUDGET_DEFAULT_CENTS, AI_IMAGE_MODEL, entry, price_of
 
@@ -1120,7 +1120,7 @@ def _cover_settings(cfg: dict, *, need_generator: bool = True, wish: Any = ""):
         raise ValueError("Для обложек нужен ключ RoyalTechno (Настройки → AI-кадры)")
     from engine.publish.cover_prompts import active
 
-    # модель и число вариантов — жёстко в коде (cover.COVER_MODEL, 2 варианта): cover_model / cover_variants
+    # модель и число вариантов — жёстко в коде (cover.COVER_MODEL, DEFAULT_VARIANTS): cover_model / cover_variants
     # из настроек, шаблонов и старых задач очереди не действуют
     return CoverSettings(api_key=_s(cfg, "royaltechno_api_key"), model=DEFAULT_MODEL,
                          variants=DEFAULT_VARIANTS, llm=_llm(cfg), prompts=active(cfg),

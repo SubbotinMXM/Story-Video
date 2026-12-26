@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
+from engine.core.logutil import log
 from engine.publish.cover_people import SAME_PHOTO
 from engine.slides import faces
 
@@ -35,6 +37,14 @@ CHECK_RU = """Слева образец, справа новый вариант.
 новый костюм, надпись или фон сами по себе не меняют снимок. Укажи конкретную деталь в why.
 Только JSON: {"portraits": [{"where": "где теперь", "why": "черты, куда смотрит на каждом снимке, отличие фото",
 "same_look": true/false, "same_gaze": true/false, "new_shot": true/false}]}."""
+
+# Генератор получает и образец, и другое настоящее фото героя — судить только по образцу нельзя (26.12.2026: у
+# Мордюковой на образце стрижка, на найденном фото косы, и все варианты с косами браковались как «не та актриса»).
+PHOTOS_RU = """. На листе есть НАСТОЯЩИЕ ФОТО тех же героев, программа сама дала их художнику. Внешность звезды
+бывает разной, поэтому для same_look причёска, усы, борода, очки, украшения и возраст верны, если они как на ОБРАЗЦЕ ИЛИ как
+на НАСТОЯЩЕМ ФОТО этого же человека. Черты лица сверяй с обоими снимками. Чужое лицо, двойник или деталь внешности, которой
+нет ни на одном из них, — по-прежнему false. Взгляд и new_shot сравнивай только с ОБРАЗЦОМ. Сами НАСТОЯЩИЕ ФОТО в ответ не
+включай"""
 
 
 ROLES_RU = """Ты проверяешь только роль каждого лица на исходной обложке. Иди слева направо по центру лица.
@@ -127,6 +137,30 @@ def matches(original: list, current: list) -> bool:
     return all(assign(k, set()) for k in range(len(original)))
 
 
+LIKENESS_GAP = 0.12  # насколько вариант может быть менее похож на героя, чем самый похожий
+
+
+def most_alike(original: list, roles: list[str], variants: list[Path], photos: Sequence[Path] = ()) -> list[Path]:
+    """Варианты, где звёзды похожи на себя не хуже лучшего (по числу, а не «на глаз»: нейросеть одну и ту же пару
+    оценивает по-разному). Сходство героя — с образцом или его настоящим фото; у варианта — по худшему из героев."""
+    stars = [v for v, role in zip(original, roles) if role == "star"]
+    if len(variants) < 2 or not stars:
+        return variants
+    real: list[list] = [[r] for r in stars]
+    for path in photos:
+        for face in faces.face_embeddings(path)[:1]:
+            real[max(range(len(stars)), key=lambda i: float(stars[i] @ face))].append(face)
+    scores = []
+    for path in variants:
+        found = faces.face_embeddings(path)
+        scores.append(min(max((float(f @ r) for f in found for r in known), default=0.0) for known in real))
+    keep = [v for v, score in zip(variants, scores) if score >= max(scores) - LIKENESS_GAP]
+    if len(keep) < len(variants):
+        log("Обложка: сходство героев — " + ", ".join(f"{v.name}: {s:.2f}" for v, s in zip(variants, scores))
+            + f" — менее похожие в выбор не идут ({len(variants) - len(keep)})")
+    return keep
+
+
 def _photo_similarity(reference: bytes, variant: Path, count: int) -> float | None:
     """Сравниваем детали снимков независимо от места, масштаба и яркости лица."""
     import cv2
@@ -155,7 +189,19 @@ def _photo_similarity(reference: bytes, variant: Path, count: int) -> float | No
                for a in before for b in after for size in range(72, 107, 2))
 
 
-def problem(reference: bytes, original: list, variant: Path, llm, roles: list[str] | None = None) -> str:
+ANSWER_TRIES = 3
+
+
+def _complete(rows, count: int) -> bool:
+    """Ответ есть по каждому герою и по каждому вопросу?"""
+    return (isinstance(rows, list) and len(rows) == count and all(
+        isinstance(row, dict) and all(isinstance(row.get(k), bool) for k in ("same_look", "same_gaze", "new_shot"))
+        for row in rows))
+
+
+def problem(reference: bytes, original: list, variant: Path, llm, roles: list[str] | None = None, *,
+            photos: Sequence[Path] = ()) -> str:
+    """Что не так с портретами варианта («» — всё верно). photos — настоящие фото героев, данные генератору."""
     from engine.publish import cover
 
     roles = roles if roles is not None else ["star"] * len(original)
@@ -177,24 +223,30 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     closest = max(float(v @ r) for v in found for r in stars)
     if closest >= 0.99999:  # практически один и тот же вектор, остальные пары проверяем визуально
         return "тот же снимок героя"
-    sheet, layout = cover.contact_sheet(reference, [variant])
+    sheet, layout = cover.contact_sheet(reference, [variant], photos)
+    if photos:
+        layout += PHOTOS_RU
     if extras:
         slots = ", ".join(str(i) for i, role in enumerate(roles, 1) if role == "star")
         layout += (f". Слева направо на ОБРАЗЦЕ оцени только звёзд под номерами {slots}. "
-                   f"Всего ответов: {len(stars)}. Случайные люди заменены намеренно, не включай их в ответ.")
+                   f"Случайные люди заменены намеренно, не включай их в ответ.")
     if closest >= SAME_PHOTO:
         layout += ". Сходство лиц ожидаемо. Проверь, отличаются ли детали самих снимков."
-    verdict = cover._ask_image(llm, "cover_portraits", CHECK_RU, layout, sheet)
-    rows = verdict.get("portraits")
-    if not isinstance(rows, list) or len(rows) != len(stars):
+    layout += f". Всего ответов в portraits: {len(stars)}, по одному на каждого героя образца"
+    rows = None
+    for _ in range(ANSWER_TRIES):  # неполный ответ — это сбой ответа, а не брак обложки: переспрашиваем
+        rows = cover._ask_image(llm, "cover_portraits", CHECK_RU, layout, sheet).get("portraits")
+        if _complete(rows, len(stars)):
+            break
+        got = len(rows) if isinstance(rows, list) else 0
+        log(f"Обложка: {variant.name} — нейросеть проверила не всех героев ({got} из {len(stars)}) — переспрашиваю")
+    else:
         return "не все портреты проверены"
     for row in rows:
-        if not isinstance(row, dict) or row.get("same_look") is not True:
+        if row.get("same_look") is not True:
             return "не подтверждено сходство с образцом"
         if row.get("same_gaze") is not True:
             return "изменилось направление взгляда героя"
-        if not isinstance(row.get("new_shot"), bool):
-            return "не все портреты проверены"
     disputed = any(not row["new_shot"] for row in rows)
     if disputed or closest >= SAME_PHOTO:
         similarity = _photo_similarity(reference, variant, len(original))
