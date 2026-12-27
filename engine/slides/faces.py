@@ -76,7 +76,7 @@ def _get():
 
 
 def _detect(det, img, profiles: bool):
-    """Вызывается под _lock. Только для образца обложки ищем и лица, снятые в профиль."""
+    """Вызывается под _lock. Для обложек ищем и лица, снятые в профиль."""
     if not profiles:
         return det.detect(img)[1]
     threshold = det.getScoreThreshold()
@@ -87,7 +87,8 @@ def _detect(det, img, profiles: bool):
         det.setScoreThreshold(threshold)
 
 
-def face_embeddings(path: Path, *, left_to_right: bool = False, profiles: bool = False) -> list[np.ndarray]:
+def face_embeddings(path: Path, *, left_to_right: bool = False, profiles: bool = False,
+                    max_side: int = _MAX_SIDE) -> list[np.ndarray]:
     """Лица на картинке (крупные сначала, для обложек — по центру лица слева направо) → нормированные векторы SFace."""
     with _lock:  # детектор OpenCV не потокобезопасен
         cv2, det, rec = _get()
@@ -95,7 +96,7 @@ def face_embeddings(path: Path, *, left_to_right: bool = False, profiles: bool =
         if img is None:
             return []
         h, w = img.shape[:2]
-        scale = min(1.0, _MAX_SIDE / max(h, w))
+        scale = min(1.0, max_side / max(h, w))
         if scale < 1.0:
             img = cv2.resize(img, (int(w * scale), int(h * scale)))
         det.setInputSize((img.shape[1], img.shape[0]))
@@ -116,7 +117,8 @@ def face_embeddings(path: Path, *, left_to_right: bool = False, profiles: bool =
     return [vec for _order, vec in sorted(out, key=lambda x: x[0])]
 
 
-def face_boxes(path: Path | bytes, *, profiles: bool = False) -> list[tuple[int, int, int, int]]:
+def face_boxes(path: Path | bytes, *, profiles: bool = False,
+               max_side: int = _MAX_SIDE) -> list[tuple[int, int, int, int]]:
     """Крупные лица на картинке → прямоугольники (x, y, ширина, высота) в пикселях исходника."""
     with _lock:
         cv2, det, _rec = _get()
@@ -125,7 +127,7 @@ def face_boxes(path: Path | bytes, *, profiles: bool = False) -> list[tuple[int,
         if img is None:
             return []
         h, w = img.shape[:2]
-        scale = min(1.0, _MAX_SIDE / max(h, w))
+        scale = min(1.0, max_side / max(h, w))
         if scale < 1.0:
             img = cv2.resize(img, (int(w * scale), int(h * scale)))
         det.setInputSize((img.shape[1], img.shape[0]))

@@ -264,6 +264,8 @@ _STRONG = """Ты — редактор надписей на YouTube-облож�
 1. Найди КРЮЧОК образца — самое сильное утверждение, ради которого кликают: обычно это первая, самая крупная фраза
    («ЗА ЭТО ЕЁ НЕНАВИДЕЛА ВСЯ МОСКВА!»). Остальное — дополнение («КАКУЮ ПОСТЫДНУЮ ПРАВДУ АКТРИСА СКРЫВАЛА 20 ЛЕТ?»).
 2. Наша надпись НЕ СЛАБЕЕ, только если верно всё:
+   - тот же смысл, без подмены фактов, смягчения провокации или цензуры мата, даже при переводе;
+   - все строки вместе звучат естественно на языке зрителя, без кальки и перестановок ради рифмы;
    - НАЧИНАЕТСЯ с того же крючка другими словами («ВСЯ СТОЛИЦА ЕЁ ПРЕЗИРАЛА!»), а не с дополнения;
    - сохранила того, кто действует, масштаб и чувство крючка (вся Москва, ненависть), конфликт, угрозу, срочность;
    - сохранила интригу дополнения, если на образце она есть;
@@ -324,8 +326,9 @@ def polish_text(llm, text: list[str], original: list[str], language: str, *, wis
         strong = strong_text(llm, text, original, language, wish=wish)
         text = natural_text(llm, strong, original, language, wish=wish)
         if text == strong or not original:
-            break
-    return text
+            return text
+    # Последнее слово за сверкой с образцом, если редактор речи снова переписал фразу.
+    return strong_text(llm, text, original, language, wish=wish)
 
 
 def repeated_words(text: list[str], original: list[str]) -> list[str]:
@@ -629,7 +632,9 @@ def analyze_full(llm, reference: bytes, language: str, *, prompts: dict | None =
     original = _lines(data.get("original_text"))
     clean = fresh_text(llm, clean_hedging(llm, text, language, original=original), original, language, wish=wish)
     clean = polish_text(llm, clean, original, language, wish=wish)
-    clean = keep_wish(llm, "надписи обложки", clean, wish, language)
+    requested = keep_wish(llm, "надписи обложки", clean, wish, language)
+    if requested != clean:
+        clean = polish_text(llm, requested, original, language, wish=wish)
     prompt = _apply_text(prompt, text, clean)
     people = [{**p, "where": hedging.drop_fiction(p["where"])} for p in _people(data.get("people"))]
     background = [b for b in _background(data.get("background_changes")) if not hedging.fiction(b)]
@@ -900,7 +905,7 @@ def translate_text(llm, lines: list[str], language: str, *, prompts: dict | None
     out = _lines(data.get("text"))
     if not out:
         raise CoverError("нейросеть не перевела надписи обложки")
-    return natural_text(llm, clean_hedging(llm, out, language), [], language)
+    return polish_text(llm, clean_hedging(llm, out, language), lines, language)
 
 
 # ---------- картинки ----------
@@ -1376,7 +1381,8 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
              cancel: CancelToken | None = None, progress: ProgressCb | None = None,
              edit_only: bool = False, calm: Callable[[], tuple[str, list[str]]] | None = None) -> list[Path]:
     """count картинок по промпту. Не вышло НИ ОДНОЙ — ещё попытки: ролик без обложки выходить не должен.
-    Сначала всегда как настроено. Только когда фильтр содержимого отклонил не меньше FILTER_TRIES попыток —
+    Сначала всегда как настроено. У портретов после отказа фильтра меняем сцену, не теряя образцы лиц.
+    Для остальных, когда фильтр содержимого отклонил не меньше FILTER_TRIES попыток —
     спокойный вариант (calm() → промпт и картинки; без calm — тот же промпт с просьбой быть сдержаннее).
     Хоть одна картинка есть — повторов нет. Не вышло совсем — NothingMade."""
     tries = filtered = 0
@@ -1407,7 +1413,16 @@ def generate(cs: CoverSettings, prompt: str, refs: list[str], work: Path, tag: s
         got = attempt(prompt, refs, f"{tag}-без-образца{len(refs)}", count)
         if got is not None:
             return got
-    if filtered < FILTER_TRIES or edit_only:
+    if edit_only and filtered:
+        # Повтор без лиц здесь недопустим. Запрещённое вложение тоже не отправляем второй раз.
+        if calm and not _image_refused(last.reason):
+            text, images = calm()
+            if images and text != prompt:
+                log("Обложка: отказ фильтра — меняю сцену, сохраняю портреты и надписи")
+                got = attempt(text, images, f"{tag}{CALM_TAG}", count)
+                if got is not None:
+                    return got
+    elif filtered < FILTER_TRIES or edit_only:
         # фильтр отклонил меньше трёх — добираем до трёх тем же промптом; другой сбой — ещё столько же
         more = FILTER_TRIES - filtered if filtered and not edit_only else count
         log(f"Обложка: не получился ни один вариант ({last.reason[:160]}) — пробую ещё {more}")
@@ -1674,10 +1689,10 @@ def url_of(path: Path) -> str:
 
 def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, language: str, story: str = "",
                title: str = "", cancel: CancelToken | None = None, progress: ProgressCb | None = None,
-               _redo: str = "") -> CoverResult:
+               _redo: str = "", _repair: Path | None = None) -> CoverResult:
     """Обложка целиком (см. _make_cover) + последняя страховка: надпись на лице у готовой обложки — не ставим."""
     res = _make_cover(cs, work, reference=reference, language=language, story=story, title=title, cancel=cancel,
-                      progress=progress, _redo=_redo)
+                      progress=progress, _redo=_redo, _repair=_repair)
     hit = "" if _redo else text_on_face(Path(res.path), language, res.text) if res.text else ""
     if hit:
         bad = Path(res.path).with_name("обложка_надпись_на_лице.jpg")
@@ -1688,7 +1703,7 @@ def make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langua
 
 def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, language: str, story: str = "",
                 title: str = "", cancel: CancelToken | None = None, progress: ProgressCb | None = None,
-                _redo: str = "") -> CoverResult:
+                _redo: str = "", _repair: Path | None = None) -> CoverResult:
     """Обложка целиком. reference — образец (байты картинки) или None (придумать по тексту story).
     title — название ролика-оригинала (подсказка, кто из известных людей на обложке).
     Известные люди образца остаются теми же: генератор получает их другие настоящие фото."""
@@ -1717,7 +1732,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     source_key = hashlib.sha1(ref).hexdigest() if ref else "concept"
     if cs.wish.strip():  # другое пожелание — другая обложка: прошлый разбор и картинки не годятся
         source_key += ":" + hashlib.sha1(cs.wish.strip().encode()).hexdigest()[:10]
-    if info.get("prompt") and info.get("source") != source_key:
+    if info.get("prompt") and (info.get("source") != source_key or info.get("language", language) != language):
         info = {}
     if not info.get("prompt"):
         step(0.05, "Обложка: нейросеть разбирает образец…" if ref else "Обложка: нейросеть придумывает обложку…")
@@ -1737,7 +1752,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             keep(prompt=prompt, text=text, language=language, source=source_key, natural=True)
     prompt, text = str(info["prompt"]), list(info.get("text") or [])
     if text and not info.get("natural"):  # разбор сохранён до проверки речи (22.12) — проверяем перед генерацией
-        fixed = natural_text(cs.llm, text, list(info.get("original_text") or []), language, wish=cs.wish)
+        fixed = polish_text(cs.llm, text, list(info.get("original_text") or []), language, wish=cs.wish)
         prompt, text = _apply_text(prompt, text, fixed), fixed
         keep(prompt=prompt, text=text, natural=True, calm_prompt="" if fixed != info.get("text") else info.get("calm_prompt", ""))
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
@@ -1746,7 +1761,11 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     from engine.slides import faces
 
     ref_faces = faces.face_embeddings(work / "образец.jpg", left_to_right=True, profiles=True) if ref else []
+    ref_faces, grid = cover_portraits.order_reference(ref, ref_faces)
     expected = len(people) or int(bool(info.get("portraits") or cover_portraits.cast_subject(title, prompt)))
+    if grid:
+        # На коллаже список имён может включать людей в профиль, которых не пронумеровал детектор.
+        expected = min(expected, len(ref_faces))
     if ref and not ref_faces and (people or info.get("portraits")):
         raise CoverError("не удалось сверить лица героев на образце — обложку не ставлю")
     roles = []
@@ -1754,7 +1773,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         # Имена получают только проверки лиц. В разбор надписи и в промпт сюжета сценарий не попадает.
         hints = cover_portraits.cast_hint(story)
         identity = title + (" / Возможные имена из текста: " + hints if hints else "")
-        stamp = hashlib.sha1(("profiles:" + source_key + identity).encode()).hexdigest()
+        stamp = hashlib.sha1((("rows:" if grid else "profiles:") + source_key + identity).encode()).hexdigest()
         roles = info.get("face_roles") if info.get("roles_key") == stamp else None
         if not cover_portraits.valid_roles(roles, len(ref_faces), expected):
             roles = cover_portraits.classify(cs.llm, ref, len(ref_faces), identity, expected)
@@ -1764,11 +1783,14 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     # В смешанной сцене не переносим свободное описание позиций из разбора.
     # Имя — лишь подсказка, если все портреты звезды согласуются между собой.
     mixed_name = ""
-    if mixed and len(people) == 1:
+    # Если сравнение отвергло личности, повтор не должен снова подсовывать те же имена и чужие фото.
+    retry_faces = portraits and ("внешность" in _redo or "сходство" in _redo)
+    if mixed and not grid and not retry_faces and len(people) == 1:
         stars = [v for v, role in zip(ref_faces, roles) if role == "star"]
         if all(float(a @ b) >= faces.HERO_MATCH for i, a in enumerate(stars) for b in stars[:i]):
             mixed_name = people[0]["name"]
-    if mixed:
+    collage = grid and portraits
+    if mixed or collage or retry_faces:
         # Нельзя привязать имя к месту в новой раскладке. Для смешанных сцен указываем позиции на оригинале.
         people = []
     elif portraits and info.get("portraits_checked") != identity:
@@ -1801,18 +1823,37 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     asked = str(info.get("wish_en") or "").strip()
     if asked:  # иначе генератор перерисует прежнюю деталь (старую дату на календаре) с картинки образца
         block = (block + "\n\n" if block else "") + "REQUESTED CHANGE (overrides the reference): " + asked
-    scene = cover_portraits.scene_references(ref, roles, MAX_REFS) if mixed else []
+    scene = cover_portraits.scene_references(ref, roles, MAX_REFS) if mixed or collage or retry_faces else []
+    row_guides = len(scene) > 1 and len(scene) != roles.count("star") + 1
+    if row_guides:
+        block += ("\nImages 2 and 3 enlarge the upper and lower rows of image 1. Preserve all performers "
+                  "in each group including profiles. These are identity guides, not additional people.")
+    elif len(scene) > 1:
+        slots = [i for i, role in enumerate(roles, 1) if role == "star"]
+        block += "\n" + "\n".join(f"Face {slot} in image 1: use image {n} for identity."
+                                  for n, slot in enumerate(slots, 2))
+    if collage:
+        block = ("Preserve the exact grid, panels and number of portraits in each row. Keep every star "
+                 "in their original panel including profiles and small group portraits. Use the same stars "
+                 "in distinct fresh photographs, with their original hair, age and eye direction. Vary expression, clothing and lighting. "
+                 "Keep even small performers outside the numbered faces. Preserve the color or black-and-white treatment of each panel, spacing and text bands. "
+                 "Do not replace a star with a stranger, combine panels or add new people.\n" + block)
     if portraits:
         if cs.model in NO_REFERENCE_MODELS:
             raise CoverError("для сверки портретов нужна модель с поддержкой образца")
         correction = cover_portraits.retry_hint(_redo) if _redo else ""
         full = cover_portraits.portrait_prompt(shown, block, redo=bool(_redo), correction=correction,
-                                                scene=len(scene) > 1)
+                                                scene=len(scene) > 1 and not row_guides)
     else:
         full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
     # Даже с другими фото образец остаётся эталоном внешности: у звезды бывают и нетипичные образы.
     refs = [data_uri(img) for img in scene] if scene else ([data_uri(ref)] if ref else [])
     refs.extend(data_uri(f.read_bytes()) for f in people_files)
+    if _repair and len(refs) < MAX_REFS:
+        refs.append(data_uri(_repair.read_bytes()))
+        full += ("\n\nREPAIR: the LAST image is a draft, excluded from the numbered identity references. "
+                 "Keep its successful new portraits. Discard its flagged faces and rebuild them from their numbered references. "
+                 "Preserve the requested lettering exactly.")
     variants: list[Path] = []
     text_ok: dict[Path, tuple[bool, str]] = {}
     face_hit: dict[Path, str] = {}  # надпись на лице — такой вариант не ставим никогда
@@ -1824,7 +1865,12 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                                                   SAFETY_EN, THUMB_RULES_EN)
 
         if portraits:
-            return SAFE_RETRY_EN + "\n\n" + full, refs
+            # В безопасной версии не повторяем противоречивые требования к одежде и позам.
+            safe = (SAFE_RETRY_EN + "\nCreate a 16:9 editorial collage. Use fully clothed adult portraits "
+                    "and neutral props for the surrounding scene. Keep the same people, their original age, "
+                    "facial features, hair, gaze and arrangement. Use new photographs.\n" + block
+                    + "\nLettering, spelled exactly: " + shown + "\n" + SAFETY_EN)
+            return safe, refs[:-1] if _repair and len(refs) > len(scene) else refs
         if not info.get("calm_prompt"):  # один раз: повтор задачи ждёт те же картинки, а не платит заново
             keep(calm_prompt=calm_prompt(cs.llm, prompt))
         parts = [SAFE_RETRY_EN, str(info["calm_prompt"]),
@@ -1870,7 +1916,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         if roles and got:
             good, reasons = [], []
             for v in got:
-                reason = cover_portraits.problem(ref, ref_faces, v, cs.llm, roles, photos=people_files)
+                reason = cover_portraits.problem(ref, ref_faces, v, cs.llm, roles, photos=people_files, grid=collage)
                 if reason:
                     reasons.append(reason)
                     notes.append(f"{v.name}: {reason}")
@@ -1880,9 +1926,13 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             if not good:
                 if not (_redo or calmed):
                     # Исправляем только портреты: разбор и надписи остаются от первой попытки.
+                    repair = None
+                    if collage and len(refs) < MAX_REFS:
+                        repair = cover_portraits.most_alike(ref_faces, roles, got)[0]
+                        reasons = [reasons[got.index(repair)]]
                     return make_cover(replace(cs, variants=REDO_VARIANTS), work, reference=reference,
                                       language=language, story=story, title=title, cancel=cancel, progress=progress,
-                                      _redo="; ".join(dict.fromkeys(reasons)))
+                                      _redo="; ".join(dict.fromkeys(reasons)), _repair=repair)
                 raise PortraitsFailed(f"обложка не прошла проверку портретов: {notes[-1]}")
             got = good
         variants += got

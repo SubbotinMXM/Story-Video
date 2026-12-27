@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -771,8 +772,22 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
         if image is None:  # обложку только перерисовываем с донора — по тексту не придумываем; повтор позже
             raise RuntimeError(f"обложка ролика-донора временно не скачивается ({source}) — повторю позже")
     lang = str(cover.get("language") or "ru")
+    # Две доделки одной выкладки идут подряд. Забираем только проверенный файл той же версии ролика.
+    work = folder / COVER_DIR
+    ready = work / "обложка.jpg"
+    stamp = work / "fix_cover.json"
+    options = [source, lang, title, story, getattr(settings, "model", ""), getattr(settings, "wish", ""),
+               getattr(settings, "prompts", {})]
+    key = hashlib.sha256(image + json.dumps(options, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if ready.is_file() and stamp.is_file():
+        try:
+            if json.loads(stamp.read_text(encoding="utf-8")) == [key, hashlib.sha256(ready.read_bytes()).hexdigest()]:
+                log("Обложка: для этой выкладки уже есть проверенный вариант — ставлю его")
+                return ready
+        except (OSError, ValueError):
+            pass
     try:
-        res = cv.make_cover(settings, folder / COVER_DIR, reference=image, language=lang, story=story, title=title,
+        res = cv.make_cover(settings, work, reference=image, language=lang, story=story, title=title,
                             cancel=cancel, progress=progress)
     except cv.TextOnFace as exc:
         # надпись на лице во всех вариантах и после правки: ставить нельзя, автоповтор — снова платные картинки
@@ -792,6 +807,11 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
         # лучший из сделанных вариантов и пишем замечание в журнал.
         log(f"Обложка: лучший из вариантов с замечаниями ({'; '.join(res.notes)[:300]}) — ставлю его, "
             f"варианты в папке «{folder / COVER_DIR}»")
+    elif Path(res.path) == ready:
+        try:
+            stamp.write_text(json.dumps([key, hashlib.sha256(ready.read_bytes()).hexdigest()]), encoding="utf-8")
+        except OSError as exc:
+            log(f"Обложка: не удалось запомнить выбор для другого канала ({exc})")
     return Path(res.path)
 
 

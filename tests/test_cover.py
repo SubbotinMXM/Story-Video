@@ -165,6 +165,23 @@ class CoverGenerateTest(unittest.TestCase):
 
         return mock.patch.object(ai_gen, "_TRANSPORT", httpx.MockTransport(handler)), sent
 
+    def test_portrait_filter_retry_keeps_reference_and_changes_scene_once(self) -> None:
+        refs = ["data:image/jpeg;base64,AAA"]
+        patch, sent = self._filtered(lambda inp: inp["prompt"] == "first")
+        with patch:
+            got = cv.generate(self.cs, "first", refs, self.tmp, "портрет", 1, edit_only=True,
+                              calm=lambda: ("safe scene", refs))
+        self.assertEqual([x["prompt"] for x in sent], ["first", "safe scene"])
+        self.assertEqual(sent[-1]["reference_image_urls"], refs)
+        self.assertIn(cv.CALM_TAG, got[0].stem)
+
+    def test_portrait_filter_never_retries_without_faces(self) -> None:
+        patch, sent = self._filtered()
+        with patch, self.assertRaises(cv.NothingMade):
+            cv.generate(self.cs, "first", ["data:image/jpeg;base64,AAA"], self.tmp, "портрет", 1,
+                        edit_only=True, calm=lambda: ("safe", []))
+        self.assertEqual(len(sent), 1)
+
     def test_calm_version_only_after_three_filter_refusals(self) -> None:
         for count, as_set in ((1, 3), (2, 3), (3, 3), (4, 4)):
             tmp = Path(tempfile.mkdtemp())
@@ -361,6 +378,24 @@ class MakeCoverTest(unittest.TestCase):
         self.assertEqual(self.refs[0], cv.data_uri(cv.to_jpeg(ref)))
         self.assertEqual([v.name for v in pick.call_args.args[2]], ["вариант1_2.png"])
         self.assertTrue(res.acceptable)
+
+    def test_collage_retry_uses_the_draft_and_original_portraits(self) -> None:
+        self.people = [{"name": "Чужое имя", "where": "top right corner portrait"}]
+        boxes = [(10, 10, 60, 60), (12, 210, 60, 60), (400, 10, 60, 60), (403, 210, 60, 60)]
+        cp = cv.cover_portraits
+        with mock.patch.object(cp.faces, "face_boxes", return_value=boxes), \
+                mock.patch.object(cp.faces, "face_embeddings", return_value=list("abcd")), \
+                mock.patch.object(cp, "problem", side_effect=["внешность — портрет №3", "снимок", ""]), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")):
+            self.assertEqual(cp.order_reference(b"", list("abcd")), (list("acbd"), True))
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False),
+                          language="ru", title="Звёзды ТВ")
+        self.assertEqual(self.rounds, 2)
+        self.assertEqual(len(self.refs), 6)
+        self.assertIn("LAST image is a draft", self.prompt)
+        self.assertIn("numbers 3", self.prompt)
+        self.assertNotIn("Чужое имя", self.prompt)
+        self.assertIn("Face 2 in image 1: use image 3", self.prompt)
 
     def test_no_fallback_to_strangers(self) -> None:
         with mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 50, 50)]), \
@@ -703,6 +738,14 @@ class MakeCoverTest(unittest.TestCase):
             self.assertEqual(cv.polish_text(("k",), weak, original, "ru"), strong)
         self.assertFalse(natural)
 
+    def test_final_edit_keeps_provocation(self) -> None:
+        original, strong, soft = ["ОХУЕВШИЕ"], ["ПРИПИЗДНУТЫЕ"], ["НАГЛЫЕ"]
+        with mock.patch.object(cv, "strong_text", return_value=strong), \
+                mock.patch.object(cv, "natural_text", return_value=soft):
+            self.assertEqual(cv.polish_text(("k",), soft, original, "ru"), strong)
+        for role in ("analyze", "translate", "pick", "edit_text"):
+            self.assertIn(cv.PROFANITY_RU, cv._P({role: "Свой текст"}, role))
+
     def test_unnatural_text_is_rewritten_and_read_again(self) -> None:
         """22.12.2026: «ОНА ГОДАМИ МОЛЧАЛА / ЭТО СКРЫВАЛА ГОДАМИ! / ПОЗОРНЫЙ СЕКРЕТ / СЕКРЕТ ПЕРВОЙ ЗВЕЗДЫ» —
         не по-русски. Исправленное читается заново, повтор слова не проходит, даже если нейросеть его одобрила."""
@@ -843,6 +886,32 @@ class MakeCoverTest(unittest.TestCase):
                 runners._fix_cover(self.cs, {"folder": str(folder), "source_url": "https://youtu.be/x"}, None,
                                    lambda p, m: None)
 
+    def test_large_collage_keeps_both_rows(self) -> None:
+        cp = cv.cover_portraits
+        boxes = [(x, y, 65, 65) for y in (50, 300) for x in range(10, 800, 140)]
+        with mock.patch.object(cp.faces, "face_boxes", return_value=boxes):
+            refs = cp.scene_references(png_bytes(800, 450, noise=False), ["star"] * 12, cv.MAX_REFS)
+        self.assertEqual(len(refs), 3)
+        self.assertEqual(Image.open(io.BytesIO(refs[1])).width, 800)
+
+    def test_second_channel_reuses_only_verified_file(self) -> None:
+        from server import runners
+
+        work = self.tmp / sm.COVER_DIR
+        work.mkdir()
+        image = work / "обложка.jpg"
+        image.write_bytes(b"first")
+        cover = dict(folder=str(self.tmp), source_url="https://youtu.be/x")
+        with mock.patch.object(cv, "youtube_original", return_value=("t", b"sample", "ru")), \
+                mock.patch.object(cv, "make_cover", return_value=mock.Mock(path=image, acceptable=True)) as make:
+            for _ in range(2):
+                self.assertEqual(runners._fix_cover(self.cs, cover, None, None), image)
+            self.assertEqual(make.call_count, 1)
+            image.write_bytes(b"replacement")
+            runners._fix_cover(self.cs, cover, None, None)
+            runners._fix_cover(self.cs, dict(cover, language="en"), None, None)
+            self.assertEqual(make.call_count, 3)
+
     def test_failed_second_round_keeps_first_variants(self) -> None:
         """Первый круг забракован редактором, второй генератор отклонил целиком — берём из первого."""
         first = cv.generate
@@ -908,6 +977,32 @@ class MakeCoverTest(unittest.TestCase):
 
 
 class PortraitRolesTest(unittest.TestCase):
+    def test_grid_extra_detection_requires_confirmation_in_every_panel(self) -> None:
+        import numpy as np
+
+        cp = cv.cover_portraits
+        original = list(np.eye(5)[:4])
+        current = list(np.eye(5) * 0.8)
+        row = dict(same_look=True, same_gaze=True, new_shot=True)
+        frames = [dict(before=1, after=1, same_cast=True) for _ in range(5)]
+        with mock.patch.object(cp.faces, "face_embeddings", return_value=current), \
+                mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
+                mock.patch.object(cv, "_ask_image", return_value=dict(portraits=[row] * 4, panels=frames)):
+            args = (b"", original, Path("grid.jpg"), ())
+            self.assertTrue(cp.problem(*args))
+            self.assertFalse(cp.problem(*args, grid=True))
+            frames[2]["same_cast"] = False
+            self.assertTrue(cp.problem(*args, grid=True))
+            frames[2].update(same_cast=True, before=0)
+            self.assertTrue(cp.problem(*args, grid=True))
+
+    def test_missing_profile_checked_at_higher_resolution(self) -> None:
+        cp = cv.cover_portraits
+        with mock.patch.object(cp.faces, "face_embeddings", side_effect=[list("abc"), list("abcd")]) as find:
+            self.assertEqual(cp._variant_faces(Path("grid.jpg"), 4, 4), list("abcd"))
+            self.assertEqual(find.call_args.kwargs["max_side"], 1920)
+        self.assertFalse(cp._rows([(i * 50, i * 4, 50, 50) for i in range(4)]))
+
     def test_profile_threshold_is_local_even_on_error(self) -> None:
         from engine.slides import faces
 
