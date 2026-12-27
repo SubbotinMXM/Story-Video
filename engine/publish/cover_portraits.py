@@ -234,7 +234,8 @@ def retry_hint(reason: str) -> str:
         "взгляда": "Match each shot separately: copy the precise pupil direction and head tilt for that shot.",
         "сходство": "Use the reference facial proportions and age even in small scene portraits.",
         "внешность": "Restore the exact identities from image 1 in every shot.",
-        "снимок": "Vary mouth expression and facial lighting without changing the gaze.",
+        "снимок": ("Take a different photograph of the flagged person. Change the mouth expression, "
+                   "head tilt and facial lighting while keeping the gaze. Changing only clothes is insufficient."),
     }
     hints = [hint for key, hint in rules.items() if key in reason]
     slots = re.findall(r"портреты? №([0-9, ]+)", reason)
@@ -407,7 +408,9 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     # Сходство SFace само по себе не отличает другой ракурс от копии того же снимка.
     closest = max(float(v @ r) for v in found for r in stars)
     if closest >= 0.99999:  # практически один и тот же вектор, остальные пары проверяем визуально
-        return "тот же снимок героя"
+        copies = [str(i) for i, (face, role) in enumerate(zip(original, roles), 1)
+                  if role == "star" and any(float(face @ v) >= 0.99999 for v in found)]
+        return "тот же снимок героя — портреты №" + ", ".join(copies)
     sheet, layout = cover.contact_sheet(reference, [variant], photos)
     if photos:
         layout += PHOTOS_RU

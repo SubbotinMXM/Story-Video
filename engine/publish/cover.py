@@ -1784,7 +1784,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     # Имя — лишь подсказка, если все портреты звезды согласуются между собой.
     mixed_name = ""
     # Если сравнение отвергло личности, повтор не должен снова подсовывать те же имена и чужие фото.
-    retry_faces = portraits and ("внешность" in _redo or "сходство" in _redo)
+    retry_faces = portraits and any(word in _redo for word in ("внешность", "сходство", "тот же снимок"))
     if mixed and not grid and not retry_faces and len(people) == 1:
         stars = [v for v, role in zip(ref_faces, roles) if role == "star"]
         if all(float(a @ b) >= faces.HERO_MATCH for i, a in enumerate(stars) for b in stars[:i]):

@@ -397,6 +397,22 @@ class MakeCoverTest(unittest.TestCase):
         self.assertNotIn("Чужое имя", self.prompt)
         self.assertIn("Face 2 in image 1: use image 3", self.prompt)
 
+    def test_same_shot_retry_uses_the_two_original_faces(self) -> None:
+        cp = cv.cover_portraits
+        self.people = [{"name": "Ошибочная подсказка", "where": "right"}]
+        with mock.patch.object(cp.faces, "face_boxes", return_value=[(20, 10, 70, 70), (500, 60, 60, 60)]), \
+                mock.patch.object(cp.faces, "face_embeddings", return_value=[object(), object()]), \
+                mock.patch.object(cp, "problem", side_effect=["тот же снимок героя — портрет №2", "тот же снимок героя", ""]), \
+                mock.patch.object(cv, "more_people", return_value=self.people), \
+                mock.patch("engine.publish.cover_people.find_photos", return_value={}) as search, \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")):
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertEqual(search.call_count, 1)
+        self.assertNotIn("Ошибочная подсказка", self.prompt)
+        self.assertEqual(len(self.refs), 3)
+        self.assertIn("numbers 2", self.prompt)
+        self.assertIn("different photograph", self.prompt)
+
     def test_no_fallback_to_strangers(self) -> None:
         with mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 50, 50)]), \
                 mock.patch.object(cv, "more_people", return_value=[]), \
