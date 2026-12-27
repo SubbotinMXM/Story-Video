@@ -479,7 +479,8 @@ def more_people(llm, ref: bytes, ref_path: Path, people: list[dict], *, title: s
     log(f"Обложка: на образце {big} крупных лиц, названо {len(people)} — уточняю, кто остальные")
     user = (f"На этой обложке {big} крупных лиц. Уже названы: {named}." + (f" Название ролика: {title}." if title else "")
             + " Сверь каждый портрет слева направо, учитывай возраст, причёску, очки, усы. Не угадывай по списку "
-            "имён: герой текста может отсутствовать на фото. Кто остальные? Если уверен, назови "
+            "имён: герой текста может отсутствовать на фото. Один герой может быть на нескольких снимках — "
+            "не называй его ещё раз. Кто остальные? Если уверен, назови "
             "каждого полным именем, как его ищут в интернете. Если человек правда безымянный — не называй. Ответ — "
             'только JSON: {"people": [{"name": "<полное имя>", "where": "<где он будет на нашей обложке, по-английски>"}]}')
     try:
@@ -1744,7 +1745,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     people = list(info.get("people") or []) if ref else []
     from engine.slides import faces
 
-    ref_faces = faces.face_embeddings(work / "образец.jpg", left_to_right=True) if ref else []
+    ref_faces = faces.face_embeddings(work / "образец.jpg", left_to_right=True, profiles=True) if ref else []
     expected = len(people) or int(bool(info.get("portraits") or cover_portraits.cast_subject(title, prompt)))
     if ref and not ref_faces and (people or info.get("portraits")):
         raise CoverError("не удалось сверить лица героев на образце — обложку не ставлю")
@@ -1753,13 +1754,20 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         # Имена получают только проверки лиц. В разбор надписи и в промпт сюжета сценарий не попадает.
         hints = cover_portraits.cast_hint(story)
         identity = title + (" / Возможные имена из текста: " + hints if hints else "")
-        stamp = hashlib.sha1((source_key + identity).encode()).hexdigest()
+        stamp = hashlib.sha1(("profiles:" + source_key + identity).encode()).hexdigest()
         roles = info.get("face_roles") if info.get("roles_key") == stamp else None
         if not cover_portraits.valid_roles(roles, len(ref_faces), expected):
             roles = cover_portraits.classify(cs.llm, ref, len(ref_faces), identity, expected)
             keep(face_roles=roles, roles_key=stamp)
     portraits = "star" in roles
     mixed = portraits and "extra" in roles
+    # В смешанной сцене не переносим свободное описание позиций из разбора.
+    # Имя — лишь подсказка, если все портреты звезды согласуются между собой.
+    mixed_name = ""
+    if mixed and len(people) == 1:
+        stars = [v for v, role in zip(ref_faces, roles) if role == "star"]
+        if all(float(a @ b) >= faces.HERO_MATCH for i, a in enumerate(stars) for b in stars[:i]):
+            mixed_name = people[0]["name"]
     if mixed:
         # Нельзя привязать имя к месту в новой раскладке. Для смешанных сцен указываем позиции на оригинале.
         people = []
@@ -1786,21 +1794,25 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                             " — у каждого другое настоящее фото"))
     block, people_files = people_block(people, photos)
     if roles:
-        block = cover_portraits.role_block(roles) + ("\n" + block if block else "")
+        block = cover_portraits.role_block(roles, ref, name=mixed_name) + ("\n" + block if block else "")
     back = list(info.get("background") or [])
     if ref and back and not portraits:  # фон: конкретный список отличий, иначе генератор копирует фон с картинки образца
         block = background_block(back) + ("\n\n" + block if block else "")
     asked = str(info.get("wish_en") or "").strip()
     if asked:  # иначе генератор перерисует прежнюю деталь (старую дату на календаре) с картинки образца
         block = (block + "\n\n" if block else "") + "REQUESTED CHANGE (overrides the reference): " + asked
+    scene = cover_portraits.scene_references(ref, roles, MAX_REFS) if mixed else []
     if portraits:
         if cs.model in NO_REFERENCE_MODELS:
             raise CoverError("для сверки портретов нужна модель с поддержкой образца")
-        full = cover_portraits.portrait_prompt(shown, block, redo=bool(_redo))
+        correction = cover_portraits.retry_hint(_redo) if _redo else ""
+        full = cover_portraits.portrait_prompt(shown, block, redo=bool(_redo), correction=correction,
+                                                scene=len(scene) > 1)
     else:
         full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
     # Даже с другими фото образец остаётся эталоном внешности: у звезды бывают и нетипичные образы.
-    refs = ([data_uri(ref)] if ref else []) + [data_uri(f.read_bytes()) for f in people_files]
+    refs = [data_uri(img) for img in scene] if scene else ([data_uri(ref)] if ref else [])
+    refs.extend(data_uri(f.read_bytes()) for f in people_files)
     variants: list[Path] = []
     text_ok: dict[Path, tuple[bool, str]] = {}
     face_hit: dict[Path, str] = {}  # надпись на лице — такой вариант не ставим никогда
@@ -1812,7 +1824,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                                                   SAFETY_EN, THUMB_RULES_EN)
 
         if portraits:
-            return SAFE_RETRY_EN + "\n\n" + cover_portraits.portrait_prompt(shown, block), refs
+            return SAFE_RETRY_EN + "\n\n" + full, refs
         if not info.get("calm_prompt"):  # один раз: повтор задачи ждёт те же картинки, а не платит заново
             keep(calm_prompt=calm_prompt(cs.llm, prompt))
         parts = [SAFE_RETRY_EN, str(info["calm_prompt"]),
@@ -1856,10 +1868,11 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                 got = []
             got = drop_unsafe(cs.llm, got, notes)
         if roles and got:
-            good = []
+            good, reasons = [], []
             for v in got:
                 reason = cover_portraits.problem(ref, ref_faces, v, cs.llm, roles, photos=people_files)
                 if reason:
+                    reasons.append(reason)
                     notes.append(f"{v.name}: {reason}")
                     log(f"Обложка: {notes[-1]}")
                 else:
@@ -1869,7 +1882,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                     # Исправляем только портреты: разбор и надписи остаются от первой попытки.
                     return make_cover(replace(cs, variants=REDO_VARIANTS), work, reference=reference,
                                       language=language, story=story, title=title, cancel=cancel, progress=progress,
-                                      _redo=notes[-1])
+                                      _redo="; ".join(dict.fromkeys(reasons)))
                 raise PortraitsFailed(f"обложка не прошла проверку портретов: {notes[-1]}")
             got = good
         variants += got

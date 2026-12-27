@@ -463,7 +463,7 @@ class MakeCoverTest(unittest.TestCase):
         with mock.patch("engine.slides.faces.face_embeddings", return_value=[0.96 * a + 0.28 * b]), \
                 mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
                 mock.patch.object(cv, "_ask_image", return_value={"portraits": [row]}), \
-                mock.patch.object(cp, "_photo_similarity", return_value=0.84) as similarity:
+                mock.patch.object(cp, "_photo_similarity", return_value=[0.84]) as similarity:
             def reason():
                 return cp.problem(b"ref", [a], self.tmp / "кадр.png", self.cs.llm)
 
@@ -473,7 +473,7 @@ class MakeCoverTest(unittest.TestCase):
             row["same_gaze"] = True
             similarity.return_value = None
             self.assertIn("снимок", reason())
-            similarity.return_value = 0.99
+            similarity.return_value = [0.99]
             row["new_shot"] = True
             self.assertIn("снимок", reason())
 
@@ -513,7 +513,7 @@ class MakeCoverTest(unittest.TestCase):
 
         a, b, stranger = np.eye(3)
         new_shot = 0.8 * a + 0.6 * stranger
-        verdict = {"portraits": [{"same_look": True, "same_gaze": True, "new_shot": True}]}
+        verdict = {"helpers_ok": True, "portraits": [{"same_look": True, "same_gaze": True, "new_shot": True}]}
         with mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
                 mock.patch.object(cv, "_ask_image", return_value=verdict), \
                 mock.patch("engine.slides.faces.face_embeddings") as detect:
@@ -522,10 +522,73 @@ class MakeCoverTest(unittest.TestCase):
                 return cv.cover_portraits.problem(b"ref", [a, b], self.tmp / "v.jpg", self.cs.llm, ["star", "extra"])
 
             self.assertEqual(reason([stranger, new_shot]), "")
+            self.assertEqual(reason([stranger, new_shot, -stranger]), "")
             self.assertIn("случайного", reason([b, new_shot]))
             self.assertIn("героев", reason([stranger, stranger]))
             self.assertIn("героев", reason([new_shot, new_shot]))
+            verdict["helpers_ok"] = False
             self.assertIn("количество", reason([new_shot]))
+            self.assertIn("случайного", reason([stranger, new_shot, -stranger]))
+            verdict.pop("helpers_ok")
+            self.assertTrue(reason([stranger, new_shot]))
+
+    def test_one_star_twice_and_helpers_turned_away(self) -> None:
+        import numpy as np
+
+        a, b, helper, other = np.eye(4)
+        roles = ["star", "star", "extra"]
+        second = 0.6 * a + 0.8 * b
+        shots = [0.8 * a + 0.6 * other, 0.8 * second + 0.6 * other]
+        rows = [dict(same_look=True, same_gaze=True, new_shot=True) for _ in shots]
+        verdict = {"portraits": rows, "helpers_ok": True}
+        with mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
+                mock.patch.object(cv, "_ask_image", return_value=verdict) as ask, \
+                mock.patch("engine.slides.faces.face_embeddings") as detect:
+            def reason(current):
+                detect.return_value = current
+                return cv.cover_portraits.problem(b"ref", [a, second, helper], self.tmp / "v.jpg", None, roles)
+
+            self.assertEqual(reason(shots), "")
+            self.assertIn("helpers_ok", ask.call_args.args[2])
+            with mock.patch.object(cv.cover_portraits, "_photo_similarity", return_value=[0.98, 0.91, 0.31]):
+                rows[1]["new_shot"] = False
+                self.assertEqual(reason(shots), "")
+                rows[0]["new_shot"] = False
+                self.assertIn("снимок", reason(shots))
+                rows[0]["new_shot"] = rows[1]["new_shot"] = True
+            self.assertIn("количество", reason(shots[:1]))
+            self.assertIn("случайного", reason(shots + [helper]))
+            self.assertIn("героев", reason([shots[0], other]))
+            verdict["helpers_ok"] = False
+            self.assertTrue(reason(shots))
+            verdict["helpers_ok"] = True
+            rows[1]["same_gaze"] = False
+            self.assertIn("взгляда", reason(shots))
+            rows[1]["same_look"] = False
+            self.assertIn("сходство", reason(shots))
+
+    def test_repeated_star_prompt_and_targeted_retry(self) -> None:
+        import numpy as np
+
+        a, b, helper = np.eye(3)
+        self.people = [{"name": "Татьяна Васильева", "where": "wrong position"}]
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[a, 0.6 * a + 0.8 * b, helper]), \
+                mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 160, 90), (490, 0, 60, 90),
+                                                                       (690, 0, 60, 90)]), \
+                mock.patch.object(cv.cover_portraits, "classify", return_value=["star", "star", "extra"]), \
+                mock.patch.object(cv.cover_portraits, "problem", side_effect=[
+                    "осталось лицо случайного человека", "изменилось направление взгляда героя", ""]), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")):
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertEqual(self.rounds, 2)
+        self.assertIn("Татьяна Васильева", self.prompt)
+        self.assertNotIn("wrong position", self.prompt)
+        self.assertIn("BOTH photographs", self.prompt)
+        self.assertIn("1: x=10%", self.prompt)
+        self.assertEqual(len(self.refs), 3, "общий план и два портрета звезды без статиста")
+        self.assertIn("LAYOUT GUIDE", self.prompt)
+        self.assertIn("precise pupil direction", self.prompt)
+        self.assertIn("different supporting actors", self.prompt)
 
     def test_pick_sees_only_the_most_alike(self) -> None:
         seen = []
@@ -845,6 +908,34 @@ class MakeCoverTest(unittest.TestCase):
 
 
 class PortraitRolesTest(unittest.TestCase):
+    def test_profile_threshold_is_local_even_on_error(self) -> None:
+        from engine.slides import faces
+
+        detector = mock.Mock()
+        detector.getScoreThreshold.return_value = 0.8
+        detector.detect.side_effect = RuntimeError("сбой")
+        with self.assertRaises(RuntimeError):
+            faces._detect(detector, None, profiles=True)
+        self.assertEqual(detector.setScoreThreshold.call_args_list, [mock.call(0.75), mock.call(0.8)])
+        detector.reset_mock()
+        detector.detect.side_effect = None
+        detector.detect.return_value = (True, [])
+        self.assertEqual(faces._detect(detector, None, profiles=False), [])
+        detector.setScoreThreshold.assert_not_called()
+
+    def test_generator_only_hides_extras_even_when_boxes_overlap(self) -> None:
+        from PIL import ImageStat
+
+        ref = png_bytes(180, 90)
+        prepare = cv.cover_portraits.generation_reference
+        with mock.patch("engine.slides.faces.face_boxes", return_value=[(70, 0, 110, 90), (0, 0, 100, 90)]):
+            self.assertEqual(prepare(ref, ["star", "star"]), ref)
+            self.assertEqual(prepare(ref, ["extra", "extra"]), ref)
+            self.assertEqual(prepare(ref, ["star", "star", "extra"]), ref)
+            image = Image.open(io.BytesIO(prepare(ref, ["star", "extra"]))).convert("L")
+            self.assertGreater(ImageStat.Stat(image.crop((75, 5, 95, 85))).stddev[0], 25)
+            self.assertLess(ImageStat.Stat(image.crop((115, 5, 170, 85))).stddev[0], 10)
+
     def test_no_downgrade_of_known_people(self) -> None:
         self.assertFalse(cv.cover_portraits.valid_roles(["star", "extra"], 2, 2))
         self.assertTrue(cv.cover_portraits.valid_roles(["star", "extra"], 2, 1))

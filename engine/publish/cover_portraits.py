@@ -13,7 +13,8 @@ from engine.slides import faces
 
 PORTRAITS_EN = (
     "IDENTITY FIRST. The original thumbnail is the authority for each featured person's appearance. "
-    "Even without a name, preserve each featured public figure exactly once, instantly recognizable at phone size. "
+    "Even without a name, preserve EACH appearance of each public figure. If the same star appears in a "
+    "close-up and a scene, show that same star in BOTH photographs, with the original gaze in each. "
     "Preserve apparent age, facial proportions, hairline, signature hair shape, volume and color, glasses or lack "
     "of them, eyebrows, moustache and beard shape and color. No restyling, rejuvenation, caricature, invented "
     "accessories, lookalikes or blended identities. Match each original gaze, head orientation and framing. "
@@ -50,6 +51,10 @@ PHOTOS_RU = """. На листе есть НАСТОЯЩИЕ ФОТО тех ж�
 ROLES_RU = """Ты проверяешь только роль каждого лица на исходной обложке. Иди слева направо по центру лица.
 star — реальный известный человек. В подборке звёзд не нужно знать точное имя, чтобы отметить звезду.
 extra — случайный человек, статист, модель или вымышленный персонаж. Рядом со звездой могут быть обычные люди.
+Определяй роль по композиции и действию. Не нужно называть человека или устанавливать личность.
+Помощники на краю сцены, поддерживающие главного героя, без отдельного акцента и признаков звезды —
+extra, даже если лица плохо видны. Неизвестное имя само по себе не повод для unknown или extra.
+Если звезда показана и крупно, и в сцене, отметь КАЖДОЕ её появление как star.
 Не приписывай имена по одному лишь упоминанию в тексте или заголовке. При сомнении — unknown.
 Только JSON: {"roles": ["star", "extra"]}. Одна роль на каждый указанный портрет, без пропусков."""
 
@@ -59,11 +64,86 @@ def valid_roles(roles, count: int, expected: int) -> bool:
             and roles.count("star") >= expected)
 
 
+def _boxes(reference: bytes, *, profiles: bool = True) -> list[tuple[int, int, int, int]]:
+    return sorted(faces.face_boxes(reference, profiles=profiles), key=lambda b: b[0] + b[2] / 2)
+
+
+def generation_reference(reference: bytes, roles: list[str]) -> bytes:
+    """Только для генератора: убираем черты статистов, сохраняя позы и все портреты звёзд."""
+    import io
+    from PIL import Image, ImageFilter
+
+    if "star" not in roles or "extra" not in roles:
+        return reference
+    boxes = _boxes(reference)
+    if len(boxes) != len(roles):
+        return reference
+    image = Image.open(io.BytesIO(reference)).convert("RGB")
+    original = image.copy()
+    for (x, y, w, h), role in zip(boxes, roles):
+        if role == "extra":
+            pad = min(w, h) // 3
+            area = (max(0, x - pad), max(0, y - pad), min(image.width, x + w + pad), min(image.height, y + h + pad))
+            image.paste(original.crop(area).filter(ImageFilter.GaussianBlur(min(w, h) / 3)), area)
+    # Рамки могут пересекаться. Звезда всегда имеет приоритет.
+    for (x, y, w, h), role in zip(boxes, roles):
+        if role == "star":
+            image.paste(original.crop((x, y, x + w, y + h)), (x, y))
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=95)
+    return out.getvalue()
+
+
+def scene_references(reference: bytes, roles: list[str], limit: int) -> list[bytes]:
+    """Общий план задаёт композицию, отдельные портреты — внешность героев."""
+    import io
+    from PIL import Image
+    from engine.publish.cover import to_jpeg
+
+    layout = generation_reference(reference, roles)
+    boxes = _boxes(reference)
+    if len(boxes) != len(roles) or roles.count("star") >= limit:
+        return [layout]
+    image = Image.open(io.BytesIO(reference)).convert("RGB")
+    refs = [to_jpeg(layout, 512)]
+    for (x, y, w, h), role in zip(boxes, roles):
+        if role != "star":
+            continue
+        rect = (max(0, x - w // 5), max(0, y - h // 3),
+                min(image.width, x + w + w // 5), min(image.height, y + h + h // 8))
+        out = io.BytesIO()
+        image.crop(rect).save(out, "JPEG", quality=95)
+        refs.append(out.getvalue())
+    return refs
+
+
+def _positions(reference: bytes, count: int) -> list[str]:
+    """Детектор может пропустить профиль помощника. Нумеруем только найденные лица."""
+    import io
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(io.BytesIO(reference)) as image:
+            w, h = image.size
+    except UnidentifiedImageError:
+        return []
+    boxes = _boxes(reference)
+    if len(boxes) != count:
+        return []
+    return [f"x={100 * (x + fw / 2) / w:.0f}%, y={100 * (y + fh / 2) / h:.0f}%" for x, y, fw, fh in boxes]
+
+
+def _centers(reference: bytes, count: int) -> str:
+    return "; ".join(f"{i}: {xy}" for i, xy in enumerate(_positions(reference, count), 1))
+
+
 def classify(llm, reference: bytes, count: int, hints: str, expected: int) -> list[str]:
     """Роли относятся к лицам оригинала. Позиции из people относятся к НОВОЙ картинке и здесь не годятся."""
     from engine.publish import cover
 
     user = f"В кадре крупных лиц: {count}. Подсказки только для сверки лиц: {hints[:1500]}"
+    if centers := _centers(reference, count):
+        user += f"\nТолько лица с этими центрами от левого верхнего угла: {centers}. Другие фигуры не нумеруй."
     if expected:
         user += "\nЕсть признаки обложки со знаменитостями. Проверь каждого отдельно."
     for _ in range(2):
@@ -71,16 +151,27 @@ def classify(llm, reference: bytes, count: int, hints: str, expected: int) -> li
         roles = data.get("roles")
         if valid_roles(roles, count, expected):
             return roles
-        user += "\nРазбор неполный или противоречивый. Ещё раз сверь все лица с оригиналом, не угадывай."
+        user += ("\nРазбор неполный или противоречивый. Различай героев портретного коллажа и обслуживающих "
+                 "сцену статистов. Сверь позиции по координатам. Если роль всё ещё неясна, оставь unknown.")
     raise cover.CoverError("не удалось отличить знаменитостей от случайных людей — обложку не ставлю")
 
 
-def role_block(roles: list[str]) -> str:
+def role_block(roles: list[str], reference: bytes = b"", *, name: str = "") -> str:
     lines = ["Roles in image 1, left to right by face center. Keep these roles even when swapping positions:"]
     for i, role in enumerate(roles, 1):
         action = ("SAME public figure, new photograph, preserve gaze and signature features" if role == "star" else
                   "REPLACE this anonymous person with a different individual, new face and hairstyle, same role")
         lines.append(f"{i}. {action}.")
+    if reference and (centers := _centers(reference, len(roles))):
+        lines.append(f"Face centers in image 1, measured from top left: {centers}.")
+    if name:
+        lines.append(f"Identity hint for the star portraits only: {name}. Trust the original faces over the name.")
+    if "star" in roles and "extra" in roles:
+        lines.append("Create a NEW photograph for the entire scene, including fresh portraits of each star. "
+                     "Keep gaze, change expression, pose and lighting. Completely redraw the supporting cast. "
+                     "Blurred faces are placeholders: replace them with sharp, "
+                     "natural newly photographed people, no blur or masks. Keep each star in place. Replace profiles and people "
+                     "outside the numbered faces. Show the new helpers turned away, keeping the action visible.")
     return "\n".join(lines)
 
 
@@ -95,18 +186,44 @@ def cast_subject(title: str, prompt: str) -> bool:
                           title + "\n" + prompt, re.I))
 
 
-def portrait_prompt(shown: str, block: str, *, redo: bool = False) -> str:
+def retry_hint(reason: str) -> str:
+    """На единственный повтор передаём причины отсева всех вариантов, без свободного текста модели."""
+    rules = {
+        "количество лиц": "Restore every star portrait including small ones. Do not invent extra faces.",
+        "случайного": "Use entirely different supporting actors, seen from behind.",
+        "взгляда": "Match each shot separately: copy the precise pupil direction and head tilt for that shot.",
+        "сходство": "Use the reference facial proportions and age even in small scene portraits.",
+        "внешность": "Restore the exact identities from image 1 in every shot.",
+        "снимок": "Vary mouth expression and facial lighting without changing the gaze.",
+    }
+    return " ".join(hint for key, hint in rules.items() if key in reason)
+
+
+def portrait_prompt(shown: str, block: str, *, redo: bool = False, correction: str = "",
+                    scene: bool = False) -> str:
     """Описание внешности из свободного ответа не используем: оно может требовать заменить всех людей."""
     from engine.publish.cover_prompts import BODY_EN, COLOR_EN, NO_FICTION_EN, PROFANITY_EN, SAFETY_EN
 
-    parts = [PORTRAITS_EN,
+    if scene:
+        block = ("LAYOUT GUIDE: preserve EACH appearance. If one star appears twice, keep them in BOTH photographs. "
+                 "Use separate fresh shots with the original gaze and framing.\n" + block)
+        return "\n\n".join(part for part in [
+            "Create an entirely NEW photorealistic 16:9 YouTube collage from scratch. Image 1 is a LAYOUT GUIDE "
+            "only. Re-stage the action a moment later, with visibly different poses, clothing, location details, "
+            "light and facial expressions. Keep the visual style, emotion and placement of each element. "
+            "Each following image is an identity reference for one star appearance in left-to-right order. "
+            "Photograph those people anew. Never paste, trace or upscale an input photograph. "
+            "Match the precise eye direction of each shot, headwear, signature hairstyle, facial features and age.",
+            correction, block, "Use only these exact headlines with the same typography and colors: " + shown,
+            PROFANITY_EN, COLOR_EN, BODY_EN, NO_FICTION_EN, SAFETY_EN] if part)
+    parts = [correction, block, PORTRAITS_EN,
              "Edit image 1 into a fresh 16:9 YouTube thumbnail. It is the authority for identity, original visual "
              "medium, framing, emotional hook, subject scale, placement, lighting and typography. Preserve all "
              "public figures even when no name is supplied. Use secondary photos only for the matching person. "
              "Keep the number and hierarchy of portraits. Change clothing colors, vary the background details "
              "within the same setting. Never copy and paste heads. Keep text clear of faces.",
              "Take another shot: vary natural expression and shoulder pose while keeping gaze." if redo else "",
-             block, "Replace the lettering with ONLY the following lines, spelled exactly, matching the original "
+             "Replace the lettering with ONLY the following lines, spelled exactly, matching the original "
              "font, scale, colors and position: " + shown, PROFANITY_EN, COLOR_EN, BODY_EN, NO_FICTION_EN, SAFETY_EN]
     return "\n\n".join(part for part in parts if part)
 
@@ -161,17 +278,17 @@ def most_alike(original: list, roles: list[str], variants: list[Path], photos: S
     return keep
 
 
-def _photo_similarity(reference: bytes, variant: Path, count: int) -> float | None:
+def _photo_similarity(reference: bytes, variant: Path, count: int, visible: int) -> list[float] | None:
     """Сравниваем детали снимков независимо от места, масштаба и яркости лица."""
     import cv2
     import numpy as np
 
-    def crops(data: bytes) -> list:
+    def crops(data: bytes, *, profiles: bool) -> list:
         image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
         if image is None:
             return []
         out = []
-        for x, y, w, h in faces.face_boxes(data):
+        for x, y, w, h in _boxes(data, profiles=profiles):
             face = image[max(y, 0):y + h, max(x, 0):x + w]
             if not face.size:
                 return []
@@ -180,13 +297,15 @@ def _photo_similarity(reference: bytes, variant: Path, count: int) -> float | No
 
     if not variant.is_file() or not reference:
         return None
-    before, after = crops(reference), crops(variant.read_bytes())
-    if len(before) != count or len(after) != count or not before:
+    before, after = crops(reference, profiles=True), crops(variant.read_bytes(), profiles=False)
+    if len(before) != count or len(after) != visible or not before:
         return None
     # Центральная часть без одежды и фона. Рамки детектора могут немного смещаться.
-    return max(float(cv2.matchTemplate(a, cv2.resize(b[20:108, 20:108], (size, size)),
-                                       cv2.TM_CCOEFF_NORMED).max())
-               for a in before for b in after for size in range(72, 107, 2))
+    def score(a, b) -> float:
+        return max(float(cv2.matchTemplate(a, cv2.resize(b[20:108, 20:108], (size, size)),
+                                           cv2.TM_CCOEFF_NORMED).max()) for size in range(72, 107, 2))
+
+    return [max(score(a, b) for b in after) for a in before]
 
 
 ANSWER_TRIES = 3
@@ -208,7 +327,9 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     if len(roles) != len(original) or any(r not in ("star", "extra") for r in roles):
         return "не все лица разобраны"
     current = faces.face_embeddings(variant)
-    if len(current) != len(original):
+    # У помощника может быть виден только затылок. Все появления звёзд обязательны.
+    check_helpers = "extra" in roles and "star" in roles
+    if len(current) < roles.count("star") or (len(current) != len(original) and not check_helpers):
         return "изменилось количество лиц"
     stars = [v for v, role in zip(original, roles) if role == "star"]
     extras = [v for v, role in zip(original, roles) if role == "extra"]
@@ -229,30 +350,53 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     if extras:
         slots = ", ".join(str(i) for i, role in enumerate(roles, 1) if role == "star")
         layout += (f". Слева направо на ОБРАЗЦЕ оцени только звёзд под номерами {slots}. "
-                   f"Случайные люди заменены намеренно, не включай их в ответ.")
+                   f"В portraits не включай статистов.")
     if closest >= SAME_PHOTO:
         layout += ". Сходство лиц ожидаемо. Проверь, отличаются ли детали самих снимков."
-    layout += f". Всего ответов в portraits: {len(stars)}, по одному на каждого героя образца"
-    rows = None
-    for _ in range(ANSWER_TRIES):  # неполный ответ — это сбой ответа, а не брак обложки: переспрашиваем
-        rows = cover._ask_image(llm, "cover_portraits", CHECK_RU, layout, sheet).get("portraits")
-        if _complete(rows, len(stars)):
+    layout += f". Всего ответов в portraits: {len(stars)}, по одному на каждое появление звезды на образце"
+    if extras or len(stars) > 1:
+        if centers := _centers(reference, len(original)):
+            layout += f". Центры лиц образца от левого верхнего угла: {centers}."
+        layout += (" Если герой показан дважды, отдельно сравни крупный план с крупным планом, "
+                   "а сцену со сценой. Взгляд в них может различаться. Повтор героя не ошибка.")
+    if check_helpers:
+        layout += (" Добавь в корень JSON поле helpers_ok: true, если все портреты звёзд и действие "
+                   "сохранены, а помощники и статисты заменены. Сравнивай именно лица, сходное положение "
+                   "или одежда не доказывают совпадение. Статисты могут отвернуться, число людей массовки "
+                   "на заднем плане может отличаться. Подмена звезды, копия лица статиста, искусственно "
+                   "размытое лицо или сомнение — false.")
+    system = CHECK_RU
+    if check_helpers:
+        system = system.replace('{"portraits":', '{"helpers_ok": true/false, "portraits":')
+    for attempt in range(ANSWER_TRIES):  # неполный ответ — это сбой ответа, а не брак обложки: переспрашиваем
+        verdict = cover._ask_image(llm, "cover_portraits", system, layout, sheet)
+        rows = verdict.get("portraits")
+        if _complete(rows, len(stars)) and (not check_helpers or isinstance(verdict.get("helpers_ok"), bool)):
             break
         got = len(rows) if isinstance(rows, list) else 0
-        log(f"Обложка: {variant.name} — нейросеть проверила не всех героев ({got} из {len(stars)}) — переспрашиваю")
+        if attempt + 1 < ANSWER_TRIES:
+            log(f"Обложка: {variant.name} — неполный ответ о портретах ({got} из {len(stars)}) — переспрашиваю")
     else:
+        if check_helpers:
+            return "не удалось подтвердить количество лиц в сцене"
         return "не все портреты проверены"
+    if check_helpers and not verdict["helpers_ok"]:
+        return "не подтверждены замена случайного человека и количество лиц в сцене"
     for row in rows:
+        if not row["same_look"] or not row["same_gaze"]:
+            log(f"Обложка: {variant.name} — {str(row.get('why') or '')[:220]}")
         if row.get("same_look") is not True:
             return "не подтверждено сходство с образцом"
         if row.get("same_gaze") is not True:
             return "изменилось направление взгляда героя"
     disputed = any(not row["new_shot"] for row in rows)
     if disputed or closest >= SAME_PHOTO:
-        similarity = _photo_similarity(reference, variant, len(original))
-        # Явная копия запрещена. В спорном диапазоне доверяем визуальной оценке.
-        if similarity is not None and similarity >= 0.985:
-            return "тот же снимок героя"
-        if disputed and (similarity is None or similarity >= 0.93):
-            return "тот же снимок героя"
+        scores = _photo_similarity(reference, variant, len(original), len(current))
+        if scores is None:
+            return "тот же снимок героя" if disputed else ""
+        # Спорное совпадение проверяем у того портрета, о котором говорил редактор.
+        star_scores = [score for score, role in zip(scores, roles) if role == "star"]
+        for row, score in zip(rows, star_scores):
+            if score >= 0.985 or (not row["new_shot"] and score >= 0.93):
+                return "тот же снимок героя"
     return ""
