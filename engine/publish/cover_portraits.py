@@ -95,12 +95,40 @@ def order_reference(reference: bytes, vectors: list) -> tuple[list, bool]:
     return [vectors[i] for row in rows for i in row], True
 
 
-def generation_reference(reference: bytes, roles: list[str]) -> bytes:
+def illustrated(prompt: str) -> bool:
+    """Смотрим только стиль образца из разбора. Плакат на заднем плане фото ничего не меняет."""
+    style = prompt.partition("\n")[0].lower()
+    if not style.startswith("visual style ") or ":" not in style:
+        return False
+    style = style.partition(":")[2]
+    return (not re.search(r"photo|mixed media|live.action|фото", style)
+            and bool(re.search(r"\b(?:illustration|illustrated|drawing|drawn|painting|engraving|caricature|"
+                               r"cartoon|comic book|digital art|vector art|graphic novel|"
+                               r"(?:political|propaganda) poster)\b", style)))
+
+
+def artwork_problem(llm, reference: bytes, variant: Path) -> str:
+    """На плакатах детектор пропускает профили и принимает силуэты за лица. Сверяем рисунки целиком."""
+    from engine.publish import cover
+
+    sheet, layout = cover.contact_sheet(reference, [variant])
+    system = """Сравни образец и перерисовку целиком. Подтверди, что это действительно рисунки без
+фотопортретов. Проверь всех персонажей, даже в профиль и в тени. Те же узнаваемые исторические лица,
+их характерные черты, роли и взаимное расположение должны сохраниться. Условные фигуры и силуэты
+сохраняют действие и роль, устанавливать их личность не нужно. Небольшие отличия рисунка допустимы.
+Только JSON: {"drawn": true/false, "same_cast": true/false, "why": "кратко"}. При сомнении false."""
+    result = cover._ask_image(llm, "cover_portraits", system, layout, sheet)
+    if result.get("drawn") is True and result.get("same_cast") is True:
+        return ""
+    return "не подтверждены стиль рисунка и состав героев — " + str(result.get("why") or "")[:160]
+
+
+def generation_reference(reference: bytes, roles: list[str], *, replace_head: bool = False) -> bytes:
     """Только для генератора: убираем черты статистов, сохраняя позы и все портреты звёзд."""
     import io
     from PIL import Image, ImageFilter
 
-    if "star" not in roles or "extra" not in roles:
+    if "extra" not in roles:
         return reference
     boxes = _boxes(reference)
     if len(boxes) != len(roles):
@@ -109,6 +137,12 @@ def generation_reference(reference: bytes, roles: list[str]) -> bytes:
     original = image.copy()
     for (x, y, w, h), role in zip(boxes, roles):
         if role == "extra":
+            if replace_head and "star" not in roles:
+                # На повторе убираем и контур причёски. Цвет берём из того же кадра.
+                area = (max(0, x - w // 2), max(0, y - h // 2),
+                        min(image.width, x + w * 3 // 2), min(image.height, y + h * 4 // 3))
+                image.paste(original.crop(area).resize((1, 1)).getpixel((0, 0)), area)
+                continue
             pad = min(w, h) // 3
             area = (max(0, x - pad), max(0, y - pad), min(image.width, x + w + pad), min(image.height, y + h + pad))
             image.paste(original.crop(area).filter(ImageFilter.GaussianBlur(min(w, h) / 3)), area)
@@ -194,14 +228,15 @@ def classify(llm, reference: bytes, count: int, hints: str, expected: int) -> li
             return roles
         user += ("\nРазбор неполный или противоречивый. Различай героев портретного коллажа и обслуживающих "
                  "сцену статистов. Сверь позиции по координатам. Если роль всё ещё неясна, оставь unknown.")
-    raise cover.CoverError("не удалось отличить знаменитостей от случайных людей — обложку не ставлю")
+        log(f"Обложка: роли {str(roles)[:160]}, нужно {count} лиц, из них звёзд не меньше {expected}")
+    raise cover.FaceRolesFailed("не удалось отличить знаменитостей от случайных людей — обложку не ставлю")
 
 
 def role_block(roles: list[str], reference: bytes = b"", *, name: str = "") -> str:
     lines = ["Roles in image 1 by numbered face centers. In a grid read each row left to right, top row first. Keep these roles even when swapping positions:"]
     for i, role in enumerate(roles, 1):
         action = ("SAME public figure, new photograph, preserve gaze and signature features" if role == "star" else
-                  "REPLACE this anonymous person with a different individual, new face and hairstyle, same role")
+                  "REPLACE this anonymous person with a different individual, new face, hairstyle, hair color and outfit, same role")
         lines.append(f"{i}. {action}.")
     if len(roles) > 1 and "star" in roles:
         lines.append("Check each inset and each partner separately. Never reuse the lead's face for another "
@@ -383,6 +418,22 @@ def _complete(rows, count: int) -> bool:
         for row in rows))
 
 
+def _story_copy(reference: bytes, variant: Path) -> bool:
+    """Сравниваем превью целиком в одном масштабе. Сжатие и мелкий шум за переделку не считаем."""
+    import io
+    import numpy as np
+    from PIL import Image
+
+    def thumbnail(source):
+        with Image.open(source) as image:
+            return np.asarray(image.convert("RGB").resize((160, 90), Image.Resampling.BOX), dtype=np.int16)
+
+    delta = np.abs(thumbnail(io.BytesIO(reference)) - thumbnail(variant))
+    # Учитываем и локальные правки (надпись, одежда), и изменения по всей картинке.
+    changed = (delta.max(axis=2) > 24).mean()
+    return changed < 0.04 and delta.mean() < 7
+
+
 def problem(reference: bytes, original: list, variant: Path, llm, roles: list[str] | None = None, *,
             photos: Sequence[Path] = (), grid: bool = False) -> str:
     """Что не так с портретами варианта («» — всё верно). photos — настоящие фото героев, данные генератору."""
@@ -398,12 +449,12 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     panels = grid and "extra" not in roles and len(current) > len(original)
     if len(current) < roles.count("star") or (len(current) != len(original) and not check_helpers and not panels):
         return "изменилось количество лиц"
+    if "star" not in roles:
+        return "обложка целиком повторяет образец" if _story_copy(reference, variant) else ""
     stars = [v for v, role in zip(original, roles) if role == "star"]
     extras = [v for v, role in zip(original, roles) if role == "extra"]
     if any(float(v @ r) >= faces.SAME_PERSON for v in current for r in extras):
         return "на обложке осталось лицо случайного человека с образца"
-    if not stars:
-        return ""
     found = [v for v in current if any(float(v @ r) >= faces.HERO_MATCH for r in stars)]
     # В паре профиль может не дотянуть до HERO_MATCH. Проверяем подмену статиста звездой
     # по двум совпадениям сразу — с исходным портретом и с его новой фотографией.

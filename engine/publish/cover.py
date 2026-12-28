@@ -82,6 +82,10 @@ class UnsafeOnly(NothingMade):
     Автоматически не повторяем: каждый повтор — снова платные картинки; решает человек."""
 
 
+class FaceRolesFailed(CoverError):
+    """Два полных ответа не дали непротиворечивых ролей. Сетевые ошибки сюда не попадают."""
+
+
 class PortraitsFailed(CoverError):
     """Во всех вариантах, и после переделки, лица не прошли проверку. Автоматически не повторяем: повтор
     проверял бы те же картинки (26.12.2026: пять раз подряд), решает человек."""
@@ -1796,13 +1800,17 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     from engine.slides import faces
 
     ref_faces = faces.face_embeddings(work / "образец.jpg", left_to_right=True, profiles=True) if ref else []
-    ref_faces, grid = cover_portraits.order_reference(ref, ref_faces)
     expected = len(people) or int(bool(info.get("portraits") or cover_portraits.cast_subject(title, prompt)))
+    drawing = bool(ref and (ref_faces or expected) and cover_portraits.illustrated(prompt))
+    ref_faces, grid = cover_portraits.order_reference(ref, [] if drawing else ref_faces)
     if grid:
         # На коллаже список имён может включать людей в профиль, которых не пронумеровал детектор.
         expected = min(expected, len(ref_faces))
-    if ref and not ref_faces and (people or info.get("portraits")):
-        raise CoverError("не удалось сверить лица героев на образце — обложку не ставлю")
+    if drawing:
+        log("Обложка: рисунок — сверяю героев по всей сцене")
+        people = []
+    elif ref and not ref_faces and (people or info.get("portraits")):
+        raise FaceRolesFailed("не удалось сверить лица героев на образце — обложку не ставлю")
     roles = []
     if ref_faces:
         # Имена получают только проверки лиц. В разбор надписи и в промпт сюжета сценарий не попадает.
@@ -1873,7 +1881,15 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                  "in distinct fresh photographs, with their original hair, age and eye direction. Vary expression, clothing and lighting. "
                  "Keep even small performers outside the numbered faces. Preserve the color or black-and-white treatment of each panel, spacing and text bands. "
                  "Do not replace a star with a stranger, combine panels or add new people.\n" + block)
-    if portraits:
+    if drawing:
+        full = ("Redraw the original illustration in its own medium, not as a photograph. Preserve every "
+                "recognizable historical or public figure, profiles, silhouettes, count and roles. "
+                "Give anonymous characters different faces, hairstyles, hair colors and clothing. "
+                "Keep their roles. No extra figures. "
+                "These rules override identity changes below. Exact lettering: " + shown + "\n" + prompt)
+        if _redo:
+            full = "Recheck the cast in every part of the original, including shaded figures. " + full
+    elif portraits:
         if cs.model in NO_REFERENCE_MODELS:
             raise CoverError("для сверки портретов нужна модель с поддержкой образца")
         correction = cover_portraits.retry_hint(_redo) if _redo else ""
@@ -1882,7 +1898,17 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     else:
         full = prompt + ("\n\n" + block if block else "") + "\n\n" + _P(cs.prompts, "generate", надписи=shown)
     # Даже с другими фото образец остаётся эталоном внешности: у звезды бывают и нетипичные образы.
-    refs = [data_uri(img) for img in scene] if scene else ([data_uri(ref)] if ref else [])
+    if roles and not portraits:
+        # В рассказах все лица случайные. В проверку по-прежнему идёт нетронутый образец.
+        masked = cover_portraits.generation_reference(ref, roles, replace_head=bool(_redo))
+        scene = [masked] if masked != ref else []
+        instruction = ("Change the clothing color, background details and camera angle. "
+                       "Replace the entire head, including hairline, face shape and hairstyle. " if _redo else "")
+        full = (instruction + "All masked regions are placeholders. Create sharp new faces of different people. "
+                "Keep the original action, age group, emotion and gaze. No blur, blocks or masks in the result.\n" + full)
+    elif ref and not scene:
+        scene = [ref]
+    refs = [data_uri(img) for img in scene]
     refs.extend(data_uri(f.read_bytes()) for f in people_files)
     if _repair and len(refs) < MAX_REFS:
         refs.append(data_uri(_repair.read_bytes()))
@@ -1895,10 +1921,17 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     best, ok, why = 0, False, ""
     calmed = False  # фильтр не пропустил настроенный вариант — работаем спокойным
 
+    def portrait_problem(variant: Path) -> str:
+        if drawing:
+            return cover_portraits.artwork_problem(cs.llm, ref, variant)
+        return cover_portraits.problem(ref, ref_faces, variant, cs.llm, roles, photos=people_files, grid=collage)
+
     def calm_request() -> tuple[str, list[str]]:
         from engine.publish.cover_prompts import (DIFFER_EN, PROFANITY_EN, SAFE_RETRY_EN,
                                                   SAFETY_EN, THUMB_RULES_EN)
 
+        if drawing:
+            return SAFE_RETRY_EN + "\n" + full + "\n" + SAFETY_EN, refs
         if portraits:
             # В безопасной версии не повторяем противоречивые требования к одежде и позам.
             safe = (SAFE_RETRY_EN + "\nCreate a 16:9 editorial collage. Use fully clothed adult portraits "
@@ -1919,7 +1952,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             cancel.check()
         step(0.15 + 0.35 * (rnd - 1), f"Обложка: генерирую {cs.variants} вариант(а/ов)" + (f", круг {rnd}" if rnd > 1 else "") + "…")
         try:
-            tag = f"вариант{rnd}" + ("_повтор" if _redo and roles else "")
+            tag = f"вариант{rnd}" + ("_повтор" if _redo and (roles or drawing) else "")
             got = generate(cs, full, refs, work, tag, cs.variants, cancel=cancel, edit_only=portraits,
                            progress=lambda p, m: progress and progress(0.15 + 0.3 * p, m), calm=calm_request)
         except CoverError as exc:
@@ -1948,10 +1981,10 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             except CoverError:
                 got = []
             got = drop_unsafe(cs.llm, got, notes)
-        if roles and got:
+        if (roles or drawing) and got:
             good, reasons = [], []
             for v in got:
-                reason = cover_portraits.problem(ref, ref_faces, v, cs.llm, roles, photos=people_files, grid=collage)
+                reason = portrait_problem(v)
                 if reason:
                     reasons.append(reason)
                     notes.append(f"{v.name}: {reason}")
@@ -1968,6 +2001,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                     return make_cover(replace(cs, variants=REDO_VARIANTS), work, reference=reference,
                                       language=language, story=story, title=title, cancel=cancel, progress=progress,
                                       _redo="; ".join(dict.fromkeys(reasons)), _repair=repair)
+                if roles and not portraits:
+                    raise PortraitsFailed(f"обложка не прошла сравнение с образцом: {notes[-1]}")
                 raise PortraitsFailed(f"обложка не прошла проверку портретов: {notes[-1]}")
             got = good
         variants += got
@@ -2018,8 +2053,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             if fixed is None:
                 raise TextOnFace(f"надпись «{hit}» заходит на лицо во всех вариантах и после правки — такую "
                                  f"обложку не ставлю")
-            if roles:
-                reason = cover_portraits.problem(ref, ref_faces, fixed, cs.llm, roles, photos=people_files)
+            if roles or drawing:
+                reason = portrait_problem(fixed)
                 if reason:
                     raise CoverError(f"при правке надписи изменились портреты: {reason}")
             variants.append(fixed)

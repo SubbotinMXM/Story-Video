@@ -679,15 +679,88 @@ class MakeCoverTest(unittest.TestCase):
         self.assertIn("2. SAME public figure", self.prompt)
         self.assertEqual(roles.call_count, 1)
 
-    def test_anonymous_face_cannot_reappear_elsewhere(self) -> None:
+    def test_story_retry_masks_head_and_checks_original(self) -> None:
         import numpy as np
 
-        a, b, c, d = np.eye(4)
-        roles = ["extra", "extra"]
-        with mock.patch("engine.slides.faces.face_embeddings", return_value=[c, a]):
-            self.assertIn("случайного", cv.cover_portraits.problem(b"ref", [a, b], self.tmp / "v", None, roles))
-        with mock.patch("engine.slides.faces.face_embeddings", return_value=[c, d]):
-            self.assertEqual(cv.cover_portraits.problem(b"ref", [a, b], self.tmp / "v", None, roles), "")
+        ref = png_bytes(320, 180)
+        original = cv.to_jpeg(ref)
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=list(np.eye(1))), \
+                mock.patch("engine.slides.faces.face_boxes", return_value=[(212, 30, 60, 75)]), \
+                mock.patch.object(cv.cover_portraits, "problem", side_effect=["обложка целиком повторяет образец"] * 2
+                                  + [""]) as check, \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ok")):
+            cv.make_cover(self.cs, self.tmp, reference=ref, language="ru")
+        self.assertEqual(self.rounds, 2)
+        self.assertIn("Replace the entire head", self.prompt)
+        with mock.patch("engine.slides.faces.face_boxes", return_value=[(212, 30, 60, 75)]):
+            masked = cv.cover_portraits.generation_reference(original, ["extra"], replace_head=True)
+        self.assertEqual(self.refs, [cv.data_uri(masked)])
+        self.assertTrue(all(call.args[0] == original for call in check.call_args_list))
+
+    def test_illustrated_poster_is_checked_as_a_whole(self) -> None:
+        cp = cv.cover_portraits
+        prompt = "VISUAL STYLE (match the reference exactly): digital illustration.\nScene: silhouettes."
+        self.assertFalse(cp.illustrated("VISUAL STYLE (match): photo montage with illustration"))
+        self.assertFalse(cp.illustrated("VISUAL STYLE (match): photo.\nScene: illustration"))
+        with mock.patch.object(cv, "analyze_full", return_value=dict(prompt=prompt, portraits=True,
+                               text=[], original_text=[], people=[{"name": "Политик"}])), \
+                mock.patch.object(cp, "classify", side_effect=AssertionError("плакат")), \
+                mock.patch.object(cv, "_ask_image", return_value={"drawn": True, "same_cast": True}), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ok")):
+            result = cv.make_cover(self.cs, self.tmp, reference=png_bytes(320, 180), language="ru")
+        self.assertIn("original illustration", self.prompt)
+        with mock.patch.object(cv, "_ask_image", return_value={"drawn": True, "same_cast": False}):
+            self.assertTrue(cp.artwork_problem(None, png_bytes(320, 180), result.path))
+
+    def test_face_role_conflict_stops_fix_but_network_failure_can_retry(self) -> None:
+        from server import runners
+
+        cover = {"folder": str(self.tmp), "source_url": "https://youtu.be/x"}
+        with mock.patch.object(cv, "youtube_original", return_value=("title", b"ref", "")), \
+                mock.patch.object(cv, "make_cover", side_effect=[cv.FaceRolesFailed("роли"), cv.CoverError("сеть")]):
+            with self.assertRaisesRegex(ValueError, "роли"):
+                runners._fix_cover(self.cs, cover, None, None)
+            with self.assertRaisesRegex(cv.CoverError, "сеть"):
+                runners._fix_cover(self.cs, cover, None, None)
+
+    def test_story_similar_face_allowed_when_thumbnail_changes(self) -> None:
+        import numpy as np
+
+        faces = list(np.eye(2))
+        ref = png_bytes(640, 360)
+        variant = self.tmp / "другая.png"
+        with Image.open(io.BytesIO(ref)) as image:
+            image.paste("blue", (0, 0, 170, 140))
+            image.save(variant)
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=faces), \
+                mock.patch.object(cv, "_ask_image", side_effect=AssertionError("лишний запрос")):
+            self.assertEqual(cv.cover_portraits.problem(ref, faces, variant, None, ["extra", "extra"]), "")
+
+    def test_story_copy_rejected_despite_resizing_or_new_face_score(self) -> None:
+        import numpy as np
+        from PIL import ImageDraw
+
+        image = Image.new("RGB", (640, 360), "grey")
+        ImageDraw.Draw(image).ellipse((350, 50, 540, 230), fill="orange")
+        ref = io.BytesIO()
+        image.save(ref, "PNG")
+        variant = self.tmp / "копия.jpg"
+        image.resize((1280, 720)).save(variant, quality=82)
+        a, b = np.eye(2)
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[b]):
+            why = cv.cover_portraits.problem(ref.getvalue(), [a], variant, None, ["extra"])
+        self.assertIn("целиком повторяет", why)
+
+    def test_story_similar_face_needs_no_redraw(self) -> None:
+        import numpy as np
+
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=list(np.eye(1))), \
+                mock.patch("engine.slides.faces.face_boxes", return_value=[(212, 30, 60, 75)]), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ok")):
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(320, 180), language="ru")
+        self.assertEqual(self.rounds, 1)
+        self.assertIn("For anonymous people only, change facial features, hairstyle, hair color and clothing", self.prompt)
+        self.assertIn("Сходство лица само по себе не брак", cv._P({"pick": "Свой текст"}, "pick"))
 
     def test_faces_can_move_but_not_repeat(self) -> None:
         import numpy as np
@@ -1052,7 +1125,9 @@ class PortraitRolesTest(unittest.TestCase):
         prepare = cv.cover_portraits.generation_reference
         with mock.patch("engine.slides.faces.face_boxes", return_value=[(70, 0, 110, 90), (0, 0, 100, 90)]):
             self.assertEqual(prepare(ref, ["star", "star"]), ref)
-            self.assertEqual(prepare(ref, ["extra", "extra"]), ref)
+            masked = prepare(ref, ["extra", "extra"])
+            self.assertNotEqual(masked, ref)
+            self.assertNotEqual(prepare(ref, ["extra", "extra"], replace_head=True), masked)
             self.assertEqual(prepare(ref, ["star", "star", "extra"]), ref)
             image = Image.open(io.BytesIO(prepare(ref, ["star", "extra"]))).convert("L")
             self.assertGreater(ImageStat.Stat(image.crop((75, 5, 95, 85))).stddev[0], 25)
@@ -1064,7 +1139,7 @@ class PortraitRolesTest(unittest.TestCase):
 
     def test_unknown_does_not_mean_anonymous(self) -> None:
         with mock.patch.object(cv, "_ask_image", return_value={"roles": ["star", "unknown"]}) as ask:
-            with self.assertRaises(cv.CoverError):
+            with self.assertRaises(cv.FaceRolesFailed):
                 cv.cover_portraits.classify(None, b"ref", 2, "", True)
             self.assertEqual(ask.call_count, 2)
 

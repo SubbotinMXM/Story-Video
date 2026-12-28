@@ -793,6 +793,9 @@ def _fix_cover(settings, cover: dict, cancel, progress) -> Path:
         # надпись на лице во всех вариантах и после правки: ставить нельзя, автоповтор — снова платные картинки
         raise ValueError(f"обложка: {exc}. Сам не повторяю (каждый повтор — новые платные картинки). Варианты в "
                          f"папке «{folder / COVER_DIR}»; поставь обложку сам или нажми «Продолжить»") from None
+    except cv.FaceRolesFailed as exc:
+        raise ValueError(f"{exc}. Проверь образец в папке "
+                         f"«{folder / COVER_DIR}» или выбери обложку вручную.") from None
     except cv.PortraitsFailed as exc:
         raise ValueError(f"{exc}. Сам не повторяю: проверялись бы те же картинки. Варианты в папке "
                          f"«{folder / COVER_DIR}»; поставь подходящую сам или сделай новую в разделе «Обложки»") from None

@@ -111,7 +111,7 @@ _PICK = """Ты — редактор YouTube-канала, выбираешь о
 2) из оставшихся — самый кликабельный: привлекательность и сексуальность героев не меньше, чем на образце
    (героини молодые и красивые, одежда не закрытее образца: купальник на образце, а в варианте закрытый топ или
    вязаная кофточка — это заметно хуже; глубина декольте, открытость тела и манящий взгляд — как на образце);
-   затем цвет и атмосфера как у образца, эмоции, интрига, крупный читаемый текст; задумка образца сохранена, но люди другие
+   затем цвет и атмосфера как у образца, эмоции, интрига, крупный читаемый текст; задумка образца сохранена, но обложка в целом отличается
    (известные реальные люди образца — те же и узнаваемые, на другом фото; знаменитость подменили кем-то
    другим — это брак).
 «Годится» — нет, если прошедших отсев нет или лучший заметно слабее образца по привлекательности."""
@@ -387,6 +387,8 @@ FORMAT: dict[str, str] = {
                 'мазки кисти, текстура холста, мягкие «написанные» облака и волны, идеализированный свет, нет '
                 'фотошума и оптики объектива; признаки фото: живые несовершенства кожи и фактур, глубина резкости, '
                 'шум. Кинематографичный цифровой рисунок — тоже рисунок, не фото. Весь промпт пиши в этом стиле.'
+                ' Для полностью рисованного плаката укажи в style «illustrated poster» и технику рисунка. '
+                'Если есть реальные фотопортреты, укажи «photo collage», даже при рисованном фоне.'
                 + READ_FIRST_RU + REDRAW_RU + REAL_PEOPLE_RU + PROFANITY_RU +
                 '\n\nОтвет — только JSON: {"read": {"hook": "…", "people": "…", "font": "…", "background": "…", '
                 '"color": "…", "text": "…"}, "style": "<стиль образца по-английски, точно: photorealistic photo / '
@@ -459,6 +461,8 @@ DIFFER_EN = ("DIFFERENCES FROM THE REFERENCE (overrides any wish to match the re
              "wears clothing in a DIFFERENT COLOR than in the reference (red jacket -> navy, white shirt -> black, "
              "green dress -> burgundy; same cut and same level of exposure, only the color and small details such as "
              "tie, print or accessories change). Use different photos of public figures, keeping their iconic look. "
+             "For anonymous people only, change facial features, hairstyle, hair color and clothing details "
+             "while preserving their role, age group and emotion. "
              "Keep EACH original subject's gaze and framing even if a supplemental photo differs. A frontal portrait "
              "with eye contact stays frontal, looking directly into the camera. Preserve side glances where present. "
              "Use fresh expressions, shoulder poses and wardrobe details. Never just paste the original head. "
@@ -661,6 +665,11 @@ def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
         text += THUMB_RULES
     if role in ("analyze", "pick"):
         text += COLOR_RU + BODY_RU + DIFFER_RU
+    if role == "pick":
+        text += ("\\nЕсли на образце только обычные люди, оцени отличия всего превью в совокупности: "
+                 "надпись и её оформление, одежду, фон, ракурс, позу, причёску и черты лица. "
+                 "Сходство лица само по себе не брак. Не требуй изменения каждого элемента. "
+                 "При прочих равных предпочти другое лицо. Почти точную копию не выбирай.")
     if role in ("title", "title_story", "title_pick"):
         text += TITLE_HOOK_RU
     if role in ("title", "title_pick"):
