@@ -1,8 +1,9 @@
-"""Сторож связи: проверить YouTube для задач и поддержать VPN во время выкладки.
+"""Сторож связи: проверить YouTube для задач и поддержать VPN, пока идёт работа в профилях AdsPower.
 
-Раз в минуту проверяем доступ к YouTube, при выкладке — к YouTube Studio. Пропал — задачи с YouTube
+Раз в минуту проверяем доступ к YouTube, при работе в профилях — к YouTube Studio. Пропал — задачи с YouTube
 ждут связи без траты попыток, сборка роликов идёт дальше. После обрыва проверяем каждые 20 с.
-Только для выкладки поддерживаем подключение Happ. Если команда подключиться не помогла, перезапускаем Happ.
+Для задач в профилях (выкладка, аналитика, комментарии…) поддерживаем подключение Happ.
+Если команда подключиться не помогла, перезапускаем Happ.
 
 Почему так: Happ выключает туннель, если его окно 10 с не отвечает (Mac под нагрузкой, мало памяти),
 и обратно сам не включает — без VPN YouTube недоступен, а очередь до утра падала с «таймаутом».
@@ -78,7 +79,7 @@ def is_down() -> bool:
 
 
 def probe(timeout: float = PROBE_TIMEOUT, *, studio: bool = False) -> tuple[bool, str]:
-    """Открывается ли YouTube прямо сейчас. При выкладке проверяем саму Studio, а не только картинки."""
+    """Открывается ли YouTube прямо сейчас. Для работы в профилях проверяем саму Studio, а не только картинки."""
     import httpx
 
     err = ""
@@ -107,8 +108,21 @@ def check_now(*, studio: bool = False) -> bool:
         up, err = probe(studio=studio)
     _set(up, err)
     if not up:
-        _wake.set()  # сторож проверит связь и при выкладке попросит VPN подключиться
+        _wake.set()  # сторож проверит связь и для задач в профилях попросит VPN подключиться
     return up
+
+
+def wait_up(cancel: Any = None, on_wait: Callable[[], None] | None = None) -> None:
+    """Дождаться YouTube Studio посреди задачи: VPN тем временем поднимает сторож. Связь есть — сразу дальше."""
+    while not check_now(studio=True):
+        if on_wait is not None:
+            on_wait()
+        for _ in range(int(DOWN_CHECK_EVERY)):
+            if cancel is not None:
+                cancel.check()
+            if _state.up:
+                break
+            time.sleep(1)
 
 
 def kick() -> None:
@@ -143,7 +157,7 @@ def _set(up: bool, reason: str) -> None:
     else:
         log(f"⚠ Нет доступа к YouTube ({reason}) — задачи с YouTube ждут связи")
         _notify("Story Video: нет доступа к YouTube",
-                "Задачи с YouTube ждут связи. Автоподключение VPN действует во время выкладки.")
+                "Задачи с YouTube ждут связи. Для работы в профилях VPN включится сам.")
     _emit()
 
 
@@ -273,7 +287,7 @@ def _repair(cfg: dict[str, Any], allowed: Callable[[], bool]) -> None:
 
 
 def _wait_for_connection() -> None:
-    action = "жду восстановления связи (VPN автоматически включается только для выкладки)"
+    action = "жду восстановления связи (для этой задачи VPN сам не включается)"
     with _lock:
         s = _state
         if s.action == action:
@@ -286,8 +300,8 @@ def _wait_for_connection() -> None:
 
 
 def loop(load_config: Callable[[], dict[str, Any]], needed: Callable[[], bool],
-         publishing: Callable[[], bool]) -> None:
-    """Проверяем связь для задач с YouTube. Управляем VPN только пока нужна выкладка."""
+         vpn_needed: Callable[[], bool]) -> None:
+    """Проверяем связь для задач с YouTube. Управляем VPN, только пока есть работа в профилях."""
     if not enabled() or os.environ.get("STORY_VIDEO_NO_BACKGROUND") or sys.platform != "darwin":
         return
     time.sleep(10)  # дать приложению подняться
@@ -301,24 +315,24 @@ def loop(load_config: Callable[[], dict[str, Any]], needed: Callable[[], bool],
                 _wake.wait(CHECK_EVERY)
                 _wake.clear()
                 continue
-            up, err = probe(studio=publishing())
+            up, err = probe(studio=vpn_needed())
             if not up:
                 time.sleep(CONFIRM_DELAY)
-                up, err = probe(studio=publishing())
+                up, err = probe(studio=vpn_needed())
             _set(up, err)
-            if not publishing():
+            if not vpn_needed():
                 last_keepalive = float("-inf")
                 if not up:
                     _wait_for_connection()
             elif not up:
-                _repair(load_config(), publishing)
+                _repair(load_config(), vpn_needed)
                 last_keepalive = time.monotonic()
             elif time.monotonic() - last_keepalive >= CONNECT_EVERY:
                 # YouTube может открываться и напрямую. «Подключиться» оставляет уже поднятый туннель как есть.
                 last_keepalive = time.monotonic()
                 app = vpn_app(load_config())
                 if app is not None:
-                    _connect(*app, publishing)
+                    _connect(*app, vpn_needed)
         except Exception as exc:  # noqa: BLE001 — сторож не должен умирать
             log(f"Сторож связи: сбой проверки ({exc})")
         _wake.wait(CHECK_EVERY if _state.up else DOWN_CHECK_EVERY)

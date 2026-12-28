@@ -105,7 +105,11 @@ class QueueTests(_NetCase, _ManagerCase):
             return "Выкладка", run
 
         m = jobs_mod.JobManager(builder)
-        with mock.patch.object(netguard, "check_now", lambda **kw: (netguard._set(False, "ERR_FAILED"), False)[1]):
+        def check(**kw):  # к старту связь есть, пропала во время работы
+            netguard._set(not runs, "ERR_FAILED")
+            return not runs
+
+        with mock.patch.object(netguard, "check_now", check):
             job = m.add(m.create("publish", {}))
             _wait(lambda: job.state.get("wait_net") and job.status == jobs_mod.QUEUED)
         self.assertNotIn("auto_retries", job.state, "обрыв связи — попытка не засчитана")
@@ -158,27 +162,49 @@ class QueueTests(_NetCase, _ManagerCase):
         netguard._set(True, "")
         self.assertTrue(started.wait(3), "связь вернулась — не ждём часовую паузу")
 
-    def test_only_active_or_ready_publish_needs_vpn(self) -> None:
+    def test_profile_task_waits_for_vpn_before_start(self) -> None:
+        """28.12.2026: VPN выключен — аналитика началась и три часа открывала профили впустую."""
+        runs: list[str] = []
+
+        def builder(kind, params, state):
+            return kind, lambda *a: runs.append(kind) or {}
+
+        m = jobs_mod.JobManager(builder)
+        down = lambda **kw: (netguard._set(False, "x"), False)[1]  # noqa: E731
+        with mock.patch.object(netguard, "check_now", side_effect=down) as check:
+            job = m.add(m.create("analytics", {}))
+            _wait(lambda: job.state.get("wait_net") and job.status == jobs_mod.QUEUED)
+            check.assert_called_with(studio=True)
+            self.assertTrue(m.needs_vpn(), "пока задача ждёт связь, сторож поднимает VPN")
+        self.assertEqual((runs, job.attempts), ([], 0), "профили не открывались, попытка не потрачена")
+        netguard._set(True, "")
+        _wait(lambda: job.status == jobs_mod.DONE)
+        self.assertEqual((runs, job.attempts), (["analytics"], 1))
+
+    def test_only_active_or_ready_profile_task_needs_vpn(self) -> None:
         m = jobs_mod.JobManager(lambda kind, params, state: (kind, lambda *a: {}))
         with m._lock:
+            link = m.create("rewrite", {})
+            link.status = jobs_mod.RUNNING
+            m._jobs.append(link)
+            self.assertTrue(m.needs_net())
+            self.assertFalse(m.needs_vpn(), "рерайт по ссылке VPN не включает")
             analytics = m.create("analytics", {})
             analytics.status = jobs_mod.RUNNING
             m._jobs.append(analytics)
-            self.assertTrue(m.needs_net())
-            self.assertFalse(m.needs_publish_vpn())
+            self.assertTrue(m.needs_vpn())
+            analytics.status = jobs_mod.DONE
             pub = m.create("publish", {})
             pub.status = jobs_mod.QUEUED
             pub.state["retry_at"] = time.time() + 3600
             m._jobs.append(pub)
-            self.assertFalse(m.needs_publish_vpn(), "будущий повтор не должен включать VPN")
+            self.assertFalse(m.needs_vpn(), "будущий повтор не должен включать VPN")
             pub.state.pop("retry_at")
-            self.assertFalse(m.needs_publish_vpn(), "выкладка ещё ждёт окончания аналитики")
-            analytics.status = jobs_mod.DONE
-            self.assertTrue(m.needs_publish_vpn(), "выкладка может ждать сеть ещё до старта")
+            self.assertTrue(m.needs_vpn(), "выкладка может ждать сеть ещё до старта")
             pub.status = jobs_mod.RUNNING
-            self.assertTrue(m.needs_publish_vpn())
+            self.assertTrue(m.needs_vpn())
             pub.cancel.cancel()
-            self.assertFalse(m.needs_publish_vpn())
+            self.assertFalse(m.needs_vpn())
             m._jobs.clear()
 
 
@@ -260,7 +286,7 @@ class IdleTests(_NetCase):
         self.assertEqual(calls, {"probe": 0, "repair": 0})
         self.assertFalse(netguard.is_down(), "без задач плашка «нет доступа» не висит")
 
-    def test_analytics_checks_network_without_opening_happ(self) -> None:
+    def test_rewrite_checks_network_without_opening_happ(self) -> None:
         with mock.patch.dict("os.environ", {"STORY_VIDEO_NO_BACKGROUND": ""}), \
                 mock.patch.object(netguard.sys, "platform", "darwin"), \
                 mock.patch.object(netguard, "enabled", return_value=True), \

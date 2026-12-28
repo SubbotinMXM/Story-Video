@@ -380,6 +380,38 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(out["failed"], [])
         self.assertFalse(an.load()["UCa"].error)
 
+    def test_connection_lost_in_the_middle_continues_same_profile(self) -> None:
+        """28.12.2026: без VPN программа шла по профилям дальше. Теперь ждёт связь и дочитывает тот же профиль."""
+        from engine.core import netguard
+
+        net = {"up": True}
+        opened, read = [], []
+
+        def in_profile(key, url, pid, work, *, headless, timeout, what, again, cancel=None):
+            self.assertTrue(net["up"], "без связи профиль не открываем")
+            opened.append(pid)
+            return work("ws://x", mock.Mock())
+
+        def collect(cdp, channels, *, cancel=None, on_channel=None, pulse=None):
+            for ch in channels:
+                if ch.id == "UCb" and len(opened) == 1:
+                    net["up"] = False
+                read.append(ch.id)
+                on_channel(an.Stats(ch.id, ch.name, ch.handle, error="" if net["up"] else "youtube.com не открылся"))
+
+        def wait_up(cancel=None, on_wait=None):
+            if not net["up"]:
+                on_wait()
+            net["up"] = True
+
+        with mock.patch("engine.publish.scan.in_profile", in_profile), mock.patch.object(an, "collect", collect), \
+                mock.patch.object(netguard, "check_now", lambda **kw: net["up"]), \
+                mock.patch.object(netguard, "wait_up", wait_up):
+            out = an.sync("k", "u", discover=False)
+        self.assertEqual(opened, ["p1", "p1", "p2"])
+        self.assertEqual(read, ["UCa", "UCb", "UCb", "UCc"], "прочитанный канал второй раз не открываем")
+        self.assertEqual((out["ok"], out["failed"], out["total"]), (["A", "B", "C"], [], 3))
+
     def test_no_channels(self) -> None:
         registry.save({})
         with self.assertRaises(an.AnalyticsError):

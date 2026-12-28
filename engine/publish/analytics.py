@@ -311,11 +311,16 @@ def _refresh_profiles(api_key: str, url: str) -> str:
         return f"список профилей из AdsPower не обновился ({exc}) — беру известные"
 
 
+class _NetLost(Exception):
+    """Посреди профиля пропала связь: дочитаем его, когда она вернётся."""
+
+
 def sync(api_key: str, url: str, *, profile_ids: list[str] | None = None, cancel: CancelToken | None = None,
          progress=None, discover: bool = True, channel_ids: list[str] | None = None) -> dict:
     """Синхронизация аналитики: по очереди профили AdsPower, браузеры — скрыто. discover — заодно найти новое:
     сначала свежий список профилей из AdsPower, потом в каждом профиле (за тот же заход, профиль открывается
     один раз) перечитать каналы — новые аккаунты и каналы появятся в списке и сразу получат цифры. → итог."""
+    from engine.core import netguard
     from engine.publish import registry, youtube
     from engine.publish.adspower import AdsPowerError
     from engine.publish.scan import SCAN_TIMEOUT, in_profile
@@ -392,6 +397,8 @@ def sync(api_key: str, url: str, *, profile_ids: list[str] | None = None, cancel
                     if youtube.browser_lost(exc) or (cancel is not None and cancel.is_cancelled()) \
                             or getattr(pulse, "abandoned", False) is True:
                         raise
+                    if not netguard.check_now(studio=True):
+                        raise _NetLost(str(exc)) from exc
                     found = None
                     notes.append(f"{p.label()}: каналы не перечитались ({str(exc).splitlines()[0][:150]}) — "
                                  "цифры по известным")
@@ -409,26 +416,41 @@ def sync(api_key: str, url: str, *, profile_ids: list[str] | None = None, cancel
                     notes.append(f"{p.label()}: каналов не нашлось — оставил прежний список, проверь «Обновить каналы»")
                 state["scanned"] = True
                 tick(f"Аналитика: {p.label()} — каналов {len(state['channels'])}", 0.2)
-            # повтор после закрывшегося браузера — только каналы, которые ещё не прочитаны
-            collect(cdp, state["channels"][state["done"]:], cancel=cancel,
-                    on_channel=lambda st: None if getattr(pulse, "abandoned", False) is True else (keep(st), pulse.touch()), pulse=pulse)
+            def on_channel(st: Stats) -> None:
+                if getattr(pulse, "abandoned", False) is True:
+                    return
+                if st.error and not netguard.check_now(studio=True):
+                    raise _NetLost(st.error)
+                keep(st)
+                pulse.touch()
 
-        tick(f"Аналитика: открываю профиль {p.label()}")
+            # повтор после закрывшегося браузера или обрыва связи — только каналы, которые ещё не прочитаны
+            collect(cdp, state["channels"][state["done"]:], cancel=cancel,
+                    on_channel=on_channel, pulse=pulse)
+
         timeout = CHANNEL_TIMEOUT * max(1, len(state["channels"])) + 120 + (SCAN_TIMEOUT if rescan else 0)
-        try:
-            in_profile(api_key, url, p.id, work, headless=True, timeout=timeout, cancel=cancel, what="аналитика",
-                       again="запусти синхронизацию ещё раз")
-        except (AdsPowerError, AnalyticsError) as exc:
-            for ch in state["channels"][state["done"]:]:
-                keep(Stats(channel_id=ch.id, name=ch.name, handle=ch.handle, error=f"профиль {p.label()}: {exc}"))
-            if not state["channels"]:
-                notes.append(f"{p.label()}: профиль не открылся ({exc})")
-        except Exception as exc:
-            if not youtube.browser_lost(exc):
-                raise
-            for ch in state["channels"][state["done"]:]:
-                keep(Stats(channel_id=ch.id, name=ch.name, handle=ch.handle,
-                           error=f"браузер профиля {p.label()} закрылся — профиль освобождён"))
+        while True:
+            netguard.wait_up(cancel, lambda: tick("Аналитика: нет связи с YouTube — включаю VPN и жду"))
+            tick(f"Аналитика: открываю профиль {p.label()}")
+            try:
+                in_profile(api_key, url, p.id, work, headless=True, timeout=timeout, cancel=cancel, what="аналитика",
+                           again="запусти синхронизацию ещё раз")
+                break
+            except _NetLost:
+                log(f"Аналитика: {p.label()} — пропала связь, дочитаю профиль, когда она вернётся")
+                continue
+            except Exception as exc:
+                lost = youtube.browser_lost(exc)
+                if not lost and not isinstance(exc, (AdsPowerError, AnalyticsError)):
+                    raise
+                if not netguard.check_now(studio=True):  # завис из-за обрыва связи — тот же профиль ещё раз
+                    continue
+                why = f"браузер профиля {p.label()} закрылся — профиль освобождён" if lost else f"профиль {p.label()}: {exc}"
+                for ch in state["channels"][state["done"]:]:
+                    keep(Stats(channel_id=ch.id, name=ch.name, handle=ch.handle, error=why))
+                if not state["channels"] and not lost:
+                    notes.append(f"{p.label()}: профиль не открылся ({exc})")
+                break
     if progress:
         progress(1.0, "Аналитика готова")
     return {"ok": ok, "failed": failed, "total": total, "added": added, "notes": notes}

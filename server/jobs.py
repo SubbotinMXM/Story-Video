@@ -458,14 +458,15 @@ class JobManager:
         with self._lock:
             return any(j.status in (QUEUED, RUNNING) and j.kind in NET_KINDS for j in self._jobs)
 
-    def needs_publish_vpn(self) -> bool:
-        """Happ нужен для идущей или готовой к старту выкладки, в том числе ждущей связи."""
+    def needs_vpn(self) -> bool:
+        """Happ нужен задаче в профиле AdsPower (выкладка, аналитика…) — идущей или готовой к старту, в том числе
+        ждущей связи. 28.12.2026 VPN был выключен, и утренняя аналитика три часа открывала профили впустую."""
         now = time.time()
         with self._lock:
             active = next((j for j in self._jobs if j.status == RUNNING and j.kind in UPLOAD_KINDS), None)
             if active is not None:
-                return active.kind == "publish" and not active.cancel.is_cancelled()
-            return any(j.kind == "publish" and j.status == QUEUED and j.runner is not None
+                return not active.cancel.is_cancelled()
+            return any(j.kind in UPLOAD_KINDS and j.status == QUEUED and j.runner is not None
                        and float(j.state.get("retry_at") or 0) <= now for j in self._jobs)
 
     # --- хранение ---
@@ -550,7 +551,7 @@ class JobManager:
     def _notify(self) -> None:
         with self._lock:
             self._work.notify_all()
-        if self.needs_publish_vpn():
+        if self.needs_vpn():
             netguard.kick()
 
     def _claim(self, lane: str = "main") -> Job:
@@ -629,7 +630,19 @@ class JobManager:
     def _run(self, job: Job) -> None:
         with self._lock:
             self._uncounted.add(job.id)
-        if job.kind == "publish":
+        if job.kind in UPLOAD_KINDS:
+            if not netguard.check_now(studio=True):  # VPN выключен — профиль не открываем: сторож включит, и начнём
+                with self._lock:
+                    self._uncounted.discard(job.id)
+                    job.attempts -= 1
+                    if job.cancel.is_cancelled():  # «Стоп» нажали, пока проверяли связь
+                        job.status, job.message = CANCELLED, "Остановлено — можно продолжить"
+                    else:
+                        self._park_for_net(job, "Нет связи с YouTube — включаю VPN и начну, когда связь появится")
+                self._save()
+                self._emit(job)
+                self._notify()
+                return
             netguard.kick()
         self._save()
         self._emit(job)
@@ -788,22 +801,27 @@ class JobManager:
                 j.state["stalled"] = True
                 j.cancel.cancel()
 
+    @staticmethod
+    def _park_for_net(job: Job, message: str) -> None:
+        """Вернуть задачу в очередь ждать связь, попытку не считаем."""
+        job.state["wait_net"] = True
+        job.state.pop("retry_at", None)
+        job.status = QUEUED
+        job.message = message
+        log(f"↻ {job.title}: {message}")
+
     def _maybe_retry(self, job: Job, exc: BaseException) -> None:
         """Краткий сбой сети/сервиса — поставить задачу обратно в очередь с паузой (с места падения)."""
-        if not netguard.check_now(studio=job.kind == "publish"):
+        if not netguard.check_now(studio=job.kind in UPLOAD_KINDS):
             # Обрыв связи — ждём без счёта попыток, продолжим сразу, как вернётся.
             try:
                 title, runner = self._build(job.kind, job.params, job.state)
             except Exception as build_exc:
                 log(f"Ожидание связи не получилось: {build_exc}")
                 return
-            job.state["wait_net"] = True
-            job.state.pop("retry_at", None)
             job.runner, job.title = runner, title
-            job.status = QUEUED
             job.cancel = CancelToken()
-            job.message = "Нет связи с YouTube — продолжу с места падения, когда связь вернётся"
-            log(f"↻ {job.title}: {job.message}")
+            self._park_for_net(job, "Нет связи с YouTube — продолжу с места падения, когда связь вернётся")
             return
         retry_at = getattr(exc, "retry_at", None)
         if retry_at:
@@ -1006,8 +1024,8 @@ def get_manager() -> JobManager:
         except Exception as exc:  # noqa: BLE001
             log(f"Доделка роликов: проверка прошлых выкладок не удалась ({exc})")
         threading.Thread(target=collabs.loop, args=(manager,), name="collabs-auto", daemon=True).start()
-        # Проверяем YouTube для всей очереди, а VPN автоматически поддерживаем только для выкладки.
-        threading.Thread(target=netguard.loop, args=(load_config, manager.needs_net, manager.needs_publish_vpn), name="netguard",
+        # Проверяем YouTube для всей очереди, а VPN поддерживаем для задач в профилях AdsPower.
+        threading.Thread(target=netguard.loop, args=(load_config, manager.needs_net, manager.needs_vpn), name="netguard",
                          daemon=True).start()
         from engine import updater
 

@@ -1097,7 +1097,7 @@ def net_status() -> dict[str, Any]:
 @app.post("/api/net/check")
 def net_check() -> dict[str, Any]:
     """Проверить связь сейчас (кнопка в плашке «нет доступа к YouTube»)."""
-    netguard.check_now(studio=get_manager().needs_publish_vpn())
+    netguard.check_now(studio=get_manager().needs_vpn())
     netguard.kick()
     return netguard.snapshot()
 
