@@ -661,6 +661,10 @@ NO_HEDGE_ROLES = ("analyze", "concept", "pick", "title", "title_story", "title_p
 def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
     """Текст промпта роли с подставленными переменными (+ формат ответа). values: язык=…, надписи=…, лист=…"""
     text = ((prompts or {}).get(role) or _TEXTS[role])
+    if role == "analyze":
+        text += ("\nВ original_text перепиши буквы с образца точно. В новой надписи меняй устойчивое выражение "
+                 "целиком, сохраняя образ, интригу и резкость. Например, «КТО ДЁРГАЛ / ЗА НИТИ?» → "
+                 "«КТО БЫЛ / КУКЛОВОДОМ?». Не подменяй отдельное слово, если так ломается смысл фразы.")
     if role in ("analyze", "concept", "pick"):
         text += THUMB_RULES
     if role in ("analyze", "pick"):

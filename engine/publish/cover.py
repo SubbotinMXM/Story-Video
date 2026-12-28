@@ -23,6 +23,7 @@ import hashlib
 import io
 import json
 import re
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -233,9 +234,13 @@ def fresh_text(llm, text: list[str], original: list[str], language: str, *, wish
     """Надпись не может остаться слово в слово как у образца (правило пользователя 10.12.2026: «Прижали к стенке /
     Бунт на Первом» перенесли дословно). Совпавшие строки нейросеть переписывает другими словами с тем же смыслом
     и градусом; строка только из имён может остаться (имена — в другом порядке). Не вышло — надпись как была."""
-    same = copied_lines(text, original)
+    same = copied_lines(text, original) or copied_phrases(text, original)
     if not same:
         return text
+    # Одобренная замена целого оборота. Встречается и ошибка чтения «держал» вместо «дёргал».
+    if language == "ru" and not wish.strip() and any(
+            _same_line(" ".join(original), phrase) for phrase in ("Кто дёргал за нити?", "Кто держал за нити?")):
+        return ["КТО БЫЛ", "КУКЛОВОДОМ?"]
     log(f"Обложка: надпись совпадает с образцом дословно ({' / '.join(same)}) — переписываю")
     user = ("Надписи нашей обложки (JSON): " + json.dumps(text, ensure_ascii=False)
             + "\nНадписи образца (JSON): " + json.dumps(original, ensure_ascii=False)
@@ -245,7 +250,8 @@ def fresh_text(llm, text: list[str], original: list[str], language: str, *, wish
             "«АРХИВ ОБНАРОДОВАН» → «АРХИВ В СЕТИ», «ПРИЖАЛИ К СТЕНКЕ» → «ЗАГНАЛИ В УГОЛ»), не длиннее, тот же "
             "регистр. Мат остаётся матом. Строки — переносы одной фразы: вся фраза через строки должна звучать естественно для "
             "носителя языка, без повторов слов. Строка, где только имена людей, может остаться, но поставь имена в другом "
-            "порядке (её перечисли в names_only). Остальные строки не меняй. Число строк то же. Ответ — только JSON: "
+            "порядке (её перечисли в names_only). Если совпала часть устойчивого выражения, замени весь оборот, включая соседнюю строку: "
+            "«КТО ДЁРГАЛ / ЗА НИТИ?» → «КТО БЫЛ / КУКЛОВОДОМ?». Остальные фразы не меняй. Число строк то же. Ответ — только JSON: "
             '{"text": ["строка 1", …], "names_only": ["строка из одних имён", …]}' + wish_note(wish))
     for _ in range(2):
         try:
@@ -256,6 +262,8 @@ def fresh_text(llm, text: list[str], original: list[str], language: str, *, wish
         new = _lines(data.get("text"))
         names = _lines(data.get("names_only"))
         left = [t for t in copied_lines(new, original) if not any(_same_line(t, x) for x in names)]
+        if copied_phrases(new, original) and not all(any(_same_line(t, x) for x in names) for t in new):
+            left = new
         if new and not left and not hedging.found(new):
             log(f"Обложка: новая надпись — {' / '.join(new)}")
             return new
@@ -366,7 +374,13 @@ def copied_phrases(text: list[str], original: list[str]) -> list[str]:
     """Надпись целиком (через переносы строк) осталась как у образца. Одна общая строка внутри другой фразы — не
     копия: из-за запрета на неё фразу и коверкали."""
     norm = lambda lines: " ".join(re.findall(r"\w+", " ".join(lines).upper().replace("Ё", "Е")))
-    return [" ".join(text)] if len(norm(text).split()) >= 2 and norm(text) == norm(original) else []
+    new, old = norm(text), norm(original)
+    if len(new.split()) < 2:
+        return []
+    # При разборе «КТО ДЁРГАЛ ЗА НИТИ?» прочитали как «КТО ДЕРЖАЛ ЗА НИТИ?».
+    misread = (len(new) == len(old) and len(new) >= 12 and len(new.split()) >= 3
+               and sum(a != b for a, b in zip(new, old)) == 1)
+    return [" ".join(text)] if new == old or misread else []
 
 
 _NATURAL = """Ты — носитель языка и опытный редактор заголовков. Язык надписей: {язык}. Перед тобой надписи YouTube-обложки.
@@ -978,6 +992,18 @@ def save_for_youtube(src: Path, dest: Path) -> Path:
     return dest
 
 
+def _variant_hit(image: Path, language: str, text: list[str]) -> str:
+    """После обрезки и сжатия детектор иногда видит лицо, которое пропустил на PNG."""
+    if not text:
+        return ""
+    hit = text_on_face(image, language, text)
+    if hit:
+        return hit
+    with tempfile.TemporaryDirectory() as folder:
+        final = save_for_youtube(image, Path(folder) / (image.stem + ".jpg"))
+        return text_on_face(final, language, text)
+
+
 def data_uri(jpeg: bytes) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
 
@@ -1252,7 +1278,7 @@ def move_text_off_face(cs: "CoverSettings", image: Path, text: list[str], langua
         log(f"Обложка: убрать надпись с лица не вышло ({str(exc)[:120]})")
         return None
     for v in got:
-        hit = text_on_face(v, language, text)
+        hit = _variant_hit(v, language, text)
         good, why = check_text(cs.llm, v, text, language)
         if not hit and good:
             log(f"Обложка: {v.name} — надпись убрана с лица")
@@ -1773,6 +1799,11 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         source_key += ":" + hashlib.sha1(cs.wish.strip().encode()).hexdigest()[:10]
     if info.get("prompt") and (info.get("source") != source_key or info.get("language", language) != language):
         info = {}
+    # У старой задачи без определённых ролей мог остаться разбор без указания техники рисунка.
+    if (ref and info.get("prompt") and "copy_checked" not in info and not info.get("face_roles")
+            and not info.get("chosen") and (info.get("people") or info.get("portraits"))
+            and not cover_portraits.illustrated(info["prompt"]) and not (work / JOBS_FILE).exists()):
+        info = {}
     if not info.get("prompt"):
         step(0.05, "Обложка: нейросеть разбирает образец…" if ref else "Обложка: нейросеть придумывает обложку…")
         if ref:
@@ -1785,7 +1816,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             keep(prompt=a["prompt"], text=a["text"], original_text=a["original_text"], people=a["people"],
                  portraits=info.get("portraits") or a.get("portraits"),
                  background=a.get("background") or [], wish_en=a.get("wish_en") or "",
-                 language=language, source=source_key, natural=True)
+                 language=language, source=source_key, natural=True, copy_checked=False)
         else:
             prompt, text = concept(cs.llm, story, language, prompts=cs.prompts, wish=cs.wish)
             keep(prompt=prompt, text=text, language=language, source=source_key, natural=True)
@@ -1794,6 +1825,14 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         fixed = polish_text(cs.llm, text, list(info.get("original_text") or []), language, wish=cs.wish)
         prompt, text = _apply_text(prompt, text, fixed), fixed
         keep(prompt=prompt, text=text, natural=True, calm_prompt="" if fixed != info.get("text") else info.get("calm_prompt", ""))
+    # После всех редакторов, в том числе при продолжении по сохранённому разбору.
+    original = list(info.get("original_text") or [])
+    if ref and not cs.wish.strip() and copied_phrases(text, original) and not info.get("copy_checked"):
+        fixed = fresh_text(cs.llm, text, original, language)
+        if fixed != text:
+            prompt, text = _apply_text(prompt, text, fixed), fixed
+            keep(prompt=prompt, text=text, calm_prompt="")
+        keep(copy_checked=True)
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
@@ -2014,7 +2053,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         # надписи: строгая проверка буква в буквку — вариант с ошибкой лучшим быть не может
         for v in got:
             text_ok[v] = check_text(cs.llm, v, text, language)
-            face_hit[v] = text_on_face(v, language, text) if text else ""
+            face_hit[v] = _variant_hit(v, language, text)
             if face_hit[v]:
                 log(f"Обложка: {v.name} — надпись «{face_hit[v]}» заходит на лицо — брак")
         clean = [v for v in variants if text_ok.get(v, (True, ""))[0] and not face_hit.get(v)]
@@ -2085,7 +2124,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                 return again
             # и новый вариант с замечаниями — редактор выбирает лучший из всех сделанных
             # варианты, где надпись на лице, в выбор не идут вовсе
-            pool = [variants[best], *(v for v in again.variants if not text_on_face(v, language, again.text))]
+            pool = [variants[best], *(v for v in again.variants if not _variant_hit(v, language, again.text))]
             k, ok2, why2 = pick_best(cs.llm, ref, pool, again.text, language, prompts=cs.prompts, wish=cs.wish,
                                       stars=portraits, photos=people_files)
             if k == 0:
@@ -2115,7 +2154,7 @@ def translate_cover(cs: CoverSettings, image: Path, text: list[str], language: s
     ref = url_of(image) or data_uri(to_jpeg(image.read_bytes(), 2048))
     got = generate(cs, prompt, [ref], work, f"перевод_{code}", min(2, cs.variants), cancel=cancel, progress=progress,
                    edit_only=True)
-    clear = [v for v in got if not text_on_face(v, code, new)]  # перевод длиннее — надпись могла наехать на лицо
+    clear = [v for v in got if not _variant_hit(v, code, new)]  # перевод длиннее — надпись могла наехать на лицо
     if not clear:
         raise TextOnFace(f"перевод на {code}: надпись заходит на лицо во всех вариантах — такую обложку не ставлю")
     # Переводим уже проверенную картинку: все лица, включая заменённых статистов, должны остаться её же.

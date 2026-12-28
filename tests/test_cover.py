@@ -322,6 +322,31 @@ class MakeCoverTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_saved_caption_after_editor_and_misread(self) -> None:
+        ref = png_bytes(800, 450, noise=False)
+        old = {"text": ["КТО ДЁРГАЛ", "ЗА НИТИ?"], "original_text": ["КТО ДЕРЖАЛ", "ЗА НИТИ?"],
+               "prompt": "КТО ДЁРГАЛ / ЗА НИТИ?", "natural": True, "chosen": "вариант1_1.png",
+               "source": cv.hashlib.sha1(cv.to_jpeg(ref)).hexdigest(), "calm_prompt": "старая надпись"}
+        info = self.tmp / cv.INFO_FILE
+        info.write_text(json.dumps(old), encoding="utf-8")
+        with mock.patch.object(cv, "analyze_full", side_effect=AssertionError("лишний разбор")), \
+                mock.patch.object(cv, "_ask_text", side_effect=AssertionError("лишний запрос")), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")):
+            res = cv.make_cover(self.cs, self.tmp, reference=ref, language="ru")
+        self.assertEqual(res.text, ["КТО БЫЛ", "КУКЛОВОДОМ?"])
+        self.assertNotIn("ДЁРГАЛ", self.prompt)
+        self.assertEqual(json.loads(info.read_text(encoding="utf-8"))["calm_prompt"], "")
+
+    def test_whole_phrase_across_lines(self) -> None:
+        original = ["КТО ДЁРГАЛ", "ЗА НИТИ?"]
+        with mock.patch.object(cv, "_ask_text", side_effect=AssertionError("лишний запрос")):
+            self.assertEqual(cv.fresh_text(None, ["КТО ТЯНУЛ", "ЗА НИТИ?"], original, "ru"),
+                             ["КТО БЫЛ", "КУКЛОВОДОМ?"])
+        self.assertTrue(cv.copied_phrases(["Кто дергал за", "нити"], original))
+        self.assertFalse(cv.copied_phrases(["КТО БЫЛ", "КУКЛОВОДОМ?"], original))
+        self.assertFalse(cv.copied_phrases(["КТО СТОЯЛ", "ЗА НИМИ?"], original))
+        self.assertFalse(cv.copied_phrases(["СРОЧНО"], ["СРОЧНО"]))
+
     def test_reference_flow_picks_and_saves_jpeg(self) -> None:
         with mock.patch.object(cv, "pick_best", lambda *a, **k: (1, True, "ярче")):
             res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
@@ -2133,6 +2158,12 @@ class TextOnFaceTest(unittest.TestCase):
         res, picked = self.run_cover({"вариант1_1.png"})
         self.assertEqual(picked[0], ["вариант1_2.png"])
         self.assertEqual(len(self.made), 2, "второй вариант чистый — лишних картинок нет")
+        self.assertTrue(res.acceptable)
+
+    def test_only_jpeg_overlaps_face(self) -> None:
+        res, picked = self.run_cover({"вариант1_1.jpg"})
+        self.assertEqual(picked, [["вариант1_2.png"]])
+        self.assertEqual(len(self.made), 2)
         self.assertTrue(res.acceptable)
 
     def test_all_on_face_one_edit_of_best(self) -> None:
