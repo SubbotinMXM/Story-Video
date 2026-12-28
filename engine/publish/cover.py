@@ -282,6 +282,15 @@ _STRONG = """Ты — редактор надписей на YouTube-облож�
 STRONG_TRIES = 4
 
 
+def _lost_hook(text: list[str], original: list[str]) -> bool:
+    """Общая подпись вместо острого события. Переспросить один раз, не трогая обычные портреты."""
+    first = " ".join(original).lower()[:80]
+    if not re.search(r"\b(вышвырнул|выгнал|изгнал|ненавидел|предал|унизил|трахал)\w*|\bв попу\b", first):
+        return False
+    start = " ".join(" ".join(text).lower().replace("ё", "е").split())
+    return bool(re.match(r"^(тайны (эстрады|звезд|шоу-бизнеса)|\w+ и (ее|его) судьба)\b", start))
+
+
 def strong_text(llm, text: list[str], original: list[str], language: str, *, wish: str = "") -> list[str]:
     """Надпись не слабее образца и начинается с его крючка (10.12.2026: «СДАЛА КИРКОРОВА» → «ГОЛОСА ЭПОХИ»;
     26.12.2026: вместо «ЗА ЭТО ЕЁ НЕНАВИДЕЛА ВСЯ МОСКВА!» — «АКТРИСА ТАИЛА ПОЗОРНУЮ ПРАВДУ»). Переписанное
@@ -290,6 +299,7 @@ def strong_text(llm, text: list[str], original: list[str], language: str, *, wis
         return text
     system = _STRONG.replace("{язык}", lang_label(language)) + NO_HEDGE_RU + PROFANITY_RU + wish_note(wish)
     current, remark = text, ""
+    checked_hook = False
     for _ in range(STRONG_TRIES):
         user = ("Надписи образца (JSON): " + json.dumps(original, ensure_ascii=False)
                 + "\nНадписи нашей обложки (JSON): " + json.dumps(current, ensure_ascii=False) + remark)
@@ -299,6 +309,10 @@ def strong_text(llm, text: list[str], original: list[str], language: str, *, wis
             log(f"Обложка: сверить градус надписи с образцом не вышло ({str(exc)[:100]})")
             return current
         if not data.get("weaker"):
+            if not checked_hook and _lost_hook(current, original):
+                checked_hook = True
+                remark = "\nВместо конкретного крючка осталась общая тема. Верни действие и накал первой фразы."
+                continue
             return current
         new = _lines(data.get("text"))
         problems = []
@@ -728,6 +742,8 @@ def _make_title(llm, role: str, user: str, language: str, *, variants: int, orig
             log(f"Название: потеряна подборка из {count} — прошу сохранить число в начале")
             return ""
     found = _fresh_titles(llm, found, role, user, language, n, prompts, original)
+    if original and len(found) > 1:
+        found = _hook_first(found, original)
     best, why = 0, ""
     if len(found) > 1:
         best, why = _pick_title(llm, found, original=original, story=story, language=language, prompts=prompts,
@@ -774,9 +790,28 @@ def copied_run(title: str, donor: str) -> str:
             while i + k < len(a) and j + k < len(b) and a[i + k][0] == b[j + k][0]:
                 n += 0 if a[i + k][1] else 1
                 k += 1
+            # «Бордель на эстраде» — два смысловых слова. Только в начале и с другим продолжением.
+            if (i == j == 0 and k == 3 and min(len(a), len(b)) > k
+                    and a[1][0] in ("на", "в", "из", "за", "для")):
+                continue
             if n > best:
                 best, piece = n, " ".join(w for w, _ in a[i:i + k])
     return piece if best > TITLE_MAX_RUN else ""
+
+
+def _hook_first(found: list[tuple[str, list[str]]], original: str) -> list[tuple[str, list[str]]]:
+    """Не уводить сильное первое слово в хвост. Синонимы и другой заход оставляем на выбор редактору."""
+    hook = re.match(r"\W*(трагеди|бордел|скандал|похот|измен(?=[аыуеой]\b)|предательств|гибел|разврат)",
+                    original.lower())
+    if not hook:
+        return found
+    word = re.compile(r"\b" + hook[1])
+
+    def buried(title: str) -> bool:
+        match = word.search(title.lower())
+        return bool(match and len(re.findall(r"\w+", title[:match.start()])) >= 3)
+
+    return [v for v in found if not buried(v[0])] or found
 
 
 def _fresh_titles(llm, found: list[tuple[str, list[str]]], role: str, user: str, language: str, n: int,
@@ -1784,7 +1819,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     # Имя — лишь подсказка, если все портреты звезды согласуются между собой.
     mixed_name = ""
     # Если сравнение отвергло личности, повтор не должен снова подсовывать те же имена и чужие фото.
-    retry_faces = portraits and any(word in _redo for word in ("внешность", "сходство", "тот же снимок"))
+    retry_faces = portraits and any(word in _redo for word in ("внешность", "сходство", "тот же снимок", "повтор лица"))
     if mixed and not grid and not retry_faces and len(people) == 1:
         stars = [v for v, role in zip(ref_faces, roles) if role == "star"]
         if all(float(a @ b) >= faces.HERO_MATCH for i, a in enumerate(stars) for b in stars[:i]):

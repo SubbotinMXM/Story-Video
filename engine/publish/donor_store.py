@@ -26,6 +26,10 @@ def _dir() -> Path:
     return publish_dir() / "donors"
 
 
+def image_path(vid: str) -> Path:
+    return _dir() / f"{vid}.jpg"
+
+
 def save(vid: str, title: str, image: bytes | None) -> None:
     if not _ID.fullmatch(vid or ""):
         return
@@ -33,7 +37,7 @@ def save(vid: str, title: str, image: bytes | None) -> None:
         folder = _dir()
         folder.mkdir(parents=True, exist_ok=True)
         if image:
-            (folder / f"{vid}.jpg").write_bytes(image)
+            image_path(vid).write_bytes(image)
         if title:
             (folder / f"{vid}.json").write_text(json.dumps({"title": title}, ensure_ascii=False), encoding="utf-8")
         for p in folder.iterdir():
@@ -48,7 +52,7 @@ def load(vid: str) -> tuple[str, bytes | None]:
     if not _ID.fullmatch(vid or ""):
         return "", None
     try:
-        image = (_dir() / f"{vid}.jpg").read_bytes()
+        image = image_path(vid).read_bytes()
     except OSError:
         image = None
     try:

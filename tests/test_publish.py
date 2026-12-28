@@ -1352,6 +1352,14 @@ class AcceptListLoadsLateTest(unittest.TestCase):
         self.assertEqual(got, "Ролик А")
         self.assertGreaterEqual(state["tick"], 6, "ждал загрузки списка, а не сдался на первой секунде")
 
+    def test_accept_waits_for_slow_dialog(self):
+        page, state, click = self._page(rows_after=0, names=["Ролик А"])
+        confirm = page.locator("confirm-button").first
+        confirm.count.side_effect = lambda: int(state["clicked"] and state["tick"] >= 26)
+        with click, mock.patch.object(youtube, "_act", lambda c=None: None):
+            self.assertEqual(youtube._accept_one(page, "https://studio/x", None), "Ролик А")
+        self.assertTrue(state["confirmed"])
+
     def test_really_empty_list_returns_none(self):
         page, state, click = self._page(rows_after=10 ** 6, names=[])
         with click, mock.patch.object(youtube, "_act", lambda c=None: None):

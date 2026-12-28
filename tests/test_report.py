@@ -54,6 +54,90 @@ class DiagnoseTests(unittest.TestCase):
         self.assertEqual((d["tag"], d["mode"]), ("other", "auto"))
 
 
+class CompareTests(unittest.TestCase):
+    """Выложенный ролик в итогах: обложка и название оригинала рядом с нашими."""
+
+    URL = "https://www.youtube.com/watch?v=abcdefghijk"
+
+    def setUp(self) -> None:
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from PIL import Image
+
+        from engine.publish import donor_store
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        for p in (mock.patch.object(report, "_FILE", self.dir / "reports.json"),
+                  mock.patch.object(donor_store, "_dir", lambda: self.dir / "donors")):
+            p.start()
+            self.addCleanup(p.stop)
+
+        def pic(color):
+            buf = io.BytesIO()
+            Image.new("RGB", (1280, 720), color).save(buf, "PNG")
+            return buf.getvalue()
+
+        donor_store.save("abcdefghijk", "Название донора", pic("red"))
+        self.ours, self.redone = self.dir / "наша.png", self.dir / "новая.png"
+        self.ours.write_bytes(pic("blue"))
+        self.redone.write_bytes(pic("green"))
+
+    def snap(self, **rec):
+        s = publish_snap(channels={"p1/UC1": {**OK_CH, "title": "Наше название", "thumbnail": str(self.ours), **rec}})
+        s["params"]["donor_url"] = self.URL
+        return s
+
+    def color(self, name):
+        from PIL import Image
+
+        path = report.preview_file(name)
+        self.assertIsNotNone(path)
+        with Image.open(path) as im:
+            self.assertLessEqual(max(im.size), report.PREVIEW_SIDE)
+            rgb = im.convert("RGB").getpixel((5, 5))
+        return ("red", "green", "blue")[rgb.index(max(rgb))]
+
+    def test_original_and_ours_side_by_side(self) -> None:
+        it = report.build([self.snap()], names=names)["items"][0]
+        self.assertEqual((it["original"]["url"], it["original"]["title"]), (self.URL, "Название донора"))
+        self.assertEqual(self.color(it["original"]["cover"]), "red")
+        self.assertEqual(it["rows"][0]["title"], "Наше название")
+        self.assertEqual(self.color(it["rows"][0]["cover"]), "blue")
+        self.assertFalse(it["rows"][0]["cover_unset"])
+
+    def test_cover_and_title_from_fix_job_win(self) -> None:
+        """Обложку поставил «Доделать ролик» — в итогах она, а не «не встала»."""
+        fix = {"id": "f", "kind": "fixvideo", "status": "done", "title": "", "finished": time.time(), "state": {},
+               "params": {"channel": "p1/UC1", "url": OK_CH["url"], "title": "Новое", "cover": {"file": str(self.redone)}}}
+        snap = self.snap(notes=["⚠ Обложка не поставилась: сбой"])
+        self.assertTrue(report.build([snap], names=names)["items"][0]["rows"][0]["cover_unset"])
+        row = next(i for i in report.build([snap, fix], names=names)["items"] if i["kind"] == "publish")["rows"][0]
+        self.assertEqual((self.color(row["cover"]), row["title"], row["cover_unset"]), ("green", "Новое", False))
+
+    def test_no_donor_and_no_files(self) -> None:
+        it = report.build([publish_snap(channels={"p1/UC1": {**OK_CH, "thumbnail": "/нет/такой.png"}})], names=names)["items"][0]
+        self.assertIsNone(it["original"])
+        self.assertEqual((it["rows"][0]["cover"], it["rows"][0]["title"]), ("", "ЗАГОЛОВОК"))
+
+    def test_preview_survives_source_and_is_cleaned_with_report(self) -> None:
+        r = report.build([self.snap()], names=names)
+        report.add(r)
+        self.ours.unlink()
+        cover = r["items"][0]["rows"][0]["cover"]
+        self.assertIsNotNone(report.preview_file(cover))
+        report._save([])
+        self.assertIsNone(report.preview_file(cover))
+
+    def test_only_own_images_are_served(self) -> None:
+        for bad in ("../reports.json", "", "x.jpg", "/etc/passwd"):
+            self.assertIsNone(report.preview_file(bad))
+
+
 class BuildTests(unittest.TestCase):
     def test_all_good(self) -> None:
         snap = publish_snap(channels={"p1/UC1": OK_CH, "p1/UC2": {**OK_CH, "url": "https://youtu.be/BBB"}})

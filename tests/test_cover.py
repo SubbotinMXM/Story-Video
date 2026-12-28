@@ -583,6 +583,17 @@ class MakeCoverTest(unittest.TestCase):
             verdict.pop("helpers_ok")
             self.assertTrue(reason([stranger, new_shot]))
 
+    def test_inset_partner_is_not_a_second_lead(self) -> None:
+        import numpy as np
+
+        lead, partner, other = np.eye(3)
+        new_shot = 0.8 * lead + 0.6 * other
+        profile = 0.39 * lead + 0.92 * other
+        with mock.patch("engine.slides.faces.face_embeddings", return_value=[new_shot, profile]):
+            why = cv.cover_portraits.problem(b"ref", [lead, partner], self.tmp / "v.jpg", None, ["star", "extra"])
+        self.assertIn("повтор лица", why)
+        self.assertIn("supporting role", cv.cover_portraits.retry_hint(why))
+
     def test_one_star_twice_and_helpers_turned_away(self) -> None:
         import numpy as np
 
@@ -1582,6 +1593,29 @@ class TitleTest(unittest.TestCase):
             self.assertIn("НАЗВАНИЕ ОБЯЗАТЕЛЬНО ДРУГИМИ СЛОВАМИ", cp.render({role: "своё {язык}"}, role, язык="ru"),
                           "правило дописывается и к своему промпту")
         self.assertNotIn("ДРУГИМИ СЛОВАМИ", cp.render(None, "title_story", язык="ru"))
+
+    def test_short_hook_kept_before_rewritten_title(self) -> None:
+        donor = "БОРДЕЛЬ НА ЭСТРАДЕ: кому платили телом?"
+        good = ("Бордель на эстраде? Что скрывали звёзды", [])
+        weak = ("Певицы в громком деле об эстрадном борделе", [])
+        self.assertFalse(cv.copied_run(good[0], donor))
+        self.assertTrue(cv.copied_run(donor, donor))
+        self.assertEqual(cv._hook_first([weak, good], donor), [good])
+        self.assertEqual(cv._hook_first([weak], donor), [weak])
+        good = ("Трагедия Олейникова и ссора с отцом", [])
+        weak = ("Чужая фамилия Олейникова и его трагедия", [])
+        self.assertEqual(cv._hook_first([weak, good], "Трагедия Ильи Олейникова"), [good])
+
+    def test_generic_caption_rechecked_once(self) -> None:
+        original = ["ЗА ЭТО ЕЁ ВЫШВЫРНУЛИ ИЗ ТЕАТРА"]
+        sharp = ["ЗА ЧТО ЕЁ ВЫШВЫРНУЛИ ИЗ ТЕАТРА?"]
+        answers = [{"weaker": False}, {"weaker": True, "text": sharp}, {"weaker": False}]
+        with mock.patch.object(cv, "_ask_text", side_effect=answers):
+            self.assertEqual(cv.strong_text(None, ["ТЕАТР", "И ЕЁ", "СУДЬБА"], original, "ru"), sharp)
+        self.assertTrue(cv._lost_hook(["ТАЙНЫ ЭСТРАДЫ"], ["ЛЮБИЛИ В ПОПУ"]))
+        for old, new in [("Как отвратительно", "Просто мерзость"), ("Старческая похоть", "Похоть старух"),
+                         ("Распутницы", "Развратницы")]:
+            self.assertFalse(cv._lost_hook([new], [old]))
 
     def test_copied_run_ignores_names(self) -> None:
         donor = "Бунт звезд добил Первый канал! Меньшова и Хабенский прижали Эрнста к стенке, чп шоу бизнес"

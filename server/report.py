@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from typing import Any
 
 from engine.core.config import DATA_DIR
 from engine.core.logutil import log
+from engine.publish.youtube import COVER_NOT_SET
 
 KIND_LABEL = {
     "broll": "Ролик с футажами", "slides_full": "Ролик со слайдами", "slides_resume": "Ролик со слайдами",
@@ -35,6 +37,7 @@ KIND_LABEL = {
 QUIET_KINDS = frozenset({"analytics", "scan", "niches", "competition", "collabs"})
 REPORTS_KEEP = 30
 KEEP_DAYS = 5
+PREVIEW_SIDE = 960  # обложки в итогах: сторона уменьшенной копии
 
 _FILE = (Path(os.environ["STORY_VIDEO_JOBS_FILE"]).with_name("reports.json")
          if os.environ.get("STORY_VIDEO_JOBS_FILE") else DATA_DIR / "reports.json")
@@ -185,7 +188,71 @@ def _label_lines(lines: list[Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def _publish_rows(snap: dict, names: Callable[[list[str]], list[str]]) -> tuple[list[dict], list[dict]]:
+def _previews() -> Path:
+    return _FILE.with_name("report_img")
+
+
+def _preview(path: str) -> str:
+    """Уменьшенная копия обложки рядом с отчётами → имя файла («» — картинки нет). Копия, а не ссылка: файл обложки
+    потом могут перерисовать или убрать, а итоги должны показывать то, что вышло тогда."""
+    try:
+        src = Path(path) if path else None
+        if src is None or not src.is_file():
+            return ""
+        st = src.stat()
+        name = hashlib.sha256(f"{src}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:24] + ".jpg"
+        dest = _previews() / name
+        if not dest.is_file():
+            from engine.publish.cover import to_jpeg
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+            tmp.write_bytes(to_jpeg(src.read_bytes(), PREVIEW_SIDE))
+            tmp.replace(dest)
+        return name
+    except Exception as exc:  # noqa: BLE001 — без картинки отчёт всё равно нужен
+        log(f"Итоги: обложку {path} показать не вышло ({str(exc)[:100]})")
+        return ""
+
+
+def preview_file(name: str) -> Path | None:
+    """Файл картинки отчёта по имени — только из своей папки."""
+    path = _previews() / name
+    return path if re.fullmatch(r"[0-9a-f]{24}\.jpg", name or "") and path.is_file() else None
+
+
+def _original(params: dict, state: dict) -> dict[str, str] | None:
+    """Ролик-оригинал выкладки: ссылка, название и обложка — из запаса, сделанного при рерайте (без сети)."""
+    url = str(params.get("donor_url") or params.get("source_url") or "")
+    if not url:
+        return None
+    from engine.publish import donor_store
+
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([\w-]{11})", url)
+    vid = m.group(1) if m else ""
+    title = next((str(x).split(": ", 1)[1] for x in (state.get("materials") or {}).get("lines") or []
+                  if str(x).startswith("Название оригинала: ")), "") or donor_store.load(vid)[0]
+    cover = _preview(str(donor_store.image_path(vid))) \
+        or _preview(str(Path(str(params.get("folder") or "")) / "обложки" / "образец.jpg"))
+    return {"url": url, "id": vid, "title": _clean(title, 200), "cover": cover}
+
+
+def _fixed(snaps: list[dict]) -> dict[tuple[str, str], dict[str, str]]:
+    """Что «Доделать ролик» поставил уже выложенным роликам: (канал, ссылка) → {cover, title}."""
+    out: dict[tuple[str, str], dict[str, str]] = {}
+    for s in sorted(snaps, key=lambda s: float(s.get("finished") or 0)):
+        if s.get("kind") != "fixvideo" or s.get("status") != "done":
+            continue
+        p = s.get("params") or {}
+        cover = p.get("cover") if isinstance(p.get("cover"), dict) else {}
+        got = {"cover": str((s.get("state") or {}).get("thumbnail") or cover.get("file") or ""),
+               "title": " ".join(str(p.get("title") or "").split())}
+        out.setdefault((str(p.get("channel")), str(p.get("url"))), {}).update({k: v for k, v in got.items() if v})
+    return out
+
+
+def _publish_rows(snap: dict, names: Callable[[list[str]], list[str]],
+                  fixed: dict[tuple[str, str], dict[str, str]] | None = None) -> tuple[list[dict], list[dict]]:
     """(что выложено, проблемы каналов) по состоянию задачи выкладки."""
     rows, problems = [], []
     channels = (snap.get("state") or {}).get("channels") or {}
@@ -196,8 +263,13 @@ def _publish_rows(snap: dict, names: Callable[[list[str]], list[str]]) -> tuple[
             notes = [_clean(n, 200) for n in rec.get("notes") or [] if n and not _is_routine(n)
                      and not str(n).lower().startswith("соавтор")]
             date_note = next((n for n in notes if "не вижу запланированной даты" in n), "")
+            fix = (fixed or {}).get((key, str(rec.get("url") or "")), {})
+            # обложка была, но в Studio не встала и не доделана — показываем её с пометкой, а не как поставленную
+            unset = not fix.get("cover") and any(str(n).startswith(COVER_NOT_SET) for n in rec.get("notes") or [])
             rows.append({
-                "ok": True, "channel": label, "title": title, "url": rec.get("url") or "",
+                "ok": True, "channel": label, "title": _clean(fix.get("title") or rec.get("title"), 200) or title,
+                "url": rec.get("url") or "",
+                "cover": _preview(fix.get("cover") or str(rec.get("thumbnail") or "")), "cover_unset": unset,
                 "when": _when(rec.get("publish_at", "")),
                 "coauthors_ok": len(rec.get("coauthors_ok") or []),
                 "coauthors_total": len(rec.get("coauthors_ok") or []) + len(rec.get("coauthors_failed") or []),
@@ -228,6 +300,7 @@ def build(snaps: list[dict[str, Any]], *, names: Callable[[list[str]], list[str]
     problems: list[dict[str, Any]] = []
     counts = {"jobs": 0, "ok": 0, "failed": 0, "videos": 0, "polls": 0, "comments": 0, "covers": 0, "texts": 0}
     pairs = pending_pairs or []
+    fixed = _fixed(snaps)
 
     for snap in sorted(snaps, key=lambda s: float(s.get("finished") or 0)):
         kind = snap.get("kind", "")
@@ -245,8 +318,9 @@ def build(snaps: list[dict[str, Any]], *, names: Callable[[list[str]], list[str]
             counts["failed"] += 1
 
         if kind == "publish":
-            rows, ch_problems = _publish_rows(snap, names)
+            rows, ch_problems = _publish_rows(snap, names, fixed)
             item["rows"] = rows
+            item["original"] = _original(snap.get("params") or {}, snap.get("state") or {}) if rows else None
             counts["videos"] += len(rows)
             for cp in ch_problems:
                 d = diagnose(cp["text"])
@@ -368,6 +442,9 @@ def _save(reports: list[dict[str, Any]]) -> None:
         tmp = _FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(reports, ensure_ascii=False), encoding="utf-8")
         tmp.replace(_FILE)
+        for p in _previews().glob("*.jpg"):  # картинки живут столько же, сколько отчёты
+            if not any(p.name in json.dumps(r.get("items") or []) for r in reports):
+                p.unlink(missing_ok=True)
     except OSError as exc:
         log(f"Отчёт не сохранён: {exc}")
 

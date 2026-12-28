@@ -2439,8 +2439,18 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
     """На странице видео: «Invite a collaborator» → каждый соавтор по @адресу → «Create link» (ссылка-приглашение)
     → «Save» в окне и на странице. → {ключ соавтора: ссылка}. Ссылка становится рабочей после сохранения."""
     vid = _video_id(video_url)
-    goto(page, f"{STUDIO}/video/{vid}/edit")
-    page.wait_for_selector("#toggle-button", timeout=60000)
+    # Сразу после смены канала Studio иногда перенаправляет обратно на главную.
+    for attempt in range(2):
+        goto(page, f"{STUDIO}/video/{vid}/edit")
+        try:
+            page.wait_for_selector("#toggle-button", timeout=60000 if attempt else 20000)
+            if f"/video/{vid}/edit" in page.url:
+                break
+        except Exception:
+            if attempt:
+                raise
+    else:
+        raise StudioError("не открылась страница нужного ролика для приглашения соавторов")
     page.wait_for_timeout(3000)
     from engine.publish.studio_kit import SELECTORS, LayoutError, el
 
@@ -2451,7 +2461,7 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
     except LayoutError:
         raise StudioError("на канале нет соавторства (кнопки «Invite a collaborator»)") from None
     # оболочка окна у Studio нулевого размера (и бывает скрытая копия) — ждём видимые элементы внутри
-    search = page.locator("#collaborators-dialog #search-input:visible").first
+    search = page.locator(", ".join(SELECTORS["collab_search"])).first
     for attempt in range(3):  # окно соавторов иногда открывается медленно
         if not search.count():
             _clear_popups(page)
@@ -2506,7 +2516,7 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
         _act(cancel)
         human.click(page, create)
         page.wait_for_timeout(4000)
-        found = page.evaluate("""() => { const t = [...document.querySelectorAll('*')].map(e => e.value || '').join(' ')
+        found = page.evaluate("""() => { const t = [...document.querySelectorAll('input, textarea')].map(e => e.value || '').join(' ')
             + document.body.innerText; return t.match(/https:\\/\\/studio\\.youtube\\.com\\/channel\\/UC[\\w-]+\\/collaboration\\/UC[\\w-]+/g) || []; }""")
         link = next((u for u in found if f"/channel/{co.channel.id}/" in u), "")
         if not link:
@@ -2704,7 +2714,7 @@ def _accept_one(page, invite_link: str, cancel, skip: list[str] = ()) -> str | N
             return None
         _act(cancel)
         human.click(page, row.locator("#video-title").first)  # именно по названию: клик в другое место строки окно не открывает
-        for _ in range(20):
+        for _ in range(35):
             page.wait_for_timeout(1000)
             _verify_gate(page)
             if confirm.count():
@@ -2718,6 +2728,8 @@ def _accept_one(page, invite_link: str, cancel, skip: list[str] = ()) -> str | N
         except Exception:
             name = ""
     _act(cancel)
+    page.wait_for_timeout(2000)  # Studio ещё разворачивает окно, первый клик иногда теряется
+    _verify_gate(page)
     try:
         human.click(page, confirm)
     except Exception:
@@ -2725,11 +2737,15 @@ def _accept_one(page, invite_link: str, cancel, skip: list[str] = ()) -> str | N
         # по таймауту. Причина — окно Google (его нужно назвать), а не «не дождался элемента» (20.11: 17 неудач подряд)
         _verify_gate(page)
         raise
-    for _ in range(20):
+    for tick in range(25):
         page.wait_for_timeout(1000)
         _verify_gate(page)
         if not confirm.is_visible():
             return name or "(без названия)"
+        if tick == 12 and name and name in dialog.inner_text() and _enabled(confirm):
+            # Только то же открытое приглашение. Не нажимаем Enter на странице целиком.
+            _act(cancel)
+            confirm.locator("button:visible").first.press("Enter", timeout=5000)
     raise StudioError("«Принять» не сработало — окно приглашения не закрылось")
 
 

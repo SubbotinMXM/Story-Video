@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight, CheckCircle2, ClipboardList, Clock, Hand, Loader2, TriangleAlert, Wrench, XCircle,
+  ArrowRight, ArrowUpRight, CheckCircle2, ClipboardList, Clock, Hand, ImageOff, Loader2, TriangleAlert, Wrench, XCircle,
 } from "lucide-react";
-import { api, type Report, type ReportItem, type ReportProblem } from "../lib/api";
+import { api, type Report, type ReportItem, type ReportProblem, type ReportRow } from "../lib/api";
 import { useToasts } from "../lib/store";
 import { Modal } from "./Modal";
 
@@ -221,13 +221,40 @@ function ItemBlock({ it }: { it: ReportItem }) {
             Studio ещё обрабатывала {it.rows.filter((r) => r.note).length > 1 ? "некоторые видео" : "видео"} и дату выхода не показала — ролики сохранены, дату можно сверить позже.
           </div>
         )}
+        {it.kind === "publish" && <PublishedRows it={it} />}
         {it.rows.map((r, i) =>
-          it.kind === "publish" ? (
+          it.kind === "publish" ? null : (
+            <div key={i} className="rp-row">
+              {r.ok ? <CheckCircle2 size={14} className={`rp-ico ${r.info ? "info" : "ok"}`} /> : <XCircle size={14} className="rp-ico bad" />}
+              <div className="rp-row-main">{r.text}</div>
+            </div>
+          ),
+        )}
+        {it.details.map((d, i) => (
+          <div key={`d${i}`} className="rp-row muted small">{d}</div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+/** Выложенные ролики: каналы и сравнение «оригинал → наш ролик». Одинаковые название и обложка на нескольких
+ *  каналах — одно сравнение на всех. */
+function PublishedRows({ it }: { it: ReportItem }) {
+  const groups = new Map<string, ReportRow[]>();
+  it.rows.forEach((r) => {
+    const key = JSON.stringify([r.title, r.cover, r.cover_unset]);
+    groups.set(key, [...(groups.get(key) ?? []), r]);
+  });
+  return (
+    <>
+      {[...groups.values()].map((rows, g) => (
+        <div key={g} className="rp-pub">
+          {rows.map((r, i) => (
             <div key={i} className="rp-row">
               <CheckCircle2 size={14} className="rp-ico ok" />
               <div className="rp-row-main">
                 <div><b>{r.channel}</b>{r.when && <span className="muted"> · выход {r.when}</span>}</div>
-                {r.title && <div className="muted small ellipsis" title={r.title}>{r.title}</div>}
               </div>
               {(r.coauthors_total ?? 0) > 0 && (
                 <span className={`rp-chip ${r.coauthors_ok === r.coauthors_total ? "ok" : "warn"}`} title="Соавторы, принявшие приглашение">
@@ -240,17 +267,51 @@ function ItemBlock({ it }: { it: ReportItem }) {
                 </a>
               )}
             </div>
+          ))}
+          {rows[0].cover === undefined ? ( // итоги, собранные до появления сравнения
+            rows[0].title && <div className="rp-row muted small">{rows[0].title}</div>
           ) : (
-            <div key={i} className="rp-row">
-              {r.ok ? <CheckCircle2 size={14} className={`rp-ico ${r.info ? "info" : "ok"}`} /> : <XCircle size={14} className="rp-ico bad" />}
-              <div className="rp-row-main">{r.text}</div>
-            </div>
-          ),
-        )}
-        {it.details.map((d, i) => (
-          <div key={`d${i}`} className="rp-row muted small">{d}</div>
-        ))}
-      </div>
-    </details>
+          <div className={`rp-cmp ${it.original ? "" : "single"}`}>
+            {it.original && (
+              <>
+                <VideoLook
+                  label="Оригинал"
+                  title={it.original.title}
+                  url={it.original.url}
+                  // запаса обложки нет — берём с YouTube, пока ролик открыт
+                  src={it.original.cover ? api.reportImageUrl(it.original.cover) : it.original.id ? `https://i.ytimg.com/vi/${it.original.id}/hqdefault.jpg` : ""}
+                />
+                <ArrowRight size={18} className="rp-cmp-arrow" />
+              </>
+            )}
+            <VideoLook
+              label="Наш ролик"
+              ours
+              title={rows[0].title ?? ""}
+              url={rows[0].url ?? ""}
+              src={rows[0].cover ? api.reportImageUrl(rows[0].cover) : ""}
+              note={rows[0].cover_unset ? "На YouTube эта обложка не встала" : ""}
+            />
+          </div>
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
+
+function VideoLook({ label, title, url, src, ours, note }: { label: string; title: string; url: string; src: string; ours?: boolean; note?: string }) {
+  const [broken, setBroken] = useState(false);
+  return (
+    <a className={`rp-look ${ours ? "ours" : ""}`} href={url || undefined} target="_blank" rel="noreferrer" title={url ? `Открыть на YouTube: ${url}` : undefined}>
+      <span className="rp-look-label">{label}</span>
+      {src && !broken ? (
+        <img src={src} alt={`Обложка: ${label.toLowerCase()}`} loading="lazy" onError={() => setBroken(true)} />
+      ) : (
+        <span className="rp-look-none"><ImageOff size={18} /> {ours ? "Без обложки" : "Обложка не сохранилась"}</span>
+      )}
+      {note && <span className="rp-look-note">{note}</span>}
+      <span className="rp-look-title">{title || "Название не сохранилось"}</span>
+    </a>
   );
 }

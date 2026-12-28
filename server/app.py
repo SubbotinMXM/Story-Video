@@ -597,6 +597,17 @@ def reports_unseen() -> dict[str, Any] | None:
     return report.unseen()
 
 
+@app.get("/api/reports/image/{name}")
+def reports_image(name: str) -> FileResponse:
+    """Обложка (оригинала или наша) для окна итогов."""
+    from server import report
+
+    path = report.preview_file(name)
+    if path is None:
+        raise HTTPException(404, "Нет такой картинки")
+    return FileResponse(path, media_type="image/jpeg")
+
+
 @app.get("/api/reports/{report_id}")
 def reports_get(report_id: str) -> dict[str, Any]:
     from server import report

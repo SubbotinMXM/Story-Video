@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Copy, LayoutTemplate, Pencil, Play, Sparkles, Trash2, Tv, Users } from "lucide-react";
+import { Copy, LayoutTemplate, Pencil, Play, Search, Sparkles, Trash2, Tv, Users, X } from "lucide-react";
 import { Badge, Button, Card, Empty, Field, NumberInput, PageHeader, Select } from "../components/ui";
 import { Modal } from "../components/Modal";
 import { stepOptions } from "../components/PublishCard";
@@ -8,21 +8,11 @@ import { api, type LowDonor, type PublishProfile, type Template, type TemplateSe
 import { goTo } from "../lib/nav";
 import { useLoadedSettings, useProfiles, useToasts } from "../lib/store";
 import { setEditingTemplate } from "../lib/templateEdit";
+import { findInTemplate, handleOf } from "../lib/templateSearch";
 
 const SECTION: Record<TemplateSection, string> = { broll: "Рассказы", slides: "Стоковые слайды" };
 
 const stepText = (n: number) => (n <= 1 ? "каждый день" : n === 2 ? "через день" : `раз в ${n} дн.`);
-/** Читаемое имя канала из ссылки: «…/@Имя/videos» → «@Имя»; без «@» — последняя значащая часть адреса. */
-const handleOf = (url: string) => {
-  let raw = url;
-  try {
-    raw = decodeURIComponent(url);
-  } catch {
-    /* оставляем как есть */
-  }
-  const parts = raw.replace(/\/+$/, "").split("/");
-  return parts.find((p) => p.startsWith("@")) ?? parts.filter((p) => !/^(videos|shorts|streams|featured|live|playlists)$/i.test(p)).pop() ?? url;
-};
 const ruDate = (iso: string) => iso.split("-").reverse().slice(0, 2).join(".");
 
 /** Каналы выкладки шаблона: «профиль/канал» → читаемое название. Нет в списке профилей — показываем как есть. */
@@ -41,6 +31,7 @@ export function TemplatesPage({ active }: { active: boolean }) {
   const [launching, setLaunching] = useState<Template | null>(null);
   const [renaming, setRenaming] = useState<Template | null>(null);
   const [low, setLow] = useState<LowDonor[]>([]);
+  const [query, setQuery] = useState("");
   const { profiles } = useProfiles();
   const { push } = useToasts();
   const { flush, replace } = useLoadedSettings();
@@ -82,6 +73,12 @@ export function TemplatesPage({ active }: { active: boolean }) {
     }
   };
 
+  const shown = (items ?? []).flatMap((t) => {
+    const names = channelNames(t.summary.channels, profiles);
+    const found = findInTemplate(query, { name: t.name, channels: names.map((n) => n.channel), competitors: t.summary.competitors.map(handleOf) });
+    return found ? [{ t, names, found }] : [];
+  });
+
   return (
     <div className="page">
       <PageHeader
@@ -106,9 +103,35 @@ export function TemplatesPage({ active }: { active: boolean }) {
           </div>
         </Card>
       ) : (
+        <>
+        {(items ?? []).length > 0 && (
+          <div className="tpl-search">
+            <label className="cp-search">
+              <Search size={14} />
+              <input
+                className="input"
+                placeholder="Название канала или шаблона"
+                aria-label="Поиск шаблона по каналу"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+              />
+              {query && (
+                <button type="button" className="tpl-search-x" onClick={() => setQuery("")} title="Очистить поиск" aria-label="Очистить поиск">
+                  <X size={14} />
+                </button>
+              )}
+            </label>
+            <span className="muted small">{query.trim() ? `Найдено: ${shown.length} из ${items?.length}` : `Шаблонов: ${items?.length}`}</span>
+          </div>
+        )}
+        {items && query.trim() && shown.length === 0 && (
+          <Card>
+            <Empty icon={<Search size={28} />} title="Ничего не нашлось" text={`Нет шаблона с каналом или названием «${query.trim()}».`} />
+          </Card>
+        )}
         <div className="tpl-grid">
-          {(items ?? []).map((t) => {
-            const names = channelNames(t.summary.channels, profiles);
+          {shown.map(({ t, names, found }) => {
             const profilesCount = new Set(t.summary.channels.map((k) => k.split("/")[0])).size;
             const problems = [
               t.summary.competitors.length === 0 ? "нет каналов-конкурентов" : "",
@@ -125,6 +148,14 @@ export function TemplatesPage({ active }: { active: boolean }) {
                     ⚠ {r.left ? `Осталось роликов: ${r.left}` : "Ролики кончились"} — добавь донора
                   </div>
                 ))}
+                {(found.channels.length > 0 || found.competitors.length > 0) && (
+                  <div className="tpl-found" title={[...found.channels, ...found.competitors].join("\n")}>
+                    <Search size={13} />
+                    <span className="ellipsis">
+                      {[found.channels.length ? `Канал: ${found.channels.join(", ")}` : "", found.competitors.length ? `Конкурент: ${found.competitors.join(", ")}` : ""].filter(Boolean).join(" · ")}
+                    </span>
+                  </div>
+                )}
                 <ul className="tpl-lines">
                   <li>
                     <Tv size={14} />
@@ -177,6 +208,7 @@ export function TemplatesPage({ active }: { active: boolean }) {
             );
           })}
         </div>
+        </>
       )}
       {launching && <LaunchDialog tpl={launching} profiles={profiles} onClose={() => setLaunching(null)} onDone={load} />}
       {renaming && <RenameDialog tpl={renaming} onClose={() => setRenaming(null)} onDone={load} />}

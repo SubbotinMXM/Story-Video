@@ -55,6 +55,7 @@ extra — случайный человек, статист, модель или
 Помощники на краю сцены, поддерживающие главного героя, без отдельного акцента и признаков звезды —
 extra, даже если лица плохо видны. Неизвестное имя само по себе не повод для unknown или extra.
 В архивном коллаже артисты отдельных кадров — главные герои, даже если в одном снимке двое или трое. Не путай их с фоновыми статистами.
+Проверь партнёра в паре отдельно, в том числе в профиле. У него своя роль, даже если в названии одно имя.
 Если звезда показана и крупно, и в сцене, отметь КАЖДОЕ её появление как star.
 Не приписывай имена по одному лишь упоминанию в тексте или заголовке. При сомнении — unknown.
 Только JSON: {"roles": ["star", "extra"]}. Одна роль на каждый указанный портрет, без пропусков."""
@@ -202,6 +203,9 @@ def role_block(roles: list[str], reference: bytes = b"", *, name: str = "") -> s
         action = ("SAME public figure, new photograph, preserve gaze and signature features" if role == "star" else
                   "REPLACE this anonymous person with a different individual, new face and hairstyle, same role")
         lines.append(f"{i}. {action}.")
+    if len(roles) > 1 and "star" in roles:
+        lines.append("Check each inset and each partner separately. Never reuse the lead's face for another "
+                     "person. Repeat an identity only where image 1 actually repeats it.")
     if reference and (centers := _centers(reference, len(roles))):
         lines.append(f"Face centers in image 1, measured from top left: {centers}.")
     if name:
@@ -231,6 +235,7 @@ def retry_hint(reason: str) -> str:
     rules = {
         "количество лиц": "Restore every star portrait including small ones. Do not invent extra faces.",
         "случайного": "Use entirely different supporting actors, seen from behind.",
+        "повтор лица": "Use a distinctly different person in the supporting role, never a second lead portrait.",
         "взгляда": "Match each shot separately: copy the precise pupil direction and head tilt for that shot.",
         "сходство": "Use the reference facial proportions and age even in small scene portraits.",
         "внешность": "Restore the exact identities from image 1 in every shot.",
@@ -400,6 +405,15 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     if not stars:
         return ""
     found = [v for v in current if any(float(v @ r) >= faces.HERO_MATCH for r in stars)]
+    # В паре профиль может не дотянуть до HERO_MATCH. Проверяем подмену статиста звездой
+    # по двум совпадениям сразу — с исходным портретом и с его новой фотографией.
+    if check_helpers and len(found) == len(stars):
+        pairs = [(r, f) for r in stars for f in found if float(f @ r) >= faces.HERO_MATCH]
+        for v in current:
+            if any(v is f for f in found):
+                continue
+            if any(min(float(v @ r), float(v @ f)) >= faces.SAME_PERSON for r, f in pairs):
+                return "состав героев изменился — повтор лица звезды вместо другого человека"
     if not matches(stars, found):
         missing = [str(i) for i, (face, role) in enumerate(zip(original, roles), 1)
                    if role == "star" and not any(float(face @ v) >= faces.HERO_MATCH for v in current)]
@@ -425,7 +439,8 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
         if centers := _centers(reference, len(original)):
             layout += f". Центры лиц образца от левого верхнего угла: {centers}."
         layout += (" Если герой показан дважды, отдельно сравни крупный план с крупным планом, "
-                   "а сцену со сценой. Взгляд в них может различаться. Повтор героя не ошибка.")
+                   "а сцену со сценой. Взгляд в них может различаться. Повтор героя не ошибка только там, где это тот же человек на образце. Если другой партнёр "
+                   "получил лицо главного героя, ставь same_look=false.")
     if check_helpers:
         layout += (" Добавь в корень JSON поле helpers_ok: true, если все портреты звёзд и действие "
                    "сохранены, а помощники и статисты заменены. Сравнивай именно лица, сходное положение "

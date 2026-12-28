@@ -271,6 +271,9 @@ export type ReportRow = {
   channel?: string;
   title?: string;
   url?: string;
+  /** Имя картинки нашей обложки (api.reportImageUrl) */
+  cover?: string;
+  cover_unset?: boolean; // обложка сделана, но на YouTube не встала
   when?: string;
   coauthors_ok?: number;
   coauthors_total?: number;
@@ -285,6 +288,8 @@ export type ReportItem = {
   summary: string;
   rows: ReportRow[];
   details: string[];
+  /** Выкладка рерайта: ролик-оригинал, который переделывали */
+  original?: { url: string; id: string; title: string; cover: string } | null;
 };
 export type ReportProblem = {
   id: string;
@@ -466,6 +471,7 @@ export const api = {
   reports: () => request<ReportBrief[]>("GET", "/api/reports"),
   reportUnseen: () => request<Report | null>("GET", "/api/reports/unseen"),
   report: (id: string) => request<Report>("GET", `/api/reports/${id}`),
+  reportImageUrl: (name: string) => `/api/reports/image/${name}`,
   reportSeen: (id: string) => request<{ ok: boolean }>("POST", `/api/reports/${id}/seen`),
   reportFix: (jobs: string[], collabs: boolean) => request<FixOut>("POST", "/api/reports/fix", { jobs, collabs }),
   whatsNew: () => request<WhatsNew>("GET", "/api/whats-new"),

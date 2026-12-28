@@ -2431,6 +2431,14 @@ a.an-channel:hover { text-decoration: underline; }
 .md-save-channels {
   margin-top: 10px;
 }
+.tpl-search { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.tpl-search .cp-search { max-width: 420px; }
+.tpl-search .input { padding-right: 32px; }
+.tpl-search-x { position: absolute; right: 6px; display: flex; padding: 4px; border: 0; background: none; color: var(--text-3); cursor: pointer; }
+.tpl-search-x svg { position: static; pointer-events: auto; }
+.tpl-search-x:hover { color: var(--text); }
+.tpl-found { display: flex; align-items: center; gap: 7px; min-width: 0; margin-bottom: 10px; font-size: 13px; color: var(--accent-text); }
+.tpl-found svg { flex: none; }
 .tpl-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
@@ -2934,6 +2942,19 @@ a.an-channel:hover { text-decoration: underline; }
 .rp-row { display: flex; align-items: center; gap: 9px; padding: 8px 12px 8px 14px; font-size: 13.5px; }
 .rp-row + .rp-row { border-top: 1px dashed var(--border); }
 .rp-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.rp-pub + .rp-pub { border-top: 1px solid var(--border); }
+.rp-cmp { display: grid; grid-template-columns: minmax(0, 1fr) 18px minmax(0, 1fr); gap: 10px; padding: 10px 14px 14px; border-top: 1px dashed var(--border); }
+.rp-cmp.single { grid-template-columns: minmax(0, 340px); }
+.rp-cmp-arrow { align-self: center; color: var(--text-3); }
+.rp-look { display: flex; flex-direction: column; gap: 6px; min-width: 0; color: var(--text); text-decoration: none; }
+.rp-look-label { font-size: 12px; font-weight: 650; color: var(--text-3); }
+.rp-look.ours .rp-look-label { color: var(--accent-text); }
+.rp-look img, .rp-look-none { width: 100%; aspect-ratio: 16 / 9; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); }
+.rp-look img { object-fit: cover; display: block; }
+.rp-look-none { display: flex; align-items: center; justify-content: center; gap: 7px; font-size: 12.5px; color: var(--text-3); }
+.rp-look-note { font-size: 12px; color: var(--warn); }
+.rp-look-title { font-size: 13.5px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+.rp-look[href]:hover .rp-look-title { text-decoration: underline; }
 .rp-row-note { font-size: 12px; color: var(--warn); }
 .rp-link { flex: none; display: inline-flex; align-items: center; gap: 2px; font-size: 12.5px; color: var(--accent-text); text-decoration: none; }
 .rp-link:hover { text-decoration: underline; }
