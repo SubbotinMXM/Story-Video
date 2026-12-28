@@ -1,9 +1,12 @@
 import { useEffect, useState, type DragEvent, type ReactNode } from "react";
 import { AudioLines, FilePlus2, FileText, Link2, Play, Plus, Trash2, Tv, Upload } from "lucide-react";
-import { api, type ChannelStat, type JobIn } from "../lib/api";
+import { api, type ChannelStat, type JobIn, type UsedDonor } from "../lib/api";
 import { useJobs, useLoadedSettings, useToasts } from "../lib/store";
 import { checkLinks, linksOnly } from "../lib/sourceInput";
+import { useEditingTemplate } from "../lib/templateEdit";
+import { handleOf } from "../lib/templateSearch";
 import { DONORS_EVENT, LOW_LEFT } from "./DonorBanner";
+import { DonorUsed } from "./DonorUsed";
 import { Button, Card, Field, NumberInput, PathInput, Select, TextInput, Textarea, Toggle } from "./ui";
 
 export type Section = "broll" | "slides";
@@ -86,6 +89,26 @@ export function useSource(section: Section) {
     const t = window.setTimeout(() => void api.rewriteChannelStats(section).then((r) => setStats(r.channels)).catch(() => undefined), 800);
     return () => window.clearTimeout(t);
   }, [kind, section, channelText, targetsKey]);
+  // сверка «донор уже кормит другой наш канал»: сразу при вводе ссылки и смене каналов выкладки; раз в 30 с — вдруг
+  // за это время поменяли другой шаблон
+  const editing = useEditingTemplate();
+  const editingId = editing?.section === section ? editing.id : "";
+  const [used, setUsed] = useState<{ items: UsedDonor[]; unchecked: string[] }>({ items: [], unchecked: [] });
+  useEffect(() => {
+    setUsed({ items: [], unchecked: [] });
+    if (kind !== "channels" || !channelText.trim()) return;
+    let live = true;
+    const [on, targets] = JSON.parse(targetsKey) as [boolean, string[] | null];
+    const check = () =>
+      void api.donorsUsed(channelText, on ? targets ?? [] : [], editingId).then((r) => live && setUsed(r)).catch(() => undefined);
+    const first = window.setTimeout(check, 400);
+    const again = window.setInterval(check, 30_000);
+    return () => {
+      live = false;
+      window.clearTimeout(first);
+      window.clearInterval(again);
+    };
+  }, [kind, channelText, targetsKey, editingId]);
   const totalLeft = stats.reduce((n, c) => n + c.left, 0);
 
   const prompts = (settings.rewrite_prompts?.length ? settings.rewrite_prompts : meta.rewrite_default_prompts).filter(
@@ -269,7 +292,13 @@ export function useSource(section: Section) {
             invalid={!!channelCheck.error}
             placeholder={"https://www.youtube.com/@канал1\nhttps://www.youtube.com/@канал2"}
           />
+          <DonorUsed items={used.items} />
         </Field>
+        {used.unchecked.length > 0 && (
+          <div className="muted small">
+            Не удалось проверить, занят ли донор: {used.unchecked.map(handleOf).join(", ")} — YouTube не нашёл канал или не ответил.
+          </div>
+        )}
         <Field
           label="Сколько роликов взять"
           hint="Всего за запуск — со всех каналов вместе: с сильного канала может взяться больше, со слабого — ничего; сколько каналов в списке, не важно. Следующий запуск возьмёт следующие по рейтингу — без повторов."

@@ -4,7 +4,8 @@ import { Badge, Button, Card, Empty, Field, NumberInput, PageHeader, Select } fr
 import { Modal } from "../components/Modal";
 import { stepOptions } from "../components/PublishCard";
 import { DONORS_EVENT } from "../components/DonorBanner";
-import { api, type LowDonor, type PublishProfile, type Template, type TemplateSection } from "../lib/api";
+import { DonorUsed } from "../components/DonorUsed";
+import { api, type LowDonor, type PublishProfile, type Template, type TemplateSection, type UsedDonor } from "../lib/api";
 import { goTo } from "../lib/nav";
 import { useLoadedSettings, useProfiles, useToasts } from "../lib/store";
 import { setEditingTemplate } from "../lib/templateEdit";
@@ -31,6 +32,7 @@ export function TemplatesPage({ active }: { active: boolean }) {
   const [launching, setLaunching] = useState<Template | null>(null);
   const [renaming, setRenaming] = useState<Template | null>(null);
   const [low, setLow] = useState<LowDonor[]>([]);
+  const [used, setUsed] = useState<Record<string, UsedDonor[]>>({});
   const [query, setQuery] = useState("");
   const { profiles } = useProfiles();
   const { push } = useToasts();
@@ -38,6 +40,7 @@ export function TemplatesPage({ active }: { active: boolean }) {
 
   const load = useCallback(() => {
     api.rewriteLow().then((r) => setLow(r.items)).catch(() => undefined);
+    api.donorsUsedByTemplates().then((r) => setUsed(r.templates)).catch(() => undefined);
     api.templates().then(setItems).catch((e) => push({ kind: "error", title: "Шаблоны не загрузились", text: (e as Error).message }));
   }, [push]);
   useEffect(() => {
@@ -148,6 +151,7 @@ export function TemplatesPage({ active }: { active: boolean }) {
                     ⚠ {r.left ? `Осталось роликов: ${r.left}` : "Ролики кончились"} — добавь донора
                   </div>
                 ))}
+                <DonorUsed compact items={used[t.id] ?? []} />
                 {(found.channels.length > 0 || found.competitors.length > 0) && (
                   <div className="tpl-found" title={[...found.channels, ...found.competitors].join("\n")}>
                     <Search size={13} />
@@ -210,7 +214,7 @@ export function TemplatesPage({ active }: { active: boolean }) {
         </div>
         </>
       )}
-      {launching && <LaunchDialog tpl={launching} profiles={profiles} onClose={() => setLaunching(null)} onDone={load} />}
+      {launching && <LaunchDialog tpl={launching} used={used[launching.id] ?? []} profiles={profiles} onClose={() => setLaunching(null)} onDone={load} />}
       {renaming && <RenameDialog tpl={renaming} onClose={() => setRenaming(null)} onDone={load} />}
     </div>
   );
@@ -246,7 +250,7 @@ function RenameDialog({ tpl, onClose, onDone }: { tpl: Template; onClose: () => 
 }
 
 /** «Запустить»: сколько роликов, когда начинать, шаг, куда — на этот раз (можно сохранить в шаблон). */
-function LaunchDialog({ tpl, profiles, onClose, onDone }: { tpl: Template; profiles: PublishProfile[]; onClose: () => void; onDone: () => void }) {
+function LaunchDialog({ tpl, used, profiles, onClose, onDone }: { tpl: Template; used: UsedDonor[]; profiles: PublishProfile[]; onClose: () => void; onDone: () => void }) {
   const { push } = useToasts();
   const all = tpl.summary.channels;
   const names = useMemo(() => channelNames(all, profiles), [all, profiles]);
@@ -307,6 +311,7 @@ function LaunchDialog({ tpl, profiles, onClose, onDone }: { tpl: Template; profi
         </>
       }
     >
+      <DonorUsed items={used} />
       <div className="md-grid">
         <Field label="Сколько роликов">
           <NumberInput value={count} onChange={setCount} min={1} max={50} />

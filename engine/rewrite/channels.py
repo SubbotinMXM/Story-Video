@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from dataclasses import asdict, dataclass
 
 import httpx
@@ -39,6 +40,8 @@ LOW_LEFT = 5  # подходящих роликов осталось столь�
 MIN_SEC = {"broll": 10 * 60, "slides": 8 * 60}  # короче — не хватит исходника на нужный объём
 MAX_VIDEOS = 1500  # столько последних роликов канала смотрим (страниц API — MAX_VIDEOS / 50)
 CACHE_FILE = "rewrite_channel_cache.json"
+IDS_FILE = "donor_channel_ids.json"  # @имя → ID канала: чтобы узнать один канал в двух разных ссылках
+NO_ANSWER_SEC = 60  # YouTube не ответил — столько не переспрашиваем
 CACHE_VERSION = 2  # 2: записи прямых эфиров больше не считаются «идёт эфир» (см. is_live_now) — старый кэш читается заново
 ARCHIVE_MAX_SEC = 4 * 3600  # запись эфира длиннее — бесконечная трансляция, не рассказ: не берём
 CACHE_FRESH_SEC = 6 * 3600  # список канала моложе — без запросов
@@ -421,6 +424,54 @@ def _list_ytdlp(url: str) -> tuple[str, str, list[Video]]:
 
 def _cache_key(url: str) -> str:
     return re.sub(r"/(videos|shorts|streams|featured)/?$", "", (url or "").strip().rstrip("/")).lower()
+
+
+_NO_ANSWER: dict[str, float] = {}  # ссылка → когда не удалось узнать канал: не дёргаем YouTube на каждую перерисовку
+
+
+def link_key(url: str) -> str:
+    """Канал из ссылки одинаково для любой записи: «@имя» (хоть %D0…, хоть с /videos) или «uc…»."""
+    try:
+        return unicodedata.normalize("NFC", next(iter(_channel_query(url).values()))).lower()
+    except ChannelError:
+        return _cache_key(url)
+
+
+def known_channels() -> dict[str, tuple[str, str]]:
+    """Каналы, которые программа уже видела: ключ ссылки → (ID, название). Без запросов."""
+    out: dict[str, tuple[str, str]] = {}
+    rows = [(k, r.get("cid"), r.get("title")) for k, r in (read_json(CACHE_FILE, {}) or {}).items()]
+    rows += [(k, r.get("cid"), r.get("title")) for k, r in (read_json(IDS_FILE, {}) or {}).items()]
+    for key, cid, title in rows:
+        if cid:
+            out[link_key(key)] = out[cid.lower()] = (cid, title or "")
+    return out
+
+
+def identify(url: str, keys: list[str], known: dict[str, tuple[str, str]]) -> tuple[str, str]:
+    """→ (ID канала, название): @имя и /channel/UC… одного канала дают один ID. Незнакомую ссылку спрашиваем у
+    YouTube один раз (1 единица квоты) и запоминаем; не ответил — ("", "")."""
+    key = link_key(url)
+    if key in known:
+        return known[key]
+    if keys and time.time() - _NO_ANSWER.get(key, 0) > NO_ANSWER_SEC:
+        api = _Api(keys)
+        api.http.timeout = 8.0
+        try:
+            items = api.get("channels", {"part": "snippet", **_channel_query(url)}).get("items") or []
+            if items:
+                cid, title = items[0]["id"], items[0]["snippet"]["title"]
+                with LOCK:
+                    write_json(IDS_FILE, {**(read_json(IDS_FILE, {}) or {}), key: {"cid": cid, "title": title}})
+                known[key] = known[cid.lower()] = (cid, title)
+                return cid, title
+        except (ChannelError, httpx.HTTPError, OSError) as exc:
+            log(f"Доноры: канал {url} не определить ({exc})")
+        finally:
+            api.close()
+        _NO_ANSWER[key] = time.time()
+    m = re.search(r"/channel/(UC[\w-]{22})", url)
+    return (m.group(1), "") if m else ("", "")
 
 
 def list_channel(url: str, keys: list[str], *, fresh: bool = False) -> tuple[str, str, list[Video]]:

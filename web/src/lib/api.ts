@@ -122,6 +122,8 @@ export type Settings = {
 
 export type ChannelPick = { url: string; channel?: string; taken?: number; left?: number; titles?: string[]; error?: string };
 export type ChannelStat = { title: string; url: string; left: number; at: number };
+/** Донор, которого уже берёт шаблон другого нашего канала (только предупреждение). */
+export type UsedDonor = { url: string; title: string; uses: { template: string; channels: string[] }[] };
 /** Набор «наши каналы ← доноры», где роликов для рерайта почти не осталось. */
 export type LowDonor = {
   name: string;
@@ -451,6 +453,9 @@ export const api = {
     request<{ jobs: Job[]; channels: ChannelPick[]; notes?: string[]; warnings?: string[] }>("POST", "/api/rewrite/channels", { channels, count, params }),
   rewriteChannelStats: (section: string) => request<{ channels: ChannelStat[] }>("GET", `/api/rewrite/channels?section=${section}`),
   rewriteLow: () => request<{ items: LowDonor[] }>("GET", "/api/rewrite/low"),
+  donorsUsed: (text: string, targets: string[], template: string) =>
+    request<{ items: UsedDonor[]; unchecked: string[] }>("POST", "/api/donors/used", { text, targets, template }),
+  donorsUsedByTemplates: () => request<{ templates: Record<string, UsedDonor[]> }>("GET", "/api/donors/used"),
   analytics: () => request<{ channels: AnalyticsRow[]; auto?: AnalyticsAuto }>("GET", "/api/analytics"),
   templates: () => request<Template[]>("GET", "/api/templates"),
   createTemplate: (name: string, section: TemplateSection) => request<Template>("POST", "/api/templates", { name, section }),

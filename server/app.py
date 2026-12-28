@@ -948,6 +948,27 @@ def rewrite_low() -> dict[str, Any]:
     return {"items": donors.low(_job_states())}
 
 
+class DonorsUsedIn(BaseModel):
+    text: str = ""  # поле «Каналы конкурентов» как есть — ещё до сохранения настроек
+    targets: list[str] = []  # каналы выкладки этого запуска
+    template: str = ""  # шаблон, который правится: сам с собой не сравнивается
+
+
+@app.post("/api/donors/used")
+def donors_used(body: DonorsUsedIn) -> dict[str, Any]:
+    """Донор уже кормит другой наш канал? — предупреждение под полем, запуск не запрещает."""
+    from server import donors
+
+    return donors.used(_competitor_links(body.text), body.targets, skip=body.template)
+
+
+@app.get("/api/donors/used")
+def donors_used_by_templates() -> dict[str, Any]:
+    from server import donors
+
+    return {"templates": donors.used_by_templates()}
+
+
 def _donor_warnings(urls: list[str], section: str, targets: list[str]) -> list[str]:
     """После запуска: роликов у доноров этого запуска почти не осталось — сказать сразу."""
     from engine.rewrite.channels import LOW_LEFT, stock

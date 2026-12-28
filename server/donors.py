@@ -67,6 +67,63 @@ def low(jobs: dict | None = None) -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: r["left"])
 
 
+def used(urls: list[str], targets: list[str], *, skip: str = "", known: dict | None = None) -> dict[str, Any]:
+    """Кого из доноров urls уже берут шаблоны ДРУГИХ наших каналов (targets — каналы этого запуска, skip — сам шаблон).
+    → {items: [{url, title, uses: [{template, channels}]}], unchecked: [ссылки, по которым канал не узнать]}.
+    Только сведения: запуск это не запрещает."""
+    from engine.publish import registry
+    from engine.slides.stocks_base import parse_keys
+    from server import templates as tp
+
+    cfg = load_config()
+    keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
+    known = ch.known_channels() if known is None else known
+
+    def ident(url: str) -> tuple[str, str]:
+        cid, title = ch.identify(url, keys, known)
+        return cid or ch.link_key(url), title
+
+    ours = {c.id: c for p in registry.load().values() for c in p.channels}
+    own = set(ch.channel_ids(targets))
+    by_donor: dict[str, list[dict[str, Any]]] = {}
+    for t in tp.listing():
+        s, sec = t.get("settings") or {}, t["section"]
+        if t["id"] == skip:
+            continue
+        theirs = ch.targets_of(s, sec)
+        others = [c for c in theirs if c not in own]
+        if theirs and not others:
+            continue  # тот же наш канал — не «другой»
+        names = [ours[c].name or ours[c].handle if c in ours else c for c in others]
+        labels = [f"{n} {ours[c].handle}" if names.count(n) > 1 and c in ours else n for c, n in zip(others, names)]
+        for donor in {ident(u)[0] for u in _links(str((s.get("rewrite_channels") or {}).get(sec) or ""))}:
+            by_donor.setdefault(donor, []).append({"template": t["name"], "channels": labels})
+    items, unchecked, seen = [], [], set()
+    for url in urls:
+        donor, title = ident(url)
+        if donor in seen:
+            continue
+        seen.add(donor)
+        if by_donor.get(donor):
+            items.append({"url": url, "title": title, "uses": by_donor[donor]})
+        elif not donor.startswith("UC"):
+            unchecked.append(url)
+    return {"items": items, "unchecked": unchecked}
+
+
+def used_by_templates() -> dict[str, list[dict[str, Any]]]:
+    """Те же совпадения для карточек: id шаблона → доноры, которых берут и другие наши каналы."""
+    from server import templates as tp
+
+    known, out = ch.known_channels(), {}
+    for t in tp.listing():
+        s, sec = t.get("settings") or {}, t["section"]
+        urls = _links(str((s.get("rewrite_channels") or {}).get(sec) or ""))
+        if items := used(urls, ch.targets_of(s, sec), skip=t["id"], known=known)["items"]:
+            out[t["id"]] = items
+    return out
+
+
 def warning(row: dict) -> str:
     who = f"«{row['name']}»" if row["name"] else ", ".join(row["channels"])
     donors = ", ".join(d["title"] + (" — автор скрыл или удалил все ролики" if d.get("empty") else "") for d in row["donors"])

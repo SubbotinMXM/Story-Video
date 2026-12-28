@@ -2604,6 +2604,37 @@ a.an-channel:hover { text-decoration: underline; }
   color: var(--bad);
   font-weight: 700;
 }
+.donor-used {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--warn);
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.field .donor-used {
+  margin-top: 8px;
+}
+.donor-used-card {
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 7px 10px;
+}
+.donor-used > svg {
+  flex: none;
+  margin-top: 1px;
+}
+.donor-used > div {
+  min-width: 0;
+}
+.donor-used ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}
 .tpl-banner-text {
   flex: 1;
   min-width: 0;
