@@ -59,6 +59,7 @@ export function RewriteSettingsCard() {
           Здесь — вход в аккаунты и модели.
         </div>
         <div className="grid grid-2">
+          {settings.llm_provider === "service" && (
           <Field
             label="Модель встроенной нейросети"
             hint={`Для рерайта и его проверки. Пусто — как в разделе LLM${meta.rewrite_auto_model ? ` (сейчас: ${meta.rewrite_auto_model})` : ""}. Список — от дешёвых к дорогим`}
@@ -76,6 +77,7 @@ export function RewriteSettingsCard() {
               ))}
             </datalist>
           </Field>
+          )}
           <Field label="Модель Claude" hint="Через Claude Code по подписке. Можно вписать и точное имя модели">
             <input
               className="input mono"
@@ -112,8 +114,8 @@ export function RewriteSettingsCard() {
           description="Claude не смог (нет входа, кончился лимит, ошибка) — пишет Codex, если в него выполнен вход, иначе встроенная нейросеть. Оборвался на середине — начало остаётся, встроенная продолжает с места обрыва. Пока лимит не снимется, следующие ролики сразу идут запасным путём."
         />
         <div className="notice small">
-          <b>Встроенная нейросеть готовит ролик и материалы для выкладки.</b> Подписки Claude и Codex тратятся только на
-          написание текста. Разбор исходника, каркас и проверка идут через встроенную нейросеть при наличии ключа LLM.
+          <b>Проверки, обложки и названия делает исполнитель из раздела LLM.</b> Сейчас это{" "}
+          {settings.llm_provider === "service" ? "сервис по ключу" : "Codex, а если у него кончился лимит — Claude"}.
         </div>
         <div className="grid grid-2">
           <SubAccount

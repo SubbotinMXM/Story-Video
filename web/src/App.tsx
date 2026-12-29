@@ -229,7 +229,7 @@ export default function App() {
     }
   }, [page]);
 
-  const needsSetup = settings && !settings.llm_api_key;
+  const needsSetup = settings && settings.llm_provider === "service" && !settings.llm_api_key;
 
   // «Что нового»: после обновления один раз показываем окно со всем, что человек ещё не видел
   const [news, setNews] = useState<WhatsNew | null>(null);

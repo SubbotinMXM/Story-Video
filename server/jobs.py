@@ -110,7 +110,7 @@ _TRANSIENT = (
     "connection reset", "connection refused", "remoteprotocolerror", "server disconnected",
     "nodename nor servname", "temporary failure in name resolution", "network is unreachable",
     "adspower не отвечает",  # Local API AdsPower под нагрузкой на минуту замолкает — потом отвечает
-    "сервис llm перегружен", "no upstream accounts", "нет связи", "временно не работает", "временно не скачивается",
+    "сервис llm перегружен", "no upstream accounts", "нет связи", "временно не работает", "временно недоступ", "временно не скачивается",
     " 500", " 502", " 503", " 504", " 520", " 521", " 522", " 523", " 524", "cloudflare",
     # YouTube временно ограничил доступ с этого адреса — обычно проходит само через какое-то время
     "подтвердить, что это не робот",

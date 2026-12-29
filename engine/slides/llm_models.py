@@ -1,4 +1,4 @@
-"""Какую модель LLM брать: самая дешёвая по живому прайсу сервиса, недоступна — следующая по цене.
+"""Какую модель LLM брать: самая дешёвая по живому прайсу сервиса и своему реальному расходу, недоступна — следующая по цене.
 
 Два уровня задач:
 - light — простая работа (поисковые запросы кадров, главы, переводы): самая дешёвая модель вообще;
@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -37,7 +38,7 @@ FALLBACK_PRICES: list[tuple[str, float, float]] = [
 ]
 LIGHT_MARKERS = ("luna", "mini", "nano", "lite", "flash")
 # не текстовые модели в общем списке сервиса
-_NOT_TEXT = ("image", "tts", "whisper", "embedding", "dall-e", "sora", "veo")
+_NOT_TEXT = ("image", "tts", "whisper", "embedding", "dall-e", "sora", "veo", "transcribe", "eleven", "voxtral")
 # задачи, где нужна точность; остальные — light
 SMART_LABELS = ("judge", "rewrite_", "theme_context", "story_context", "stars_cast", "ai_prompts", "niche_similar",
                 "niche_verify", "niche_competition", "cover_title", "cover_natural", "rewrite_length")
@@ -82,6 +83,11 @@ def reasoning_for(label: str, vision: bool = False) -> str:
 OUTPUT_WEIGHT = 0.1
 CACHE_SEC = 6 * 3600
 CACHE_FILE = DATA_DIR / "llm_pricing.json"
+# Сколько модель отвечает на самом деле (со скрытыми размышлениями): {модель: [вход, ответ]}. По прайсу glm-5.4 дешевле
+# gpt-6.1-terra, но на тех же проверках писала в 10–20 раз больше и обходилась дороже (журнал 24–28.12.2026)
+SPENT_FILE = Path(os.environ.get("STORY_VIDEO_LLM_SPENT_FILE") or DATA_DIR / "llm_spent.json")
+SPENT_ENOUGH = 50_000  # входных токенов: меньше — судить рано, считаем по OUTPUT_WEIGHT
+SPENT_KEEP = 2_000_000  # больше — старое наполовину забываем: модели меняются
 
 _lock = threading.Lock()
 _memory: dict[str, tuple[float, list[dict]]] = {}
@@ -95,9 +101,43 @@ def is_light(model: str) -> bool:
     return any(m in model.lower() for m in LIGHT_MARKERS)
 
 
+_spent: dict[str, list[int]] | None = None
+
+
+def _spent_all() -> dict[str, list[int]]:
+    global _spent
+    if _spent is None:
+        try:
+            _spent = {str(m): [int(v[0]), int(v[1])] for m, v in json.loads(SPENT_FILE.read_text(encoding="utf-8")).items()}
+        except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError):
+            _spent = {}
+    return _spent
+
+
+def note_spent(model: str, tokens_in: int, tokens_out: int) -> None:
+    """Ответ получен: запомнить, сколько модель потратила на вход и ответ."""
+    if os.environ.get("STORY_VIDEO_LLM_OFFLINE") or not tokens_in:
+        return
+    with _lock:
+        row = _spent_all().setdefault(model, [0, 0])
+        row[0] += int(tokens_in)
+        row[1] += int(tokens_out or 0)
+        if row[0] > SPENT_KEEP:
+            row[:] = [row[0] // 2, row[1] // 2]
+        try:
+            tmp = SPENT_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_spent), encoding="utf-8")
+            tmp.replace(SPENT_FILE)
+        except OSError:
+            pass
+
+
 def _cost(item: dict) -> tuple[float, float]:
+    """Во что модель обходится на деле: цена входа + цена ответа × сколько она обычно отвечает на токен входа."""
+    seen_in, seen_out = _spent_all().get(str(item["model"]), (0, 0))
+    weight = seen_out / seen_in if seen_in >= SPENT_ENOUGH else OUTPUT_WEIGHT
     # при равной цене — у кого дешевле кеш (повторяющиеся инструкции в запросах)
-    return float(item["input"]) + float(item["output"]) * OUTPUT_WEIGHT, float(item.get("cache") or 0)
+    return float(item["input"]) + float(item["output"]) * weight, float(item.get("cache") or 0)
 
 
 def _origin(base_url: str) -> str:
@@ -178,9 +218,27 @@ def pricing(base_url: str, api_key: str, *, refresh: bool = False) -> list[dict]
     return sorted(({"model": m, "input": i, "output": o} for m, i, o in FALLBACK_PRICES), key=_cost)
 
 
+# служебная работа через подписку ChatGPT (llm_client.SUBS_BASE): простое — лёгкая, точное — из настроек
+CODEX_LIGHT = "gpt-6-luna"
+# поток кадров. Замер 29.12.2026 на 24 кадрах: с gpt-6.2-sol совпала 24 из 24, gpt-6-luna — 18 из 24
+CODEX_FRAMES = "gpt-6.1-terra"
+CODEX_SHEET = 12  # кадров на листе: решения те же, что по 6, а запросов вдвое меньше
+CODEX_SMART = ("gpt-6.2-sol", "gpt-6.1-terra")
+
+
+def codex_chain(tier: str) -> list[str]:
+    from engine.core.config import load_config
+
+    own = str(load_config().get("codex_model") or "").strip()
+    smart = list(dict.fromkeys(m for m in (own, *CODEX_SMART) if m))[:2]
+    return smart if tier == "smart" else [CODEX_LIGHT, smart[0]]
+
+
 def chain(base_url: str, api_key: str, tier: str = "light") -> list[str]:
     """Порядок моделей для задачи: первая — основная, дальше — запасные по цене."""
-    models = [i["model"] for i in pricing(base_url, api_key)]
+    if base_url.startswith("codex:"):
+        return codex_chain(tier)
+    models = [i["model"] for i in sorted(pricing(base_url, api_key), key=_cost)]
     if tier == "smart":
         full = [m for m in models if not is_light(m)]
         return full + [m for m in models if is_light(m)] if full else models

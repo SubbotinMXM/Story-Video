@@ -7,6 +7,7 @@ import _isolate  # noqa: F401  (до импорта engine)
 import os
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import httpx
@@ -71,6 +72,39 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(llm_models.tier_of("rewrite_review"), "smart")
         self.assertEqual(llm_models.tier_of("beat_queries_32"), "light")
         self.assertEqual(llm_models.tier_of("chapters"), "light")
+
+
+class RealCostTests(unittest.TestCase):
+    """Дешёвая по прайсу, но многословная модель на деле дороже — берём ту, что обходится дешевле."""
+
+    ITEMS = [{"model": "glm-5.4", "input": 350, "output": 1100}, {"model": "gpt-6.1-sol", "input": 400, "output": 2000}]
+
+    def setUp(self) -> None:
+        import pathlib
+        import tempfile
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = pathlib.Path(folder.name) / "spent.json"
+        for p in (mock.patch.object(llm_models, "SPENT_FILE", self.file), mock.patch.object(llm_models, "_spent", None),
+                  mock.patch.object(llm_models, "pricing", lambda *_a, **_k: list(self.ITEMS)),
+                  mock.patch.dict(os.environ, {"STORY_VIDEO_LLM_OFFLINE": ""})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_talkative_model_goes_last(self) -> None:
+        self.assertEqual(llm_models.chain("u", "k", "smart")[0], "glm-5.4", "расход неизвестен — по прайсу")
+        llm_models.note_spent("glm-5.4", 1000, 5000)
+        self.assertEqual(llm_models.chain("u", "k", "smart")[0], "glm-5.4", "одного ответа мало, чтобы судить")
+        llm_models.note_spent("glm-5.4", 100_000, 77_000)
+        self.assertEqual(llm_models.chain("u", "k", "smart"), ["gpt-6.1-sol", "glm-5.4"])
+
+    def test_remembered_after_restart_and_old_fades(self) -> None:
+        llm_models.note_spent("glm-5.4", 100_000, 77_000)
+        with mock.patch.object(llm_models, "_spent", None):
+            self.assertEqual(llm_models.chain("u", "k", "smart")[0], "gpt-6.1-sol")
+        llm_models.note_spent("m", llm_models.SPENT_KEEP + 2, 10)
+        self.assertLess(llm_models._spent_all()["m"][0], llm_models.SPENT_KEEP)
 
 
 class ClientFallbackTests(unittest.TestCase):
@@ -143,6 +177,196 @@ class ClientFallbackTests(unittest.TestCase):
         out = self._client(handler).complete(label="chapters", system="s", user="u")
         self.assertEqual(seen, ["gpt-6-luna", "gpt-5.6-luna"])
         self.assertEqual(out, "gpt-5.6-luna")
+
+    def test_all_models_denied_is_said_plainly_and_forgotten(self) -> None:
+        """28.12: сервис отказал всем моделям — понятная ошибка, а следующий запрос снова начинает с первой."""
+        up, seen = [], []
+
+        def handler(req):
+            m = __import__("json").loads(req.content)["model"]
+            seen.append(m)
+            if up:
+                return self._ok(m)
+            return httpx.Response(403, json={"error": {"message": "Access denied", "code": "http_403"}})
+
+        c = self._client(handler)
+        with self.assertRaises(llm_client.LLMAccessError) as e:
+            c.complete(label="chapters", system="s", user="u")
+        self.assertIn("отказал во всех моделях", str(e.exception))
+        self.assertGreater(len(seen), 1)
+        up.append(1)
+        self.assertEqual(c.complete(label="chapters", system="s", user="u"), "gpt-6-luna")
+
+    def test_refused_key_is_said_plainly(self) -> None:
+        c = self._client(lambda req: httpx.Response(401, json={"error": {"message": "Invalid API key"}}))
+        with self.assertRaisesRegex(llm_client.LLMAccessError, "не принимает ключ") as e:
+            c.complete(label="chapters", system="s", user="u")
+        from server.report import diagnose
+
+        self.assertEqual(diagnose(str(e.exception))["tag"], "key", "в итогах — про ключ, а не про деньги")
+
+    def _subs(self, answers, ready=("claude_code", "codex")):
+        """Подписки понарошку: answers — {engine: ответ или исключение}; → список вызовов."""
+        from engine.rewrite import engines
+
+        calls = []
+
+        def run(engine, prompt, *, model="", cancel=None, timeout=None, images=None, talk=None, effort="", on_usage=None):
+            calls.append((engine, model, prompt, images))
+            if isinstance(answers[engine], Exception):
+                raise answers[engine]
+            return answers[engine]
+
+        llm_client._no_access.clear()
+        self.addCleanup(llm_client._no_access.clear)
+        for p in (mock.patch.object(engines, "run_sub", run), mock.patch.object(engines, "note_limit", lambda e, x: None),
+                  mock.patch.object(engines, "sub_available", lambda e: e in ready)):
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def test_no_money_goes_to_claude_and_back(self) -> None:
+        """28.12: на dindindon кончились кредиты — выкладка не встаёт, запросы идут в Claude; пополнили — обратно."""
+        calls, asked, up = self._subs({"claude_code": "от Claude", "codex": "от Codex"}), [], []
+
+        def handler(req):
+            asked.append(1)
+            return self._ok("свой") if up else httpx.Response(401, json={"error": {"message": "Invalid API key"}})
+
+        c = self._client(handler)
+        for _ in range(2):
+            self.assertEqual(c.complete(label="chapters", system="s", user="u"), "от Claude")
+        self.assertEqual(len(asked), 1, "в сервис без денег каждый раз не стучимся")
+        self.assertEqual(calls[0][:3], ("claude_code", "haiku", "s\n\n=====\n\nu"))
+        up.append(1)
+        key = (c.base_url, c.api_key)
+        llm_client._no_access[key] = (llm_client.time.monotonic() - 1, "")
+        self.assertEqual(c.complete(label="chapters", system="s", user="u"), "свой")
+
+    def _codex_client(self):
+        c = llm_client.LLMClient(*[llm_client.SUBS_LLM[i] for i in (0, 2, 1)])
+        self.addCleanup(c.close)
+        return c
+
+    def test_service_work_goes_to_codex(self) -> None:
+        """29.12: всё, что делал dindindon, делает Codex; сервис по ключу не трогаем."""
+        calls = self._subs({"claude_code": "от Claude", "codex": "от Codex"})
+        c = self._codex_client()
+        with mock.patch.object(llm_client.LLMClient, "_chat_llm", side_effect=AssertionError("запрос в сервис по ключу")):
+            for label in ("chapters", "rewrite_check", "rewrite_plan", "cover_title"):
+                self.assertEqual(c.complete(label=label, system="s", user="u"), "от Codex")
+            route = []
+            self.assertEqual(c.complete_vision(label="judge", system="s", user_text="u", image_b64="aGk=",
+                                               on_route=route.append), "от Codex")
+        self.assertEqual({x[0] for x in calls}, {"codex"})
+        self.assertEqual(calls[0][1], llm_models.CODEX_LIGHT)
+        self.assertNotEqual(calls[1][1], llm_models.CODEX_LIGHT, "проверка текста — точной моделью")
+        self.assertEqual(calls[-1][3], [(b"hi", "jpg")])
+        models, effort = c.vision_route("judge", None)
+        self.assertEqual(route, [(models[0], effort)], "по этому ответу проверка кадров помнит лист")
+
+    def test_codex_frames_model_and_sheet(self) -> None:
+        from engine.slides import judge_audit
+        from engine.slides.judge import Judge
+        from engine.slides.theme_plan import ThemePlan
+
+        c = self._codex_client()
+        with mock.patch.object(judge_audit, "use_light", lambda: True):
+            self.assertEqual(c.chain("judge_pool", vision=True)[0], llm_models.CODEX_FRAMES)
+        self.assertEqual(Judge(c, ThemePlan()).pool().size, llm_models.CODEX_SHEET)
+
+    def test_codex_runs_lean_and_survives_other_version(self) -> None:
+        """Служебный запрос — без инструментов Codex; версия не знает настроек — обычный запуск, работа не встаёт."""
+        from engine.rewrite import engines
+
+        cmds, spent = [], {}
+
+        class Proc:
+            def __init__(self, cmd, **_kw):
+                self.cmd, self.returncode = cmd, 0
+                cmds.append(cmd)
+
+            def communicate(self, _text, timeout=None):
+                if any("features." in x for x in self.cmd):
+                    self.returncode = 1
+                    return "", "Error: unknown configuration field `features.goals`"
+                Path(self.cmd[self.cmd.index("-o") + 1]).write_text("ответ", encoding="utf-8")
+                return '{"type":"turn.completed","usage":{"input_tokens":7}}', ""
+
+        with (mock.patch.object(engines, "codex_binary", lambda: "codex"), mock.patch.object(engines, "_lean_ok", True),
+              mock.patch.object(engines, "codex_status", lambda: {"logged_in": True}),
+              mock.patch.object(engines.subprocess, "Popen", Proc)):
+            out = engines.run_codex("з", model="m", effort="low", on_usage=spent.update)
+            engines.run_codex("з", model="m", effort="low")
+        self.assertEqual((out, spent), ("ответ", {"input_tokens": 7}))
+        self.assertEqual(len(cmds), 3, "второй раз экономные настройки не пробуем")
+        self.assertEqual(engines._codex_errors('{"type":"thread.started","thread_id":"a429b"}'), "")
+
+    def test_codex_out_claude_helps_then_queue_waits(self) -> None:
+        self._subs({"claude_code": "от Claude", "codex": "от Codex"}, ready=("claude_code",))
+        c = self._codex_client()
+        self.assertEqual(c.complete(label="cover_title", system="s", user="u"), "от Claude")
+        self._subs({"claude_code": "", "codex": ""}, ready=())
+        with self.assertRaisesRegex(llm_client.LLMUnavailable, "временно недоступны") as e:
+            c.complete(label="cover_title", system="s", user="u")
+        from server.jobs import is_transient
+
+        self.assertTrue(is_transient(e.exception), "очередь повторит сама")
+
+    def test_provider_setting(self) -> None:
+        from engine.core.config import _normalize
+        from server.runners import _llm, _rewrite_llm
+
+        cfg = _normalize({})
+        self.assertEqual(_llm(cfg), llm_client.SUBS_LLM, "ключ не нужен")
+        self.assertEqual(_rewrite_llm({**cfg, "rewrite_llm_model": "glm-5.4"}), llm_client.SUBS_LLM)
+        self.assertEqual(_llm({**cfg, "llm_provider": "service", "llm_api_key": "k"})[0], "k")
+
+    def test_every_kind_of_refusal_switches(self) -> None:
+        for resp in (httpx.Response(403, json={"error": {"message": "Access denied"}}),
+                     httpx.Response(402, json={"error": {"message": "insufficient balance"}}),
+                     httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}})):
+            self._subs({"claude_code": "ок", "codex": ""})
+            llm_client._rejected.clear()
+            self.assertEqual(self._client(lambda req, r=resp: httpx.Response(r.status_code, content=r.content))
+                             .complete(label="cover_title", system="s", user="u"), "ок", resp.status_code)
+
+    def test_claude_limit_goes_to_codex_with_picture(self) -> None:
+        from engine.rewrite.engines import RewriteError
+
+        calls = self._subs({"claude_code": RewriteError("лимит", kind="limit"), "codex": "от Codex"})
+        c = self._client(lambda req: httpx.Response(401, json={"error": {"message": "Invalid API key"}}))
+        out = c.complete_vision(label="cover_safety", system="s", user_text="u", image_b64="AAAA")
+        self.assertEqual(out, "от Codex")
+        self.assertEqual([x[0] for x in calls], ["claude_code", "codex"])
+        self.assertEqual(calls[1][3], [(b"\x00\x00\x00", "jpg")])
+
+    def test_nobody_answers(self) -> None:
+        self._subs({}, ready=())
+        c = self._client(lambda req: httpx.Response(401, json={"error": {"message": "Invalid API key"}}))
+        with self.assertRaises(llm_client.LLMAccessError):
+            c.complete(label="cover_title", system="s", user="u")
+        with self.assertRaises(llm_client.LLMUnavailable):
+            c.complete_vision(label="judge_pool", system="s", user_text="u", image_b64="AAAA")
+
+    def test_story_parts_do_not_go_round_in_circles(self) -> None:
+        calls = self._subs({"claude_code": "x", "codex": "x"})
+        c = self._client(lambda req: httpx.Response(401, json={"error": {"message": "Invalid API key"}}))
+        with self.assertRaises(llm_client.LLMAccessError):
+            c.complete(label="rewrite_part_1", system="s", user="u")
+        self.assertEqual(calls, [])
+
+    def test_denied_model_comes_back_later(self) -> None:
+        c = self._client(lambda req: self._ok("ok"))
+        now = llm_client.time.monotonic()
+        llm_client._rejected[(c.base_url, "gpt-6-luna")] = now + 60
+        self.assertNotEqual(c.chain("chapters")[0], "gpt-6-luna")
+        llm_client._rejected[(c.base_url, "gpt-6-luna")] = now - 1
+        self.assertEqual(c.chain("chapters")[0], "gpt-6-luna")
+
+    def test_speech_models_never_write_text(self) -> None:
+        for name in ("mai-transcribe-2.5", "voxtral-mini-transcribe-3-1", "gpt-4o-mini-transcribe", "eleven_v4_turbo"):
+            self.assertTrue(any(x in name for x in llm_models._NOT_TEXT), name)
 
     def test_vision_uses_full_model_and_skips_no_image_models(self) -> None:
         seen = []

@@ -26,6 +26,7 @@ export type ProviderValues = Record<string, unknown>;
 export type Settings = {
   tts_provider: string;
   tts: Record<string, ProviderValues>;
+  llm_provider: "codex" | "service"; // кто делает служебную работу: подписка Codex или сервис по ключу
   llm_api_key: string;
   llm_base_url: string;
   llm_model: string;

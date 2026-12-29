@@ -25,19 +25,26 @@ MAX_DISAGREE = 0.25
 SAMPLE_EVERY = 8  # каждый 8-й лист проверяется ещё и умной моделью
 
 _lock = threading.Lock()
+_mem_from = ""
 _mem: list[list[int]] | None = None  # [[дешёвая приняла, умная приняла], ...]
 _sheets = 0
 _dirty = False
 
 
+def _name() -> str:
+    """У Codex свои модели — и своя история сравнений."""
+    return "judge_audit_codex.json" if cfg_mod.load_config().get("llm_provider") == "codex" else "judge_audit.json"
+
+
 def _file() -> Path:
     override = os.environ.get("STORY_VIDEO_JUDGE_CACHE_DIR")
-    return (Path(override) if override else cfg_mod.DATA_DIR / "cache") / "judge_audit.json"
+    return (Path(override) if override else cfg_mod.DATA_DIR / "cache") / _name()
 
 
 def _load() -> list[list[int]]:
-    global _mem
-    if _mem is None:
+    global _mem, _mem_from
+    if _mem is None or _mem_from != _name():
+        _mem_from = _name()
         try:
             raw = json.loads(_file().read_text(encoding="utf-8"))
             _mem = [[int(a), int(b)] for a, b in raw.get("pairs", [])][-WINDOW:]

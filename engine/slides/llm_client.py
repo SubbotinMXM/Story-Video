@@ -11,12 +11,19 @@ import httpx
 from openai import APIConnectionError, APITimeoutError, Omit, OpenAI
 
 from engine.core import usage
-from engine.core.cancel import CancelledError
+from engine.core.cancel import CancelledError, CancelToken
 from engine.core.logutil import log
 
 DEFAULT_BASE_URL = "https://dindindon.ru/v1"
 # пустая модель — автоматически: самая дешёвая подходящая по прайсу сервиса (engine/slides/llm_models)
 DEFAULT_MODEL = ""
+# «ключ, адрес, модель» служебной работы через подписку: Codex, не смог — Claude; сервис по ключу не нужен
+SUBS_BASE = "codex://chatgpt"
+SUBS_LLM = ("codex", SUBS_BASE, "")
+
+
+def by_codex(cfg: dict) -> bool:
+    return cfg.get("llm_provider") == "codex"
 
 _SAFE_HEADERS = {
     "User-Agent": "curl/8.7.1",
@@ -139,7 +146,11 @@ CONNECT_FAILS_DOWN = 2  # подряд не удалось даже подклю
 _outage_lock = threading.Lock()
 _down_until = 0.0
 _down_logged = False
-_rejected: set[tuple[str, str]] = set()  # (сервис, модель), которую сервис не даёт — до перезапуска
+# (сервис, модель), которую сервис не даёт → до какого времени её не пробуем. Не навсегда: 28.12.2026 dindindon на
+# минуту отказал всем моделям подряд, программа помнила это до перезапуска, и выкладка часами шла в последнюю
+# оставшуюся модель — распознавание речи (400 «Invalid request»)
+REJECT_SEC = 30 * 60
+_rejected: dict[tuple[str, str], float] = {}
 
 # перегруженная модель пропускается 15 минут (21.12.2026: Haiku у dindindon отказывала «перегружена» на каждом
 # кадре — 79 раз за утро, по 1–2 с на кадр и уведомление «×5»); после — снова первой, если дешевле
@@ -243,6 +254,43 @@ def _model_rejected(exc: BaseException) -> bool:
     )
 
 
+def _key_refused(exc: BaseException) -> bool:
+    return getattr(exc, "status_code", None) == 401
+
+
+class LLMAccessError(RuntimeError):
+    """Встроенная нейросеть отказывает ключу (или всем моделям сразу)."""
+
+
+def _access_message(base_url: str, exc: BaseException) -> str:
+    host = base_url.split("//")[-1].split("/")[0]
+    what = "не принимает ключ (ответ 401)" if _key_refused(exc) else "отказал во всех моделях"
+    return (f"Сервис встроенной нейросети {host} {what}. Проверь в кабинете сервиса, что ключ включён и деньги "
+            "не кончились, или поставь другой ключ в Настройки → LLM")
+
+
+# Кончились деньги или отказан ключ — запросы идут в подписки: Claude → Codex (решение владельца 28.12.2026). Столько
+# не стучимся в сервис зря; потом первый же запрос проверяет, не пополнили ли счёт
+NO_ACCESS_SEC = 10 * 60
+_no_access: dict[tuple[str, str], tuple[float, str]] = {}  # (сервис, ключ) → (до какого времени, почему)
+_SUB_SLOTS = threading.Semaphore(3)  # столько программ Claude/Codex одновременно: кадры проверяются пачками
+# сценарий пишут сами подписки, встроенная — их последняя замена: обратно по кругу не ходим
+_NOT_FOR_SUBS = ("rewrite_plan", "rewrite_part", "rewrite_package", "rewrite_hook")
+
+
+def _sub_model(engine: str, label: str, vision: bool) -> str:
+    """Лёгкая модель — массовой проверке кадров и простым задачам (лимит подписки нужен сценариям), точным — из настроек."""
+    from engine.core.config import load_config
+    from engine.slides import llm_models
+
+    cfg = load_config()
+    if engine == "codex":
+        return str(cfg.get("codex_model") or "")
+    if label.startswith("judge") or (not vision and llm_models.tier_of(label) == "light"):
+        return "haiku"
+    return str(cfg.get("claude_model") or "sonnet")
+
+
 class LLMClient:
     def __init__(
         self,
@@ -258,6 +306,7 @@ class LLMClient:
         # сколько ждать, если сервис перегружен; необязательным шагам (главы) — меньше
         self.busy_wait: float = _BUSY_WAIT_SEC
         self._reasoning_ok = True
+        self._sub_cancel = CancelToken()  # закрыли клиента («Стоп») — останавливаем и запущенный Claude/Codex
         # ответ потоком: длинная генерация (рерайт, разбор — 5+ минут) иначе обрывается прокси сервиса
         # (Cloudflare 524 «нет ответа 120 с») и уходит в повторы; поток идёт кусками — соединение живое
         self._stream_ok = True
@@ -272,6 +321,7 @@ class LLMClient:
         log(f"LLM клиент: base_url={url} model={self.model or 'авто (по цене)'}")
 
     def close(self) -> None:
+        self._sub_cancel.cancel()
         try:
             self.client.close()
         except Exception:
@@ -341,10 +391,13 @@ class LLMClient:
 
         tier = llm_models.vision_tier(label) if vision else llm_models.tier_of(label)
         auto = llm_models.chain(self.base_url, self.api_key, tier)
+        if vision and tier == "light" and self.base_url == SUBS_BASE:
+            auto = [llm_models.CODEX_FRAMES, *auto[1:]]
         first = (model or self.model or "").strip()
         models = list(dict.fromkeys([first, *auto] if first else auto)) or ["gpt-6.1-sol"]
         # сервис уже отказал в модели — следующие запросы сразу идут на рабочую
-        alive = [m for m in models if (self.base_url, m) not in _rejected]
+        now = time.monotonic()
+        alive = [m for m in models if _rejected.get((self.base_url, m), 0) <= now]
         return alive or models
 
     def vision_route(self, label: str, model: str | None) -> tuple[tuple[str, ...], str]:
@@ -382,6 +435,88 @@ class LLMClient:
     def _chat(self, label: str, system: str, user, *, model: str | None, vision: bool,
               vision_models: tuple[str, ...] | None = None,
               on_route: Callable[[tuple[str, str]], None] | None = None) -> str:
+        """Codex (запасной Claude) или сервис по ключу; у сервиса кончились деньги или отказан ключ — Claude, потом Codex."""
+        if self.base_url == SUBS_BASE:
+            return self._by_subs(label, system, user, vision=vision, on_route=on_route,
+                                 models=list(vision_models or self.chain(label, model, vision=vision)))
+        key = (self.base_url, self.api_key)
+        until, why = _no_access.get(key, (0.0, ""))
+        if until > time.monotonic() and not label.startswith(_NOT_FOR_SUBS):
+            cause: Exception = LLMAccessError(why)
+        else:
+            try:
+                out = self._chat_llm(label, system, user, model=model, vision=vision, vision_models=vision_models,
+                                     on_route=on_route)
+                _no_access.pop(key, None)
+                return out
+            except Exception as exc:
+                # 429 после всех повторов — тоже сюда: так сервис отвечает и на пустой счёт
+                refused = isinstance(exc, (LLMAccessError, LLMQuotaError)) or getattr(exc, "status_code", None) == 429
+                if not refused or label.startswith(_NOT_FOR_SUBS):
+                    raise
+                cause = exc
+        return self._by_subs(label, system, user, vision=vision, cause=cause, on_route=on_route)
+
+    def _by_subs(self, label: str, system: str, user, *, vision: bool, cause: Exception | None = None,
+                 on_route: Callable[[tuple[str, str]], None] | None = None, models: list[str] | None = None) -> str:
+        """models — служебная работа поручена Codex: его модели по порядку, потом Claude. Иначе замена сервиса по ключу."""
+        import base64
+
+        from engine.core import switches
+        from engine.rewrite.engines import RewriteError, note_limit, run_sub, sub_available
+
+        text, images = user, None
+        if vision:
+            text = "\n".join(p["text"] for p in user if p.get("type") == "text")
+            urls = [p["image_url"]["url"] for p in user if p.get("type") == "image_url"]
+            images = [(base64.b64decode(u.split(",", 1)[1]), "png" if "image/png" in u[:30] else "jpg") for u in urls]
+        prompt = f"{system}\n\n=====\n\n{text}"
+        from engine.slides import llm_models
+
+        effort = ""
+        if models:
+            effort = llm_models.reasoning_for(label, vision=vision) or "medium"
+            tries = [("codex", m) for m in models] + [("claude_code", _sub_model("claude_code", label, vision))]
+        else:
+            tries = [(e, _sub_model(e, label, vision)) for e in switches.SUB_ORDER]
+        for engine, use in tries:
+            if not sub_available(engine):
+                continue
+            t0, spent = time.monotonic(), {}
+            try:
+                with _SUB_SLOTS:
+                    out = run_sub(engine, prompt, model=use, cancel=self._sub_cancel, timeout=10 * 60, images=images,
+                                  effort=effort if engine == "codex" else "", on_usage=spent.update)
+            except RewriteError as exc:
+                note_limit(engine, exc)
+                cause = exc
+                log(f"LLM [{label}]: {switches.name(engine)} не ответил ({str(exc)[:160]})")
+                continue
+            log(f"LLM OK  [{label}] ({int((time.monotonic() - t0) * 1000)} ms) {switches.name(engine)} {use} out_chars={len(out)}"
+                + (f" tokens in={spent.get('input_tokens', 0)} (кеш {spent.get('cached_input_tokens', 0)})"
+                   f" out={spent.get('output_tokens', 0)} (размышл. {spent.get('reasoning_output_tokens', 0)})" if spent else ""))
+            if spent:
+                usage.record(label, int(spent.get("input_tokens") or 0), int(spent.get("cached_input_tokens") or 0),
+                             int(spent.get("output_tokens") or 0))
+            key = (self.base_url, self.api_key)
+            if (not models or engine != "codex") and _no_access.get(key, (0.0, ""))[0] <= time.monotonic():
+                _no_access[key] = (time.monotonic() + NO_ACCESS_SEC, str(cause or "лимит или вход"))
+                switches.report("служебные запросы", "codex" if models else "llm", engine,
+                                str(cause or "Codex недоступен: лимит подписки или нет входа"))
+            if on_route is not None:
+                on_route((use, llm_models.reasoning_for(label, vision=vision)) if engine == "codex" and models else (engine, use))
+            return out.strip()
+        if label.startswith("judge"):  # кадры — локально, как при любом перебое сервиса
+            _report_clip(label)
+            raise LLMUnavailable("Нейросети недоступны — кадры оцениваю локально (CLIP)") from cause
+        if models:  # «временно недоступны» — очередь сама повторит задачу позже
+            raise LLMUnavailable("Codex и Claude временно недоступны (лимит подписки или нет входа)"
+                                 + (f": {str(cause)[:200]}" if cause else "")) from cause
+        raise cause
+
+    def _chat_llm(self, label: str, system: str, user, *, model: str | None, vision: bool,
+                  vision_models: tuple[str, ...] | None = None,
+                  on_route: Callable[[tuple[str, str]], None] | None = None) -> str:
         """Запрос с переходом по моделям: модель недоступна / не понимает картинки — следующая по цене;
         сервис перегружен — пробуем другие модели по кругу, между кругами ждём (не дольше busy_wait)."""
         from engine.slides import llm_models
@@ -433,7 +568,7 @@ class LLMClient:
                     # модели нет у сервиса / не понимает картинки — дальше её не пробуем
                     why = "не понимает картинки" if vision and _image_unsupported(exc) else "недоступна у сервиса"
                     models.remove(use_model)
-                    _rejected.add((self.base_url, use_model))
+                    _rejected[(self.base_url, use_model)] = time.monotonic() + REJECT_SEC
                     idx = idx % len(models)
                     log(f"{tag} [{label}]: модель {use_model} {why} — беру {models[idx]}")
                     from engine.core import switches
@@ -441,6 +576,13 @@ class LLMClient:
                     switches.report(f"запрос «{label}»", use_model, models[idx], f"модель {why}")
                     use_model = models[idx]
                     continue
+                if _key_refused(exc) or _model_rejected(exc):
+                    # отказан ключ или отказали все модели подряд — дело в сервисе/ключе, а не в моделях: отказы забываем,
+                    # следующая попытка снова начнёт с самой дешёвой
+                    for k in [k for k in _rejected if k[0] == self.base_url]:
+                        _rejected.pop(k, None)
+                    log(f"{tag} ERR [{label}] ({ms} ms): {_exc_chain(exc)}")
+                    raise LLMAccessError(_access_message(self.base_url, exc)) from exc
                 busy = _overloaded(exc)
                 connect_fails = connect_fails + 1 if _connect_failure(exc) else 0
                 if connect_fails >= CONNECT_FAILS_DOWN:
@@ -495,6 +637,8 @@ class LLMClient:
             raise RuntimeError(f"Пустой ответ модели {use_model}")
         log(f"{tag} OK  [{label}] ({ms} ms) model={use_model} out_chars={len(content)}{_usage_line(resp, label)}")
         _mark_up()
+        if getattr(resp, "usage", None) is not None:
+            llm_models.note_spent(use_model, resp.usage.prompt_tokens, resp.usage.completion_tokens)
         if on_route is not None:
             on_route((use_model, extra.get("reasoning_effort", "")))
         return content.strip()

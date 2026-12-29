@@ -340,10 +340,44 @@ def _codex_events(out: str) -> tuple[str, dict]:
     return sid, usage
 
 
+# Служебный запрос — только текст и картинка: инструменты и длинная инструкция программиста, которые Codex прикладывает
+# к каждому запросу, не нужны. Замер 29.12.2026: «Скажи ок» — 12,4 тыс. токенов на входе, с этим набором — 3,8 тыс.
+_LEAN_OFF = ("shell_tool", "unified_exec", "plugins", "apps", "multi_agent", "browser_use", "browser_use_external",
+             "in_app_browser", "computer_use", "image_generation", "goals", "tool_suggest", "workspace_dependencies",
+             "view_image", "sleep_tool", "hooks", "skill_mcp_dependency_install", "memories")
+_LEAN_SET = ('web_search="disabled"', "include_permissions_instructions=false", "include_apps_instructions=false",
+             "include_environment_context=false", "skills.include_instructions=false")
+_LEAN_TEXT = "Ты выполняешь одно задание. Ответ — только итоговый текст в том виде, который просит задание."
+_lean_ok = True  # другая версия Codex не знает этих настроек — до перезапуска обычный запуск
+
+
+def _lean_args(folder: Path) -> list[str]:
+    note = folder / "base.md"
+    note.write_text(_LEAN_TEXT, encoding="utf-8")
+    sets = [*_LEAN_SET, *(f"features.{f}=false" for f in _LEAN_OFF), f"model_instructions_file={json.dumps(str(note))}"]
+    return [x for s in sets for x in ("-c", s)]
+
+
+def _codex_errors(out: str) -> str:
+    """Ошибки из журнала codex exec --json (без номеров бесед: «429» в номере — не лимит)."""
+    msgs = []
+    for line in (out or "").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
+            err = ev.get("error")
+            msgs.append(str(ev.get("message") or (err.get("message") if isinstance(err, dict) else err) or ""))
+    return "\n".join(m for m in msgs if m)
+
+
 def run_codex(prompt: str, *, model: str = "", timeout: float = CODEX_TIMEOUT, cancel: CancelToken | None = None,
-              images: list[tuple[bytes, str]] | None = None, talk: Talk | None = None) -> str:
+              images: list[tuple[bytes, str]] | None = None, talk: Talk | None = None, effort: str = "",
+              on_usage: Callable[[dict], None] | None = None) -> str:
     """Один запрос к Codex CLI в фоновом режиме (codex exec) от аккаунта ChatGPT → текст ответа.
     Пустая временная папка и песочница «только чтение»: Codex не видит файлов проекта и ничего не меняет."""
+    global _lean_ok
     binary = codex_binary()
     if binary is None:
         raise RewriteError("Codex не установлен — Настройки → Переписывание → «Установить Codex»", kind="install")
@@ -358,9 +392,12 @@ def run_codex(prompt: str, *, model: str = "", timeout: float = CODEX_TIMEOUT, c
         if talk is not None:  # беседа привязана к папке
             work = talk.folder
         cmd = [binary, "exec", "--skip-git-repo-check", "--sandbox", "read-only",
-               "--json" if talk is not None else "--ephemeral", "--color", "never", "-C", str(work), "-o", str(out_file)]
+               *(["--json"] if talk is not None or effort else []), *([] if talk is not None else ["--ephemeral"]), "--color", "never", "-C", str(work), "-o", str(out_file)]
         if model:
             cmd += ["-m", model]
+        lean = bool(effort) and _lean_ok
+        if effort:  # служебный запрос: без личных настроек Codex (плагины, уведомления) и лишних инструментов
+            cmd += ["--ignore-user-config", "-c", f"model_reasoning_effort={effort}", *(_lean_args(Path(tmp)) if lean else [])]
         for name in _save_images(Path(tmp), images):
             cmd += ["-i", str(Path(tmp) / name)]
         if talk is not None and talk.alive:
@@ -387,7 +424,15 @@ def run_codex(prompt: str, *, model: str = "", timeout: float = CODEX_TIMEOUT, c
             talk.id = sid or talk.id
             cached = int(u.get("cached_input_tokens") or 0)
             _log_tokens("codex", int(u.get("input_tokens") or 0) - cached, cached, u.get("output_tokens"))
+        elif effort and on_usage is not None:
+            on_usage(_codex_events(out)[1])
         return text
+    if effort:
+        if lean and re.search(r"unknown (?:configuration|feature|field|variant)|config\.toml", err or "", re.I):
+            _lean_ok = False
+            log("Codex: эта версия не знает экономных настроек — запускаю обычным способом")
+            return run_codex(prompt, model=model, timeout=timeout, cancel=cancel, images=images, effort=effort, on_usage=on_usage)
+        out = _codex_errors(out)
     why = "\n".join(ln for ln in f"{err}\n{out}".splitlines() if ln.strip() and "Reconnecting" not in ln)[-500:].strip()
     low = why.lower()
     if _LIMIT.search(why) or "usage limit" in low:
@@ -410,12 +455,13 @@ def _codex_reset(text: str) -> float | None:
 
 
 def run_sub(engine: str, prompt: str, *, model: str = "", cancel: CancelToken | None = None,
-            timeout: float | None = None, images: list[tuple[bytes, str]] | None = None, talk: Talk | None = None) -> str:
+            timeout: float | None = None, images: list[tuple[bytes, str]] | None = None, talk: Talk | None = None,
+            effort: str = "", on_usage: Callable[[dict], None] | None = None) -> str:
     """Запрос к сервису по подписке: Claude Code или Codex (images — картинки к заданию)."""
     extra = {**({"timeout": timeout} if timeout else {}), **({"images": images} if images else {}),
              **({"talk": talk} if talk is not None else {})}
     if engine == "codex":
-        return run_codex(prompt, model=model, cancel=cancel, **extra)
+        return run_codex(prompt, model=model, cancel=cancel, **extra, **({"effort": effort, "on_usage": on_usage} if effort else {}))
     return run_claude(prompt, model=model, cancel=cancel, **extra)
 
 

@@ -248,7 +248,10 @@ class Judge:
         """Проверка кадров пула листами по 4 (одна на ролик)."""
         with self._lock:
             if self._batcher is None:
-                self._batcher = PoolBatcher(self)
+                from engine.slides.llm_client import SUBS_BASE
+                from engine.slides.llm_models import CODEX_SHEET
+
+                self._batcher = PoolBatcher(self, size=CODEX_SHEET, wait=6.0) if self.client.base_url == SUBS_BASE else PoolBatcher(self)
             return self._batcher
 
     def close(self) -> None:

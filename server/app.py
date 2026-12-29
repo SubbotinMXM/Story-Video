@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from engine.core import netguard
 from engine.core.config import PROJECT_ROOT, load_config, save_config
 from engine.tts import PROVIDERS, get_provider, provider_options
-from engine.slides.llm_client import DEFAULT_BASE_URL, DEFAULT_MODEL, LLMClient
+from engine.slides.llm_client import DEFAULT_BASE_URL, DEFAULT_MODEL, SUBS_BASE, LLMClient, by_codex
 from engine.slides.paths import RUNS_DIR
 from engine.slides.resume import detect_stage, drop_stock, stock_bytes
 from server import dialogs
@@ -50,6 +50,8 @@ def _rewrite_auto_model() -> str:
     from engine.slides import llm_models
 
     cfg = load_config()
+    if by_codex(cfg):
+        return llm_models.chain(SUBS_BASE, "", "smart")[0]
     if str(cfg.get("llm_model") or "").strip():
         return str(cfg["llm_model"]).strip()
     base = str(cfg.get("llm_base_url") or "").strip() or DEFAULT_BASE_URL
@@ -409,6 +411,13 @@ def ping(service: str) -> dict[str, Any]:
             if not key:
                 raise ValueError("Вставь ключ RoyalTechno")
             return {"ok": True, "message": ai_ping(key)}
+        if service == "llm" and by_codex(cfg):
+            from engine.rewrite.engines import sub_available
+
+            ready = [name for e, name in (("codex", "Codex"), ("claude_code", "Claude")) if sub_available(e)]
+            if not ready:
+                raise ValueError("Codex и Claude сейчас недоступны: нет входа или кончился лимит (Настройки → Переписывание)")
+            return {"ok": True, "message": "Готовы: " + ", ".join(ready)}
         if service == "llm":
             key = str(cfg.get("llm_api_key") or "").strip()
             if not key:

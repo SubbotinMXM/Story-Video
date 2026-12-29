@@ -5,7 +5,7 @@ import { useLoadedSettings } from "../lib/store";
 import { ProviderFields, ProviderPicker, useProvider } from "../components/TtsFields";
 import { RewriteSettingsCard } from "../components/Rewrite";
 import { CoverPromptsCard } from "../components/CoverPrompts";
-import { Button, Card, Field, PageHeader, SecretInput, TextInput, Textarea } from "../components/ui";
+import { Button, Card, Field, PageHeader, SecretInput, Select, TextInput, Textarea } from "../components/ui";
 
 type PingResult = { ok: boolean; message: string } | null;
 
@@ -63,8 +63,28 @@ export function SettingsPage() {
 
       <TtsSettings />
 
-      <Card title="LLM" description="OpenAI-совместимый API: тема ролика и поисковые запросы для стоков">
+      <Card title="LLM" description="Проверка текста и кадров, обложки, названия, темы, ответы на комментарии">
         <div className="grid grid-2">
+          <Field
+            label="Кто выполняет"
+            span
+            hint={
+              settings.llm_provider === "service"
+                ? "Запросы платные, по ключу сервиса. Кончились деньги — работу подхватят Claude и Codex"
+                : "По подписке ChatGPT, ключ не нужен. Кончился лимит Codex — выполняет Claude. Вход — ниже, в «Переписывании сценариев»"
+            }
+          >
+            <Select
+              value={settings.llm_provider}
+              onChange={(v) => update({ llm_provider: v === "service" ? "service" : "codex" })}
+              options={[
+                { value: "codex", label: "Codex (подписка ChatGPT)" },
+                { value: "service", label: "Сервис по ключу" },
+              ]}
+            />
+          </Field>
+          {settings.llm_provider === "service" && (
+            <>
           <Field label="API key" span>
             <SecretInput value={settings.llm_api_key} onChange={(v) => update({ llm_api_key: v })} placeholder="sk-…" />
           </Field>
@@ -90,6 +110,8 @@ export function SettingsPage() {
               ))}
             </datalist>
           </Field>
+            </>
+          )}
         </div>
         <PingButton service="llm" label="Проверить LLM" />
       </Card>

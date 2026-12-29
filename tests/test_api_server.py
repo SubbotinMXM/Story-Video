@@ -154,6 +154,7 @@ class JobValidationTests(ApiTestCase):
         self.assertIn("от 1 до 12", body["detail"])
 
     def test_slides_need_llm_key(self) -> None:
+        self.client.patch("/api/settings", json={"llm_provider": "service"})
         code, body = self.add_job("slides_full", {"text": "", "audio": str(self.audio)})
         self.assertEqual(code, 400)
         self.assertIn("LLM", body["detail"])

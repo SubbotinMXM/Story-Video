@@ -9,6 +9,8 @@ os.environ["STORY_VIDEO_NO_OUTPUT_DIR"] = "1"
 os.environ.setdefault("STORY_VIDEO_DESKTOP", tempfile.mkdtemp(prefix="story-video-desktop-"))
 # прайс моделей LLM — встроенный: тесты не ходят в сеть и не пишут data/llm_pricing.json
 os.environ["STORY_VIDEO_LLM_OFFLINE"] = "1"
+# реальный расход моделей — во временный файл: порядок моделей в тестах не зависит от этого Mac
+os.environ["STORY_VIDEO_LLM_SPENT_FILE"] = os.path.join(tempfile.mkdtemp(prefix="story-video-spent-"), "s.json")
 # главы оригиналов (для переводов роликов) — во временную папку, не в data/chapters
 os.environ["STORY_VIDEO_CHAPTERS_DIR"] = tempfile.mkdtemp(prefix="story-video-chapters-")
 # учёт выкладки (обложки, даты, каналы) — во временную папку, не в data/publish

@@ -25,7 +25,7 @@ from engine.slides.dub_stage import source_language, start_dub
 from engine.slides.music import track_path, usable
 from engine.slides.publish import lang_suffix
 from engine.slides.full_pipeline import FullRunRequest, run_full_pipeline
-from engine.slides.llm_client import DEFAULT_BASE_URL, DEFAULT_MODEL
+from engine.slides.llm_client import DEFAULT_BASE_URL, DEFAULT_MODEL, SUBS_LLM, by_codex
 from engine.slides.media_pipeline import MediaRequest, run_media_stage, stock_keys_from_config
 from engine.slides.paths import RUNS_DIR, SCRIPT_NAME, SOURCE_NAME, new_run_dir
 from engine.slides.render_pipeline import RenderRequest, run_render_stage
@@ -98,6 +98,8 @@ def _audio(raw: str | None) -> Path | None:
 
 
 def _llm(cfg: dict) -> tuple[str, str, str]:
+    if by_codex(cfg):
+        return SUBS_LLM
     key = _s(cfg, "llm_api_key")
     if not key:
         raise ValueError("Нужен ключ LLM (Настройки → LLM)")
@@ -107,7 +109,7 @@ def _llm(cfg: dict) -> tuple[str, str, str]:
 def _rewrite_llm(cfg: dict) -> tuple[str, str, str] | None:
     """Встроенная нейросеть для рерайта и его проверки: своя модель из «Переписывания», пусто — общая (LLM)."""
     llm = _llm_opt(cfg)
-    own = _s(cfg, "rewrite_llm_model")
+    own = "" if by_codex(cfg) else _s(cfg, "rewrite_llm_model")
     return (llm[0], llm[1], own) if llm and own else llm
 
 
@@ -279,7 +281,7 @@ def _slides_result(render, extra: list[str] | None = None) -> dict[str, Any]:
 # уже запущенные это не задевает. Живыми остаются только ключи и адреса сервисов (исправленный ключ — сразу).
 SETTINGS_KEY = "_settings"
 _LIVE_KEYS = frozenset({
-    "llm_api_key", "llm_base_url", "llm_model", "pexels_api_keys", "pixabay_api_keys", "unsplash_api_keys", "tmdb_api_keys",
+    "llm_provider", "llm_api_key", "llm_base_url", "llm_model", "pexels_api_keys", "pixabay_api_keys", "unsplash_api_keys", "tmdb_api_keys",
     "youtube_api_keys", "royaltechno_api_key", "claude_model", "codex_model", "rewrite_llm_model",
     "adspower_url", "adspower_api_key",
     "stars_notes",  # уточнения о героях: вписал после вопроса программы — «Продолжить» их учтёт

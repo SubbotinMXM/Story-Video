@@ -18,7 +18,9 @@ DEFAULTS: dict[str, Any] = {
     # озвучка: выбранный сервис и настройки каждого сервиса (см. engine/tts)
     "tts_provider": "lumean",
     "tts": {},
-    # LLM
+    # LLM: кто делает служебную работу (проверки текста и кадров, обложки, названия, темы, ответы) —
+    # "codex" (подписка ChatGPT, запасной Claude; решение владельца 29.12.2026) или "service" (сервис по ключу ниже)
+    "llm_provider": "codex",
     "llm_api_key": "",
     "llm_base_url": "",
     "llm_model": "",
@@ -241,6 +243,8 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
     for key in DEFAULTS:
         if key in raw and raw[key] is not None:
             cfg[key] = raw[key]
+    if cfg["llm_provider"] not in ("codex", "service"):
+        cfg["llm_provider"] = DEFAULTS["llm_provider"]
     try:
         if float(cfg.get("ai_budget_usd")) > 0.5:
             # потолок AI на ролик — 50 центов; старое значение ($1) — к новому по умолчанию
