@@ -8,6 +8,8 @@ import threading
 from collections import deque
 from typing import Any
 
+from server.plain import clean, log_line
+
 LOG_BACKLOG = 1000
 
 
@@ -29,6 +31,12 @@ class EventHub:
             self._subs = [(lp, q) for lp, q in self._subs if q is not queue]
 
     def publish(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "log":
+            data = {**data, "line": log_line(str(data.get("line") or ""))}
+            if not data["line"]:
+                return
+        else:
+            data = clean(data)
         if kind == "log":
             with self._lock:
                 self.logs.append(data)

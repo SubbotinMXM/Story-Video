@@ -406,6 +406,10 @@ class JobManager:
             _remove_owned_dir(job)
         self._save()
         hub.publish("job_removed", {"id": job_id})
+        from server import attention
+
+        attention.forget_job(job_id)
+        hub.publish("attention", {})
         log(f"Сброс: {job.title}")
         return True
 
@@ -683,8 +687,17 @@ class JobManager:
             job.finished = time.time()
             self._save()
             self._emit(job)
+            self._attention(job)
             self._count_for_notice(job)
             self._notify()  # исполнитель свободен — проверить сон и очередь
+
+    @staticmethod
+    def _attention(job: Job) -> None:
+        """Список «Требует внимания»: что не вышло — открыть, что исправилось — закрыть."""
+        from server import attention
+
+        attention.observe(job.stored())
+        hub.publish("attention", {})
 
     WAIT_BLOCK_SEC = 20 * 60.0  # ждущая автоповтора задача дольше — очередь «закончила», итог не ждёт
     NOTICE_MIN_SEC = 45.0  # быстрые задачи (секунды) не стоят уведомления — пользователь ещё у окна
@@ -999,6 +1012,14 @@ def get_manager() -> JobManager:
 
         if os.environ.get("STORY_VIDEO_NO_BACKGROUND"):
             return manager  # тесты: фоновых проверок нет
+        try:  # «Требует внимания»: при первом запуске список собирается по журналу задач
+            from server import attention
+
+            with manager._lock:
+                past = [j.stored() for j in manager._jobs]
+            attention.backfill(past)
+        except Exception as exc:  # noqa: BLE001
+            log(f"«Требует внимания»: список по журналу не собрался ({exc})")
         try:
             with manager._lock:
                 states = [dict(j.state) for j in manager._jobs if j.kind == "publish"]

@@ -3134,3 +3134,15 @@ a.an-channel:hover { text-decoration: underline; }
   .cmp-form, .cmp-details { grid-template-columns: 1fr; }
   .cmp-keys { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ---------- «Требует внимания» ---------- */
+.att-btn { color: var(--warn); font-weight: 600; }
+.att-btn.bad { color: var(--bad); }
+.att-btn b { margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 999px; background: var(--warn-soft); text-align: center; font-variant-numeric: tabular-nums; }
+.att-btn.bad b { background: var(--bad-soft); }
+.att-banner { border-color: var(--bad); background: var(--bad-soft); color: var(--text); }
+.att-banner > svg, .att-blocked > svg { flex: none; color: var(--bad); }
+.att-banner .tpl-banner-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.att-banner .btn { flex: none; }
+.att-blocked { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border: 1px solid var(--bad); border-radius: 12px; background: var(--bad-soft); font-size: 13.5px; }
+.rp-card-actions a.btn { text-decoration: none; }

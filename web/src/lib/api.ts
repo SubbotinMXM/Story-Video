@@ -412,14 +412,30 @@ export interface SubStatus {
 }
 export type SubAction = "login" | "switch" | "logout";
 
+/** Нерешённая проблема («Требует внимания»): живёт, пока её не исправят. */
+export type AttentionItem = {
+  counts: boolean; // держит запуск новых роликов; сеть и доступ к профилям — нет
+  id: string; kind: "upload" | "cover" | "date" | "job" | "account"; cause: string; title: string; text: string; steps: string[];
+  labels: string[]; url: string; publish_at: string; job_id: string; opened: number;
+  work: "" | "running" | "waiting"; urgent: boolean; hours_left: number | null; can_fix: boolean;
+};
+export type Attention = {
+  items: AttentionItem[]; count: number; limit: number; blocked: boolean; urgent: number;
+};
+
 async function request<T>(method: string, url: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method,
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("Программа не отвечает. Проверьте, что Story Video запущена, и попробуйте ещё раз.");
+  }
   if (!res.ok) {
-    let detail = `${res.status} ${res.statusText}`;
+    let detail = "Программа не смогла выполнить действие. Попробуйте ещё раз, подробности записаны в файл журнала.";
     try {
       const data = await res.json();
       if (typeof data?.detail === "string") detail = data.detail;
@@ -488,6 +504,8 @@ export const api = {
   ping: (service: string) =>
     request<{ ok: boolean; message: string }>("POST", `/api/ping/${service}`),
   addJobs: (items: JobIn[]) => request<Job[]>("POST", "/api/jobs", items),
+  attention: () => request<Attention>("GET", "/api/attention"),
+  resolveAttention: (id: string) => request<{ ok: boolean }>("POST", "/api/attention/resolve", { id }),
   cancelJob: (id: string) => request<{ ok: boolean }>("POST", `/api/jobs/${id}/cancel`),
   resumeJob: (id: string) => request<Job>("POST", `/api/jobs/${id}/resume`),
   publishPlaylist: (channel_id: string, playlist: string) =>

@@ -25,6 +25,7 @@ import { JobsPanel } from "./components/JobsPanel";
 import { WhatsNewDialog } from "./components/WhatsNew";
 import { UpdateButton } from "./components/UpdateButton";
 import { RoyalBadge } from "./components/RoyalBadge";
+import { AttentionBanner, AttentionHost } from "./components/Attention";
 import { ReportHost } from "./components/ReportDialog";
 import { NetBanner } from "./components/NetBanner";
 import { NexLevBanner } from "./components/NexLevBanner";
@@ -317,6 +318,7 @@ export default function App() {
             </div>
           ))}
           <SaveIndicator />
+          <AttentionHost />
           <ReportHost />
           <RoyalBadge />
           <UpdateButton />
@@ -367,6 +369,7 @@ export default function App() {
       )}
       <main className="content">
         <NetBanner />
+        <AttentionBanner />
         <NexLevBanner />
         <DonorBanner />
         {editing && (

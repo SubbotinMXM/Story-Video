@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 import re
 import shutil
 import subprocess
@@ -12,12 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from engine.core import netguard
 from engine.core.config import PROJECT_ROOT, load_config, save_config
+from engine.core.logutil import log
 from engine.tts import PROVIDERS, get_provider, provider_options
 from engine.slides.llm_client import DEFAULT_BASE_URL, DEFAULT_MODEL, SUBS_BASE, LLMClient, by_codex
 from engine.slides.paths import RUNS_DIR
@@ -25,11 +29,31 @@ from engine.slides.resume import detect_stage, drop_stock, stock_bytes
 from server import dialogs
 from server.events import hub
 from server.jobs import get_manager
+from server.plain import PlainJSON, clean
 from server.runners import MAX_COPIES
 
 WEB_DIST = PROJECT_ROOT / "web" / "dist"
 
-app = FastAPI(title="Story Video")
+app = FastAPI(title="Story Video", default_response_class=PlainJSON)  # тексты ошибок — на понятном русском
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(_request: Request, exc: StarletteHTTPException) -> PlainJSON:
+    text = {404: "Не найдено: возможно, запись уже удалена", 405: "Действие не поддерживается этой версией программы"}
+    detail = text.get(exc.status_code, exc.detail) if exc.detail in ("Not Found", "Method Not Allowed") else exc.detail
+    return PlainJSON({"detail": detail}, status_code=exc.status_code, headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def bad_request(_request: Request, exc: RequestValidationError) -> PlainJSON:
+    log(f"Запрос не разобран: {exc.errors()}")
+    return PlainJSON({"detail": "Не все поля заполнены верно. Обновите страницу и попробуйте ещё раз"}, status_code=422)
+
+
+@app.exception_handler(Exception)
+async def crashed(request: Request, exc: Exception) -> PlainJSON:
+    log(f"Сбой {request.method} {request.url.path}: " + "".join(traceback.format_exception(exc)))
+    return PlainJSON({"detail": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
 STAGE_LABELS = {
     "none": "пусто",
@@ -660,6 +684,38 @@ def reports_fix(body: FixIn) -> dict[str, Any]:
     return {"resumed": resumed, "collabs": queued_collabs, "errors": errors}
 
 
+BLOCKED = 423  # накопились нерешённые проблемы
+
+
+def _check_blocked() -> None:
+    """Новую генерацию не запускаем, пока не исправлены накопившиеся проблемы."""
+    from server import attention
+
+    why = attention.blocked_text(get_manager().list())
+    if why:
+        raise HTTPException(BLOCKED, why)
+
+
+@app.get("/api/attention")
+def attention_list() -> dict[str, Any]:
+    """Проблемы, которые ждут решения, и остановлен ли из-за них запуск новых роликов."""
+    from server import attention
+    from server.jobs import _channel_names
+
+    return attention.snapshot(get_manager().list(), _channel_names)
+
+
+class ResolveIn(BaseModel):
+    id: str
+
+
+@app.post("/api/attention/resolve")
+def attention_resolve(body: ResolveIn) -> dict[str, bool]:
+    from server import attention
+
+    return {"ok": attention.resolve(body.id)}
+
+
 @app.get("/api/jobs")
 def list_jobs() -> list[dict[str, Any]]:
     return get_manager().list()
@@ -684,6 +740,7 @@ def rewrite_channels(body: ChannelsIn) -> dict[str, Any]:
     cfg = load_config()
     keys = parse_keys(cfg.get("youtube_api_keys") or cfg.get("youtube_api_key"))
     section = str(body.params.get("section") or "broll")
+    _check_blocked()
     targets = targets_of(cfg, section)
     states = _job_states()
     items: list[JobIn] = []
@@ -856,6 +913,7 @@ def templates_launch(tid: str, body: TemplateLaunchIn) -> dict[str, Any]:
     step = clamp_step(body.step or cfg.get(f"{sec}_publish_step") or 1)
     cfg[f"{sec}_publish_step"] = step
     notes: list[str] = []
+    _check_blocked()  # до сохранения каналов в шаблон: отказ ничего не меняет
     if body.channels is not None:
         cfg[f"{sec}_publish_channels"] = [c for c in body.channels if c]
         if body.save_channels:
@@ -1028,6 +1086,10 @@ def add_jobs(items: list[JobIn]) -> list[dict[str, Any]]:
     if dups:
         names = "\n".join(f"• {d['title']} — {d['status']}" for d in dups)
         raise HTTPException(409, f"Эти ролики уже переписывались:\n{names}")
+    from server.attention import NEW_KINDS
+
+    if any(i.kind in NEW_KINDS for i in items):
+        _check_blocked()
     out = _enqueue(items)
     _reserve_links(out)
     return out
@@ -1155,7 +1217,7 @@ async def events(request: Request) -> StreamingResponse:
                 "logs": list(hub.logs),
                 "net": netguard.snapshot(),
             }
-            yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps(clean(snapshot), ensure_ascii=False)}\n\n"
             while not await request.is_disconnected():
                 try:
                     payload = await asyncio.wait_for(queue.get(), timeout=15)
