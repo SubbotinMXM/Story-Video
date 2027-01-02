@@ -2460,6 +2460,25 @@ def _fit_collab_save(page, save) -> None:
         page.wait_for_timeout(500)
 
 
+def _find_collaborator(page, search, channel, cancel):
+    """Studio иногда оставляет выдачу по первой букве. Повторяем поиск по ID, сверяем полный адрес."""
+    handle = channel.handle
+    if not handle:
+        raise StudioError("у соавтора не задан адрес канала")
+    items = page.locator("#collaborators-dialog #channel-results-container tp-yt-paper-item:visible")
+    item = items.filter(has_text=re.compile(r"(?<!@)" + re.escape(handle) + r"(?=\s|[·•]|$)", re.I)).first
+    for query in dict.fromkeys([handle, channel.id]):
+        if not query:
+            continue
+        _type_into(page, search, query, cancel)
+        try:
+            item.wait_for(timeout=15000)
+            return item
+        except Exception:
+            _act(cancel)
+    raise StudioError(f"соавтор {handle} не нашёлся в поиске (или исчерпан лимит приглашений)")
+
+
 def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelToken | None = None) -> dict[str, str]:
     """На странице видео: «Invite a collaborator» → каждый соавтор по @адресу → «Create link» (ссылка-приглашение)
     → «Save» в окне и на странице. → {ключ соавтора: ссылка}. Ссылка становится рабочей после сохранения."""
@@ -2519,13 +2538,7 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
             log(f"Соавтор {handle} уже стоит в ролике — пропускаю")
             links[co.key] = ""
             continue
-        _type_into(page, search, handle, cancel)
-        item = page.locator("#collaborators-dialog #channel-results-container tp-yt-paper-item:visible").filter(
-            has_text=handle).first
-        try:
-            item.wait_for(timeout=15000)
-        except Exception:
-            raise StudioError(f"соавтор {handle} не нашёлся в поиске (или исчерпан лимит приглашений)") from None
+        item = _find_collaborator(page, search, co.channel, cancel)
         _act(cancel)
         human.click(page, item)
         # канал, с которым соавторство уже было принято раньше, Studio сразу ставит «Active collaborator» —

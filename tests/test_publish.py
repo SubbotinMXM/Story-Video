@@ -288,6 +288,21 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(youtube._comment_key(shown), youtube._comment_key(self.TEXT))
 
 
+class CollaboratorSearchTests(unittest.TestCase):
+    def test_stale_results_retry_by_id_and_still_require_the_handle(self):
+        page, search = mock.Mock(), mock.Mock()
+        channel = mock.Mock(handle="@ЗвездныеСекреты-д5с", id="UC123")
+        items = page.locator.return_value
+        item = items.filter.return_value.first
+        item.wait_for.side_effect = [TimeoutError(), None]
+        with mock.patch.object(youtube, "_type_into") as enter:
+            self.assertIs(youtube._find_collaborator(page, search, channel, None), item)
+        self.assertEqual([c.args[2] for c in enter.call_args_list], [channel.handle, channel.id])
+        pattern = items.filter.call_args.kwargs["has_text"]
+        self.assertTrue(pattern.search("Канал" + channel.handle + " • 500"))
+        self.assertFalse(pattern.search(channel.handle + "2"))
+
+
 class UploadWaitTests(unittest.TestCase):
     def test_finished_only_on_full_upload(self) -> None:
         self.assertTrue(youtube._upload_finished("Upload complete ... Processing will begin shortly"))
