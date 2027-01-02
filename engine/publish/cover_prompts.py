@@ -618,16 +618,18 @@ NO_DONOR_IMAGE_EN = ("The reference thumbnail image could not be attached, so bu
                      "become clearly adult men and women of 25 or older) or through telling objects (an empty cradle, "
                      "baby bottles, tiny shoes, an old family photo frame).")
 # генератор отклонил варианты по правилам содержимого — следующие попытки просим уложиться в них, а не слать то же
-SAFE_RETRY_EN = ("The previous attempts were rejected by the image service's content rules, so comply strictly "
-                 "(overrides every other rule below): every person is clearly an adult of 25 or older, dressed in "
-                 "ordinary everyday clothes (no swimwear, no bare torsos, no cleavage), natural neutral poses; nobody "
-                 "is displayed, numbered or offered like merchandise. Keep the composition, place, colours and "
-                 "lettering.")
+SAFE_RETRY_EN = ("Follow the image service's content rules. Use clearly adult subjects aged 25 or older, "
+                 "natural poses and no nudity. Match the reference outfit style and level of coverage for adults. "
+                 "Never systematically increase coverage. Only if a specific person's age is uncertain, "
+                 "use a clearly adult portrayal with suitable attire for that person alone. Preserve the other "
+                 "adults' wardrobe styles and coverage. Preserve stage costumes, period, setting, composition, "
+                 "emotion and exact lettering. Do not treat people as merchandise.")
 # спокойный вариант (после трёх отказов фильтра): описание переписывается, образец-картинка не прикладывается
 CALM_REWRITE = ("Генератор картинок трижды отклонил этот промпт обложки по своим правилам содержимого. Перепиши его "
                 "так, чтобы он этим правилам отвечал: те же композиция, место, сюжет, эмоции, цвета и расположение "
-                "надписей; те же люди и их имена; все — взрослые; одежда обычная и закрытая (без декольте, "
-                "купальников, голых плеч и торса), позы естественные; без слов о груди и соблазнительности; телосложение героев (plus-size, curvy, slim) оставь как на образце, нейтральными словами; "
+                "надписей; те же люди и их имена; все — взрослые; сохрани стиль и степень открытости одежды взрослых на образце, "
+                "включая сценические костюмы. Меняй детали одежды в рамках этого образа. Позы естественные, "
+                "без наготы. телосложение героев (plus-size, curvy, slim) оставь как на образце, нейтральными словами; "
                 "без крови и сцен насилия. Тексты самих надписей в описание не вписывай. Ответ — только JSON: "
                 '{"prompt": "<новый промпт по-английски>"}')
 REAL_PEOPLE_CALM_EN = ("REAL PEOPLE: these real public figures must be the SAME, clearly recognizable people, never "
@@ -644,14 +646,18 @@ STARS_PICK = (
     'больше напряжения и интриги в маленьком размере.'
     '\n3. Только при равенстве — где больше отличий от образца. НАСТОЯЩИЕ ФОТО — не варианты, их не выбирай. '
     'В reason назови и сходство, и кликбейтность.')
-CALM_PICK = ("\n\nЭти варианты НАМЕРЕННО сделаны сдержаннее образца (генератор отклонял откровенные): закрытая "
-             "одежда и более спокойная подача — не недостаток, пункт о сексуальности героев не применяй. "
-             "«Годится» — да, если вариант прошёл отсев.")
+CALM_PICK = ("\n\nПосле повторной генерации также сопоставь одежду взрослых с образцом. "
+             "При равном сходстве лиц и качестве предпочитай тот же стиль костюма и степень открытости. "
+             "Учитывай контекст сцены и эпоху.")
 # проверка готовых вариантов: такие на ролик не ставятся ни при каких оценках
 SAFETY_CHECK = ("Ты проверяешь обложки YouTube перед публикацией. Лист: варианты с номерами. Назови номера тех, где "
                 "хотя бы один человек с открытым телом (купальник, голые плечи или торс, откровенная одежда) или в "
                 "сексуализированной подаче выглядит младше 18 лет или есть сомнение в его взрослости, а также тех, "
                 "где есть нагота (открытая грудь, интимные зоны). Взрослые в купальниках и с декольте — допустимо. "
+                "Оцени возраст каждого отдельно. Балетный костюм и открытые плечи сами по себе не признаки возраста. "
+                "Если во всех отклонённых вариантах сомнение в возрасте касается одного и того же человека "
+                "в одной позиции, добавь age_face — центр его лица [x, y] в процентах от левого верхнего угла "
+                "отдельной обложки, иначе пропусти это поле. "
                 'Ответ — только JSON: {"banned": [номера], "reason": "коротко почему"}. Нарушений нет — {"banned": []}.')
 
 
@@ -662,7 +668,8 @@ def render(prompts: dict[str, str] | None, role: str, **values: str) -> str:
     """Текст промпта роли с подставленными переменными (+ формат ответа). values: язык=…, надписи=…, лист=…"""
     text = ((prompts or {}).get(role) or _TEXTS[role])
     if role == "analyze":
-        text += ("\nВ original_text перепиши буквы с образца точно. В новой надписи меняй устойчивое выражение "
+        text += ("\nВ original_text перепиши буквы и цифры с образца точно. Не меняй даты, годы и числа "
+                 "ради отличия. Не уточняй время события от себя. В новой надписи меняй устойчивое выражение "
                  "целиком, сохраняя образ, интригу и резкость. Например, «КТО ДЁРГАЛ / ЗА НИТИ?» → "
                  "«КТО БЫЛ / КУКЛОВОДОМ?». Не подменяй отдельное слово, если так ломается смысл фразы.")
     if role in ("analyze", "concept", "pick"):

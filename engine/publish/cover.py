@@ -172,12 +172,38 @@ def _ask_text(llm, label: str, system: str, user: str) -> dict:
         client.close()
 
 
+def _complete_check(label: str, data: dict, user: str) -> bool:
+    if label == "cover_safety":
+        return isinstance(data.get("banned"), list) and all(type(n) is int and n > 0 for n in data["banned"])
+    count = re.search(r"Всего ответов в portraits: (\d+)", user)
+    return bool(count and cover_portraits._complete(data.get("portraits"), int(count[1]))
+                and all(field not in user or isinstance(data.get(field), bool) for field in ("same_cast", "helpers_ok"))
+                and "panels" not in user)
+
+
+# У двух выкладок одного ролика одни и те же листы. Храним только проверенные ответы
+# в памяти процесса, без самих картинок и ключей доступа.
+_image_checks: dict[bytes, dict] = {}
+
+
 def _ask_image(llm, label: str, system: str, user: str, image: bytes) -> dict:
+    key = None
+    if label in ("cover_safety", "cover_portraits") and llm and len(llm) == 3:
+        query = json.dumps([llm[1:], label, system, user], ensure_ascii=False).encode()
+        key = hashlib.sha256(query + image).digest()
+        if (cached := _image_checks.get(key)) is not None:
+            log(f"Обложка: {label} — этот лист уже проверен")
+            return cached
     client = _client(llm)
     try:
         raw = client.complete_vision(label=label, system=system, user_text=user,
                                      image_b64=base64.b64encode(image).decode(), mime="image/jpeg")
-        return _json(raw)
+        data = _json(raw)
+        if key is not None and _complete_check(label, data, user):
+            if len(_image_checks) >= 128:
+                _image_checks.clear()
+            _image_checks[key] = data
+        return data
     finally:
         client.close()
 
@@ -223,6 +249,23 @@ def clean_hedging(llm, lines: list[str], language: str, *, original: list[str] |
 def _same_line(a: str, b: str) -> bool:
     norm = lambda x: " ".join(re.sub(r"[^\w ]+", " ", x.upper().replace("Ё", "Е")).split())
     return bool(norm(a)) and norm(a) == norm(b)
+
+
+def _keep_years(text: list[str], original: list[str], wish: str) -> list[str]:
+    """Годы на плашке не меняют ради отличия от образца. Явное пожелание автора важнее."""
+    year = re.compile(r"(?<!\d)(?:1[5-9]|20)\d{2}(?!\d)")
+    before = year.findall(" ".join(original))
+    after = year.findall(" ".join(text))
+    if not before or before == after or year.search(wish):
+        return text
+    if len(before) == len(after):
+        dates = iter(before)
+        return [year.sub(lambda m: next(dates), line) for line in text]
+    # Если исчезла целая плашка с датами, возвращаем её отдельно от переведённого текста.
+    dates = [line for line in original if year.search(line) and not re.search(r"[^\d\W]", line)]
+    if not after and len(year.findall(" ".join(dates))) == len(before):
+        return [*text, *dates]
+    return text
 
 
 def copied_lines(text: list[str], original: list[str]) -> list[str]:
@@ -1259,6 +1302,21 @@ def text_on_face(image: Path, language: str = "", expected: list[str] | None = N
             across = min(x + w, fx + fw) - max(x, fx)
             down = min(y + h, fy + fh) - max(y, fy)
             if across > FACE_TEXT_MIN * fw and down > FACE_TEXT_MIN * fh:
+                # Верхний ярлык может касаться волос: у «ПРЯМО СЕЙЧАС» на Собчак рамки
+                # пересеклись на 8–9% сверху. Область глаз и подписи сбоку/снизу проверяем как раньше.
+                if y < fy and y + h <= fy + 0.10 * fh:
+                    continue
+                # В нижних углах рамки за пределами овала лица часто попадает
+                # наклонная плашка. Диагональное касание не закрывает ни щёку, ни подбородок.
+                dx = max(fx + fw / 2 - x - w, x - fx - fw / 2, 0) / fw
+                dy = (y - fy - fh / 2) / fh
+                if dy > 0.30 and dx > 0.25 and dx ** 2 + dy ** 2 > 0.45 ** 2:
+                    continue
+                # Маленькую рамку на стыке букв и волос проверяем во втором масштабе.
+                if (1 < len(boxes) <= 4 and fw * fh < 0.006
+                        and fw * fh * width * height <= min(w * h for _, _, w, h in boxes) + 1
+                        and cover_portraits._small_detection(image, len(boxes) - 1)):
+                    continue
                 return ln.text
     return ""
 
@@ -1313,7 +1371,7 @@ def pick_best(llm, original: bytes | None, variants: list[Path], text: list[str]
     return best, bool(data.get("acceptable", True)), str(data.get("reason") or "")[:300]
 
 
-def drop_unsafe(llm, variants: list[Path], notes: list[str]) -> list[Path]:
+def drop_unsafe(llm, variants: list[Path], notes: list[str], *, age_face: list | None = None) -> list[Path]:
     """Убрать варианты, которые нельзя ставить на ролик (люди похожи на несовершеннолетних в откровенном виде,
     нагота). Проверка недоступна — варианты остаются (правило уже в промпте генератора), в итогах пометка."""
     if not variants:
@@ -1329,6 +1387,10 @@ def drop_unsafe(llm, variants: list[Path], notes: list[str]) -> list[Path]:
         notes.append("варианты не проверены на недопустимое (нейросеть не ответила) — взгляни на обложку сам")
         return variants
     keep = [v for k, v in enumerate(variants) if k not in banned]
+    point = data.get("age_face")
+    if (not keep and age_face is not None and isinstance(point, list) and len(point) == 2
+            and all(type(n) in (float, int) and 0 <= n <= 100 for n in point)):
+        age_face.extend(point)
     if len(keep) < len(variants):
         why = str(data.get("reason") or "")[:160]
         log(f"Обложка: забракованы как недопустимые {len(variants) - len(keep)} из {len(variants)} ({why})")
@@ -1833,6 +1895,11 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             prompt, text = _apply_text(prompt, text, fixed), fixed
             keep(prompt=prompt, text=text, calm_prompt="")
         keep(copy_checked=True)
+    dated = _keep_years(text, original, cs.wish)
+    if dated != text:
+        log("Обложка: возвращаю годы с оригинала")
+        prompt, text = _apply_text(prompt, text, dated), dated
+        keep(prompt=prompt, text=text, calm_prompt="")
     shown = (" / ".join(f'"{t}"' for t in text) + ".") if text else "(no text at all — do not add any lettering)."
     notes: list[str] = []
     people = list(info.get("people") or []) if ref else []
@@ -1866,8 +1933,9 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
     # Имя — лишь подсказка, если все портреты звезды согласуются между собой.
     mixed_name = ""
     # Если сравнение отвергло личности, повтор не должен снова подсовывать те же имена и чужие фото.
-    retry_faces = portraits and any(word in _redo for word in ("внешность", "сходство", "тот же снимок", "повтор лица"))
-    if mixed and not grid and not retry_faces and len(people) == 1:
+    retry_faces = portraits and any(word in _redo for word in ("внешность", "сходство", "тот же снимок", "повтор лица", "взгляда"))
+    wrong_identity = any(word in _redo for word in ("внешность", "сходство", "повтор лица"))
+    if mixed and not grid and not wrong_identity and len(people) == 1:
         stars = [v for v, role in zip(ref_faces, roles) if role == "star"]
         if all(float(a @ b) >= faces.HERO_MATCH for i, a in enumerate(stars) for b in stars[:i]):
             mixed_name = people[0]["name"]
@@ -1907,6 +1975,18 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         block = (block + "\n\n" if block else "") + "REQUESTED CHANGE (overrides the reference): " + asked
     scene = cover_portraits.scene_references(ref, roles, MAX_REFS) if mixed or collage or retry_faces else []
     row_guides = len(scene) > 1 and len(scene) != roles.count("star") + 1
+    if "тот же снимок" in _redo and len(scene) > 1 and not (row_guides or mixed or collage):
+        # Если генератор просто перенёс головы с плаката, разделяем схему и эталоны лиц.
+        # На схеме больше нет подробных портретов, но каждый приложен отдельно в полном качестве.
+        layout = cover_portraits.generation_reference(ref, ["extra"] * len(roles))
+        scene[0] = to_jpeg(layout, 512)
+        block = ("Image 1 is a blurred layout ONLY. Rebuild every portrait from the separate sharp references. "
+                 "Check eye contact individually against each numbered sharp crop. A person looking into the "
+                 "lens MUST keep looking straight into the lens, even on the edge of a group. Never turn them "
+                 "towards the center. Preserve side glances where present. Use a fresh camera take for EACH, "
+                 "including the largest portrait: new expression around mouth and eyes, opposite facial "
+                 "lighting, different shoulder poses and clothing. Preserve age and signature features. "
+                 "Render every face sharply. No blur in the result.\n" + block)
     if row_guides:
         block += ("\nImages 2 and 3 enlarge the upper and lower rows of image 1. Preserve all performers "
                   "in each group including profiles. These are identity guides, not additional people.")
@@ -1954,6 +2034,11 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
         full += ("\n\nREPAIR: the LAST image is a draft, excluded from the numbered identity references. "
                  "Keep its successful new portraits. Discard its flagged faces and rebuild them from their numbered references. "
                  "Preserve the requested lettering exactly.")
+        if "взгляда" in _redo:
+            full = ("EDIT ONLY THE LAST IMAGE. Keep the approved portraits unchanged. Restore the exact eye "
+                    "direction on the flagged portrait using its sharp reference. If that face looks into the "
+                    "camera, both pupils must point directly at the viewer. Do not swivel the head toward another "
+                    "portrait. Keep every other element and all lettering in the last image intact.\n" + full)
     variants: list[Path] = []
     text_ok: dict[Path, tuple[bool, str]] = {}
     face_hit: dict[Path, str] = {}  # надпись на лице — такой вариант не ставим никогда
@@ -1973,7 +2058,7 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             return SAFE_RETRY_EN + "\n" + full + "\n" + SAFETY_EN, refs
         if portraits:
             # В безопасной версии не повторяем противоречивые требования к одежде и позам.
-            safe = (SAFE_RETRY_EN + "\nCreate a 16:9 editorial collage. Use fully clothed adult portraits "
+            safe = (SAFE_RETRY_EN + "\nCreate a 16:9 editorial collage. Use adult portraits in the style of the original "
                     "and neutral props for the surrounding scene. Keep the same people, their original age, "
                     "facial features, hair, gaze and arrangement. Use new photographs.\n" + block
                     + "\nLettering, spelled exactly: " + shown + "\n" + SAFETY_EN)
@@ -2006,12 +2091,17 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
             full, refs = calm_request()  # следующий круг — сразу спокойный, без новых отказов
             notes.append("фильтр генератора не пропустил обложку как у образца — сделана в спокойном виде "
                          "(надписи те же)")
-        got = drop_unsafe(cs.llm, got, notes)
+        age_face = []
+        got = drop_unsafe(cs.llm, got, notes, age_face=age_face)
         if not got and not variants and not calmed and not _redo:
             # все варианты забракованы проверкой безопасности — ОДИН спокойный вариант (всего ≤ 4 картинок)
             log(f"Обложка: все варианты забракованы проверкой — пробую {REDO_VARIANTS} спокойный вариант")
             calmed = True
             full, refs = calm_request()
+            if age_face:
+                full += (f"\nAge concern in the previous layout: face at x={age_face[0]}%, y={age_face[1]}% "
+                         "from top left. Only for this subject, use clearly adult features and appropriate "
+                         "clothing. Keep the wardrobe of all other adults consistent with the reference.")
             notes.append("варианты как у образца забракованы проверкой (нагота / похожи на несовершеннолетних) — "
                          "сделан спокойный вариант (надписи те же)")
             try:
@@ -2034,7 +2124,8 @@ def _make_cover(cs: CoverSettings, work: Path, *, reference: bytes | None, langu
                 if not (_redo or calmed):
                     # Исправляем только портреты: разбор и надписи остаются от первой попытки.
                     repair = None
-                    if collage and len(refs) < MAX_REFS:
+                    # При разных дефектах нельзя закреплять в черновике ошибочное лицо статиста.
+                    if (collage or all("взгляда" in r for r in reasons)) and len(refs) < MAX_REFS:
                         repair = cover_portraits.most_alike(ref_faces, roles, got)[0]
                         reasons = [reasons[got.index(repair)]]
                     return make_cover(replace(cs, variants=REDO_VARIANTS), work, reference=reference,

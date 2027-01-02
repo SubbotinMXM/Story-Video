@@ -30,12 +30,14 @@ CHECK_RU = """Слева образец, справа новый вариант.
 1. same_look — мгновенно узнаваем тот же человек, возраст, черты, форма и объём причёски, цвет волос, усы,
 борода, очки. Чужое лицо, двойник, потеря характерной детали, сомнение в сходстве — false.
 2. same_gaze — сохранены направление взгляда и подача. Смотрел в камеру анфас — и здесь анфас со взглядом
-в объектив. Если на образце взгляд в сторону, сохраняй его. Сравнивай каждого героя с ним самим после перестановки.
+в объектив. Взгляд в камеру и чуть мимо объектива — одна подача, если при беглом взгляде оба портрета
+обращены к зрителю. Явный отвод глаз в сторону, разворот от зрителя или смена стороны — false.
+Если на образце взгляд в сторону, сохраняй его. Сравнивай каждого героя с ним самим после перестановки.
 3. new_shot — сравни сами портреты после мысленного совмещения лиц. Та же звезда, та же причёска,
 анфас, похожая улыбка и взгляд в камеру ожидаемы. Не требуй смены ракурса или эмоции. Достаточно
 заметной разницы в выражении глаз, линии улыбки, наклоне головы или светотени на лице.
 Если видна та же вырезанная голова со всеми деталями, ставь false: перестановка, перекраска,
-новый костюм, надпись или фон сами по себе не меняют снимок. Укажи конкретную деталь в why.
+новый костюм, надпись или фон сами по себе не меняют снимок. В why кратко укажи решающую деталь, до 15 слов, без пересказа обложки.
 Только JSON: {"portraits": [{"where": "где теперь", "why": "черты, куда смотрит на каждом снимке, отличие фото",
 "same_look": true/false, "same_gaze": true/false, "new_shot": true/false}]}."""
 
@@ -274,6 +276,8 @@ def retry_hint(reason: str) -> str:
         "взгляда": "Match each shot separately: copy the precise pupil direction and head tilt for that shot.",
         "сходство": "Use the reference facial proportions and age even in small scene portraits.",
         "внешность": "Restore the exact identities from image 1 in every shot.",
+        "надпись": ("Reserve clear space above the heads for the top labels. Keep the letters and banners "
+                    "well outside the entire face and forehead. Reduce portraits slightly to make room."),
         "снимок": ("Take a different photograph of the flagged person. Change the mouth expression, "
                    "head tilt and facial lighting while keeping the gaze. Changing only clothes is insufficient."),
     }
@@ -434,6 +438,25 @@ def _story_copy(reference: bytes, variant: Path) -> bool:
     return changed < 0.04 and delta.mean() < 7
 
 
+def _small_detection(path: Path, count: int) -> bool:
+    """На краю надписи над волосами детектор мог увидеть ещё одно маленькое лицо."""
+    boxes = faces.face_boxes(path)
+    if len(boxes) != count + 1:
+        return False
+    boxes.sort(key=lambda box: box[2] * box[3])
+    x, y, w, h = boxes[0]
+    if w * h * 9 >= boxes[1][2] * boxes[1][3]:
+        return False
+    # В другом масштабе ложная рамка может возникнуть в другом углу. Сверяем места.
+    other = faces.face_boxes(path, max_side=960)
+
+    def confirmed(box):
+        x, y, w, h = box
+        return any(x < a + c / 2 < x + w and y < b + d / 2 < y + h for a, b, c, d in other)
+
+    return not confirmed(boxes[0]) and all(confirmed(box) for box in boxes[1:])
+
+
 def problem(reference: bytes, original: list, variant: Path, llm, roles: list[str] | None = None, *,
             photos: Sequence[Path] = (), grid: bool = False) -> str:
     """Что не так с портретами варианта («» — всё верно). photos — настоящие фото героев, данные генератору."""
@@ -447,7 +470,24 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     check_helpers = "extra" in roles and "star" in roles
     # На исходном коллаже детектор может пропустить профиль, видимый на новом. Нужна сверка всех кадров.
     panels = grid and "extra" not in roles and len(current) > len(original)
-    if len(current) < roles.count("star") or (len(current) != len(original) and not check_helpers and not panels):
+    # Только одиночная мелкая находка, не похожая ни на одну звезду. Все обязательные
+    # портреты по-прежнему проверяем по векторам и по ответу редактора.
+    small = (not grid and 0 < len(original) < 4 and roles.count("star") == len(original)
+             and len(current) == len(original) + 1 and variant.is_file()
+             and all(float(current[-1] @ v) < faces.HERO_MATCH for v in original)
+             and _small_detection(variant, len(original)))
+    # Репортажный снимок: вдали на приёме видны гости. Исключаем только мелкий фон
+    # после проверки крупных портретов, затем редактор подтверждает состав сцены.
+    crowd = False
+    if not grid and roles == ["star", "star"] and len(current) > 3 and variant.is_file():
+        boxes = faces.face_boxes(variant)
+        if len(boxes) == len(current):
+            areas = sorted((w * h for _, _, w, h in boxes), reverse=True)
+            crowd = (max(areas[2:]) < 0.15 * min(areas[:2]) and matches(original, current[:2])
+                     and all(float(v @ r) < faces.HERO_MATCH for v in current[2:] for r in original))
+            if crowd:
+                current = current[:2]
+    if len(current) < roles.count("star") or (len(current) != len(original) and not (check_helpers or panels or small)):
         return "изменилось количество лиц"
     if "star" not in roles:
         return "обложка целиком повторяет образец" if _story_copy(reference, variant) else ""
@@ -499,6 +539,15 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
                    "на заднем плане может отличаться. Подмена звезды, копия лица статиста, искусственно "
                    "размытое лицо или сомнение — false.")
     system = CHECK_RU
+    if small or crowd:
+        system = system.replace('{"portraits":', '{"same_cast": true/false, "portraits":')
+    if small:
+        layout += (" Проверь число лиц отдельно. Детектор отметил маленькую область как возможное лишнее лицо. "
+                   "same_cast=true только если нет нового лица, подмены или повтора героя. "
+                   "Не считай за лицо волосы, буквы и фон. При сомнении false.")
+    if crowd:
+        layout += (" same_cast=true, если совпадает состав главных героев. Мелких гостей вдали на фоне не учитывай. "
+                   "Оба главных героя должны совпадать. Любой новый участник сцены или дубль звезды — false.")
     if panels:
         system = system.replace('{"portraits":', '{"panels": [{"before": 2, "after": 2, "same_cast": true}], "portraits":')
         layout += (" В portraits оцени только пронумерованные лица. В panels отдельно проверь КАЖДЫЙ кадр по рядам, "
@@ -510,6 +559,8 @@ def problem(reference: bytes, original: list, variant: Path, llm, roles: list[st
     for attempt in range(ANSWER_TRIES):  # неполный ответ — это сбой ответа, а не брак обложки: переспрашиваем
         verdict = cover._ask_image(llm, "cover_portraits", system, layout, sheet)
         rows = verdict.get("portraits")
+        if (small or crowd) and verdict.get("same_cast") is not True:
+            return "изменилось количество лиц или не подтверждён состав героев"
         if panels:
             frames = verdict.get("panels")
             if not isinstance(frames, list) or not frames or not all(

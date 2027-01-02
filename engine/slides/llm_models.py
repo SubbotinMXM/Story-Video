@@ -41,7 +41,8 @@ LIGHT_MARKERS = ("luna", "mini", "nano", "lite", "flash")
 _NOT_TEXT = ("image", "tts", "whisper", "embedding", "dall-e", "sora", "veo", "transcribe", "eleven", "voxtral")
 # задачи, где нужна точность; остальные — light
 SMART_LABELS = ("judge", "rewrite_", "theme_context", "story_context", "stars_cast", "ai_prompts", "niche_similar",
-                "niche_verify", "niche_competition", "cover_title", "cover_natural", "rewrite_length")
+                "niche_verify", "niche_competition", "cover_title", "cover_natural", "cover_fresh_text",
+                "cover_strength", "cover_no_hedge", "rewrite_length")
 # простые задачи: меньше скрытых размышлений (−20…40% токенов ответа). Проверено на запросах кадров
 # и главах — ответы те же; «none» не берём: у части моделей с ним ответ странно долгий
 LIGHT_REASONING = "low"
@@ -231,7 +232,7 @@ def codex_chain(tier: str) -> list[str]:
 
     own = str(load_config().get("codex_model") or "").strip()
     smart = list(dict.fromkeys(m for m in (own, *CODEX_SMART) if m))[:2]
-    return smart if tier == "smart" else [CODEX_LIGHT, smart[0]]
+    return smart if tier == "smart" else list(dict.fromkeys((CODEX_LIGHT, smart[0])))
 
 
 def chain(base_url: str, api_key: str, tier: str = "light") -> list[str]:

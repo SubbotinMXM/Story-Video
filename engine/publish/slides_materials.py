@@ -268,8 +268,66 @@ def title_and_cover(*, folder: Path, source_url: str, language: str, story: str,
     return title, thumbnail, cover_text, lines
 
 
+def ensure_chapters(folder: Path, files: list[tuple[str, int]], run_dir: Path, *, story: str, language: str,
+                    llm, translated: bool = False) -> bool:
+    """Перед выкладкой проверяем каждую скорость. После сбоя повторяем только разметку, один раз на все копии."""
+    from engine.core import chapters as ch
+    from engine.slides.render_pipeline import _people_limits, _preset_chapters
+
+    meta = folder / ".chapters.json"
+    if meta.is_file():
+        info = json.loads(meta.read_text(encoding="utf-8"))
+    elif not translated and (run_dir / "checkpoint.json").is_file():
+        # Папки прежних версий: там вместо глав мог остаться только список авторов.
+        data = json.loads((run_dir / "checkpoint.json").read_text(encoding="utf-8"))
+        info = {"voice_duration": data.get("duration") or 0}
+    else:
+        return False
+    duration = float(info["voice_duration"])
+    if duration < 60 or not files:
+        return False
+    total = float(info.get("total") or duration)
+    paths = [(chapters_file(folder, Path(f).name, pct), pct / 100) for f, pct in files]
+
+    def ready() -> bool:
+        return all(p.is_file() and ch.has_chapters(p.read_text(encoding="utf-8"), total / rate) for p, rate in paths)
+
+    if ready():
+        return True
+    if not story.strip():
+        raise ValueError("Главы: нет сценария для восстановления таймкодов — выкладку остановил")
+    cache = Path(info.get("cache") or run_dir / "chapters.json")
+    timings = Path(info.get("timings") or cache.parent / "timings.json")
+    if not cache.resolve().is_relative_to(run_dir.resolve()) or not timings.resolve().is_relative_to(run_dir.resolve()):
+        raise ValueError("Главы: файлы разметки не из папки запуска")
+    if translated and cache == run_dir / "chapters.json":
+        raise ValueError("Главы: нет отдельной разметки перевода")
+    original = run_dir / "script.txt"
+    footer = info.get("footer")
+    if footer is None:
+        from engine.slides.publish import attribution_block
+
+        footer = attribution_block(run_dir, language)
+        main = folder / ch.CHAPTERS_NAME
+        if main.is_file() and not footer:
+            saved = main.read_text(encoding="utf-8")
+            if "CC BY" in saved:
+                footer = saved.split("\n\n")[-1]
+    log("Главы: нет пригодных таймкодов — восстанавливаю перед выкладкой")
+    ch.write_chapters(folder, text=story, words=ch.read_words(timings), voice_duration=duration,
+                      language=language, llm=llm, offset=float(info.get("offset") or 0), total=total,
+                      copies=[(p.name, rate) for p, rate in paths if rate != 1], cache=cache, footer=footer,
+                      preset=_preset_chapters(run_dir, language),
+                      base_text=original.read_text(encoding="utf-8") if translated and original.is_file() else "",
+                      **_people_limits(run_dir))
+    if not ready():
+        raise RuntimeError("Главы: не удалось восстановить таймкоды — ролик сохранён, выкладку без глав остановил")
+    return True
+
+
 def prepare(*, folder: Path, files: list[tuple[str, int]], source_url: str, language: str, story: str,
-            cover: cv.CoverSettings, desc_cta: str, make_cover: bool = True, base: dict | None = None,
+            cover: cv.CoverSettings, desc_cta: str, run_dir: Path | None = None,
+            cached: dict | None = None, make_cover: bool = True, base: dict | None = None,
             cancel: CancelToken | None = None, progress: ProgressCb | None = None) -> dict[str, Any]:
     """→ материалы выкладки (как materials.pick().as_dict()) + описания по файлам и строки для итогов.
     base — материалы основной версии (эта — перевод): обложка та же (надписи — переводом), название —
@@ -278,9 +336,16 @@ def prepare(*, folder: Path, files: list[tuple[str, int]], source_url: str, lang
 
     lang = (language or "").split("-")[0].lower() or detect_language(story) or "ru"
     work = folder / COVER_DIR
-    title, thumbnail, cover_text, lines = title_and_cover(
-        folder=folder, source_url=source_url, language=lang, story=story, cover=cover, make_cover=make_cover,
-        base=base, cancel=cancel, progress=progress)
+    required = run_dir is not None and ensure_chapters(
+        folder, files, run_dir, story=story, language=lang, llm=cover.llm, translated=base is not None)
+    if cached is not None:
+        if not required:
+            return cached
+        lines = list(cached.get("lines") or [])
+    else:
+        title, thumbnail, cover_text, lines = title_and_cover(
+            folder=folder, source_url=source_url, language=lang, story=story, cover=cover, make_cover=make_cover,
+            base=base, cancel=cancel, progress=progress)
     cta = localize_cta(desc_cta, lang, cover.llm, work / "cta.json")
     descs: dict[str, str] = {}
     for f, pct in files:
@@ -289,6 +354,13 @@ def prepare(*, folder: Path, files: list[tuple[str, int]], source_url: str, lang
         if not chapters:
             lines.append(f"нет файла глав для {Path(f).name} — в описании только призыв")
         descs[str(f)] = description(cta, chapters)
+        if required:
+            from engine.core.chapters import has_chapters
+
+            if not has_chapters(descs[str(f)]):
+                raise ValueError("В описание не помещаются таймкоды — сократи призыв к подписке")
     main = descs.get(str(files[0][0])) if files else description(cta, "")
+    if cached is not None:
+        return {**cached, "description": main, "descriptions": descs}
     return {"title": title, "thumbnail": thumbnail, "cover_text": cover_text, "description": main or "", "descriptions": descs,
             "lines": [re.sub(r"\s+", " ", x) for x in lines], "warnings": warnings_of(lines)}

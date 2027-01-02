@@ -28,6 +28,33 @@ def story(n: int = 120) -> str:
 
 
 class ChaptersTests(unittest.TestCase):
+    def test_credits_alone_stop_upload_and_recovery_covers_both_speeds(self) -> None:
+        from engine.publish.slides_materials import ensure_chapters
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            footer = "Видеофрагменты (лицензия CC BY):\n• https://youtu.be/Msesc_sv_9U"
+            (folder / "checkpoint.json").write_text('{"duration": 1200}', encoding="utf-8")
+            (folder / ch.CHAPTERS_NAME).write_text(footer, encoding="utf-8")
+            files = [("ролик.mp4", 100), ("99 процентов ролик.mp4", 99)]
+
+            def prepare():
+                return ensure_chapters(folder, files, folder, story=story(), language="ru", llm=LLM)
+
+            with mock.patch.object(ch, "plan_chapters", return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, "таймкоды"):
+                    prepare()
+            chapters = [(0, "Начало"), (99, "Встреча"), (300, "Финал")]
+            with mock.patch.object(ch, "plan_chapters", return_value=chapters) as plan:
+                self.assertTrue(prepare())
+                self.assertTrue(prepare())
+                plan.assert_called_once()
+            for name, at in [(ch.CHAPTERS_NAME, "1:39"), ("99 процентов главы.txt", "1:40")]:
+                body = (folder / name).read_text(encoding="utf-8")
+                self.assertIn(at + " — Встреча", body)
+                self.assertTrue(body.endswith(footer))
+
+
     def test_sentence_times_follow_word_timings(self) -> None:
         words = [{"word": w, "start": i * 0.5, "end": i * 0.5 + 0.4} for i, w in enumerate("Один два три. Четыре пять шесть.".split())]
         sents = ch.timed_sentences("Один два три. Четыре пять шесть.", words, 3.0)

@@ -411,19 +411,28 @@ def export_chapters(
     text = script.read_text(encoding="utf-8") if script.is_file() else ""
     intro, _outro = edge_clips(req)
     try:
+        # Если модель не ответит, при выкладке повторим только главы, даже после удаления исходного mp4.
+        duration = probe_duration(voice)
+        offset = probe_duration(intro) if intro is not None else 0.0
+        total = probe_duration(video)
+        footer = attribution_block(req.run_dir, language or detect_language(text) or "")
+        if duration >= 60 and text.strip() and req.llm:
+            meta = {"voice_duration": duration, "offset": offset, "total": total, "footer": footer,
+                    "timings": str(timings or ""), "cache": str(cache or "")}
+            (folder / ".chapters.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         return write_chapters(
             folder,
             text=text,
             words=read_words(timings),
-            voice_duration=probe_duration(voice),
+            voice_duration=duration,
             language=language,
             llm=req.llm,
-            offset=probe_duration(intro) if intro is not None else 0.0,
-            total=probe_duration(video),
+            offset=offset,
+            total=total,
             copies=[(copy_filename(p, CHAPTERS_NAME), p / 100) for p in copy_percents(req.speed_copies)],
             cache=cache,
             # авторы нарезок YouTube — сразу под главами: описание вставляется одним куском
-            footer=attribution_block(req.run_dir, language or detect_language(text) or ""),
+            footer=footer,
             preset=_preset_chapters(req.run_dir, language or detect_language(text) or ""),
             base_text=base_text,
             **_people_limits(req.run_dir),

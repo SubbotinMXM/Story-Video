@@ -246,7 +246,7 @@ def plan_chapters(
     if not sents or not (llm and llm[0]):
         return []
     from engine.slides import llm_models
-    from engine.slides.llm_client import LLMClient, LLMQuotaError
+    from engine.slides.llm_client import LLMClient, LLMQuotaError, LLMUnavailable
 
     lo, hi = wanted_count(duration, cap, gap)
     key, base, model = llm
@@ -269,7 +269,7 @@ def plan_chapters(
             log(f"Главы: модель {use} дала мало годных глав ({len(chapters)})")
         except Exception as exc:  # главы — не повод ронять готовый ролик
             log(f"Главы: модель {use} не ответила ({str(exc)[:160]})")
-            if isinstance(exc, LLMQuotaError):
+            if isinstance(exc, (LLMQuotaError, LLMUnavailable)):
                 break  # кончилась квота ключа — другие модели того же ключа не помогут
         finally:
             client.close()
@@ -367,6 +367,17 @@ def format_chapters(chapters: list[Sentence], *, language: str = "", offset: flo
     return "\n".join(lines) + "\n"
 
 
+def has_chapters(text: str, duration: float = 0.0) -> bool:
+    """Ссылки на авторов тоже лежат в файле глав. Проверяем сами метки времени."""
+    times = []
+    for h, m, s in re.findall(r"(?m)^[ \t]*(?:(\d+):)?(\d{1,2}):([0-5]\d)[ \t]+(?:[—–-][ \t]+)?\w", text):
+        if h and int(m) >= 60:
+            return False
+        times.append(int(h or 0) * 3600 + int(m) * 60 + int(s))
+    return (len(times) >= 3 and times[0] == 0 and all(b - a >= 10 for a, b in zip(times, times[1:]))
+            and (not duration or duration - times[-1] >= 10))
+
+
 def read_words(timings: Path | None) -> list[dict] | None:
     if timings is None or not timings.is_file():
         return None
@@ -407,6 +418,8 @@ def write_chapters(
             chapters = [(float(t), str(s)) for t, s in json.loads(cache.read_text(encoding="utf-8"))]
         except (OSError, ValueError, TypeError):
             chapters = []
+        if len(chapters) < 3 or not has_chapters(format_chapters(chapters), voice_duration):
+            chapters = []
         if chapters and not base_text.strip() and _load_base(text) is None:
             # продолжение после сбоя: главы из кеша — запомнить и для будущих переводов
             _save_base(text, timed_sentences(text, words, voice_duration), chapters, language)
@@ -420,13 +433,15 @@ def write_chapters(
             chapters = translate_chapters(base_text, sents, voice_duration, language=language, llm=llm)
         if not chapters:
             chapters = plan_chapters(sents, voice_duration, language=language, llm=llm, cap=cap, gap=gap)
-            if chapters and not base_text.strip():
-                _save_base(text, sents, chapters, language)
+            if len(chapters) < 3 or not has_chapters(format_chapters(chapters), voice_duration):
+                chapters = []
+        if chapters and not base_text.strip():
+            _save_base(text, sents, chapters, language)
         if cache is not None and chapters:
             cache.write_text(json.dumps(chapters, ensure_ascii=False), encoding="utf-8")
     if len(chapters) < 3:
         # YouTube не примет меньше трёх глав (а ролик короче минуты — делить незачем)
-        log("Главы: ролик слишком короткий или нет текста — без глав")
+        log("Главы: нет трёх пригодных таймкодов — сохраняю только авторов" if footer else "Главы: нет трёх пригодных таймкодов")
         chapters = []
         if not footer:
             return None

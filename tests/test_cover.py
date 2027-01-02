@@ -289,6 +289,20 @@ class CoverGenerateTest(unittest.TestCase):
             cv.generate(self.cs, "p", [], self.tmp, "в", 1)
 
 
+class CoverCheckCacheTest(unittest.TestCase):
+    def test_repeated_vision_uses_only_complete_answers(self) -> None:
+        client = mock.Mock()
+        client.complete_vision.side_effect = ['{}', '{"banned":[]}', '{"banned":[1]}', '{"banned":[]}']
+        with mock.patch.object(cv, "_client", return_value=client), mock.patch.object(cv, "_image_checks", {}):
+            args = (("k", "codex://chatgpt", ""), "cover_safety", "проверка")
+            self.assertEqual(cv._ask_image(*args, "лист", b"v1"), {})
+            self.assertEqual(cv._ask_image(*args, "лист", b"v1"), {"banned": []})
+            self.assertEqual(cv._ask_image(*args, "лист", b"v1"), {"banned": []})
+            self.assertEqual(cv._ask_image(*args, "лист", b"v2"), {"banned": [1]})
+            self.assertEqual(cv._ask_image(*args, "другой", b"v2"), {"banned": []})
+        self.assertEqual(client.complete_vision.call_count, 4)
+
+
 class MakeCoverTest(unittest.TestCase):
     def setUp(self) -> None:
         alike = mock.patch.object(cv.cover_portraits, "most_alike", lambda ref, roles, variants, photos=(): variants)
@@ -422,6 +436,42 @@ class MakeCoverTest(unittest.TestCase):
         self.assertNotIn("Чужое имя", self.prompt)
         self.assertIn("Face 2 in image 1: use image 3", self.prompt)
 
+    def test_small_detection_must_be_confirmed_by_editor(self) -> None:
+        import numpy as np
+
+        cp = cv.cover_portraits
+        variant = self.tmp / "маленькая.png"
+        variant.write_bytes(png_bytes(800, 450))
+        a, b, c = np.eye(3)
+        boxes = [(208, 96, 266, 356), (1037, 151, 222, 280), (974, 92, 60, 69)]
+        verdict = {"portraits": [dict(same_look=True, same_gaze=True, new_shot=True)] * 2}
+        current = [a * 0.8, b * 0.8, c]
+        with mock.patch.object(cp.faces, "face_embeddings", return_value=current), \
+                mock.patch.object(cp.faces, "face_boxes", side_effect=lambda *a, **k: boxes[:2] if "max_side" in k else boxes[:]), \
+                mock.patch.object(cv, "contact_sheet", return_value=(b"sheet", "лист")), \
+                mock.patch.object(cv, "_ask_image", return_value=verdict):
+            args = (b"", [a, b], variant, ())
+            self.assertTrue(cp.problem(*args))
+            verdict["same_cast"] = False
+            self.assertTrue(cp.problem(*args))
+            verdict["same_cast"] = True
+            self.assertEqual(cp.problem(*args), "")
+            current[-1] = a
+            self.assertTrue(cp.problem(*args))
+            current[-1] = c
+            # Две героини на приёме, гости в глубине зала.
+            current.append(c)
+            boxes.append((95, 140, 50, 60))
+            self.assertEqual(cp.problem(*args), "")
+            verdict["same_cast"] = False
+            self.assertTrue(cp.problem(*args))
+            verdict["same_cast"] = True
+            current[-1] = a
+            self.assertTrue(cp.problem(*args))
+            current[-1] = c
+            boxes[-1] = (790, 90, 206, 262)
+            self.assertTrue(cp.problem(*args))
+
     def test_same_shot_retry_uses_the_two_original_faces(self) -> None:
         cp = cv.cover_portraits
         self.people = [{"name": "Ошибочная подсказка", "where": "right"}]
@@ -437,6 +487,7 @@ class MakeCoverTest(unittest.TestCase):
         self.assertEqual(len(self.refs), 3)
         self.assertIn("numbers 2", self.prompt)
         self.assertIn("different photograph", self.prompt)
+        self.assertIn("blurred layout ONLY", self.prompt)
 
     def test_no_fallback_to_strangers(self) -> None:
         with mock.patch("engine.slides.faces.face_boxes", return_value=[(0, 0, 50, 50)]), \
@@ -990,6 +1041,16 @@ class MakeCoverTest(unittest.TestCase):
             res = cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
         self.assertEqual([p.name for p in seen], ["вариант1_2.png"])
         self.assertTrue(any("недопустимые" in n for n in res.notes), res.notes)
+
+    def test_age_concern_targets_one_person_in_retry(self) -> None:
+        checks = [{"banned": [1, 2], "age_face": [85, 76]}, {"banned": []}]
+        with mock.patch.object(cv, "_ask_image", side_effect=checks), \
+                mock.patch.object(cv, "calm_prompt", return_value="performers"), \
+                mock.patch.object(cv, "pick_best", return_value=(0, True, "ок")):
+            cv.make_cover(self.cs, self.tmp, reference=png_bytes(800, 450, noise=False), language="ru")
+        self.assertIn("x=85%, y=76%", self.prompt)
+        self.assertIn("Keep the wardrobe of all other adults", self.prompt)
+        self.assertNotIn("no swimwear", self.prompt)
 
     def test_all_unsafe_means_no_cover(self) -> None:
         with mock.patch.object(cv, "_ask_image", lambda llm, label, *a: {"banned": [1, 2]}), \
@@ -2095,6 +2156,13 @@ class TextOnFaceTest(unittest.TestCase):
         a, b = self.found(0.625)
         with a, b:
             self.assertEqual(cv.text_on_face(self.img, "ru"), "", "касание краем рамки — не на лице")
+
+    def test_top_label_touching_hair_but_not_eyes(self) -> None:
+        with mock.patch.object(self.faces, "face_boxes", return_value=[(139, 74, 314, 437)]):
+            for bottom, expected in ((109, ""), (160, "ПРЯМО СЕЙЧАС")):
+                line = self.ocr.Line("ПРЯМО СЕЙЧАС", (27/1376, 20/768, 429/1376, (bottom - 20)/768))
+                with mock.patch.object(self.ocr, "read", return_value=[line]):
+                    self.assertEqual(cv.text_on_face(self.img, "ru"), expected)
 
     def test_line_just_under_chin_is_not_on_face(self) -> None:
         """Исправленная обложка 15.12: «во второй раз» под подбородком — рамки пересекаются на 5% высоты лица."""

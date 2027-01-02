@@ -1440,6 +1440,23 @@ class FileUploadedCheckTest(unittest.TestCase):
         page.locator.return_value = loc
         return page
 
+    def test_exact_video_beats_abandoned_copy(self):
+        title = "ВОЙНА В ТЕАТРЕ: Басилашвили"
+        page = self._page([(title + " Processing abandoned", False),
+                           ("42:22 " + title + " Scheduled", True)])
+        self.assertTrue(youtube._check_file_uploaded(page, "UC1", "https://youtu.be/SDfljMUKYmQ", title))
+
+    def test_ambiguous_titles_are_not_upload_proof(self):
+        page = self._page([("Ролик Processing abandoned", False), ("42:22 Ролик Scheduled", False)])
+        self.assertEqual(youtube._list_row(page, "UC1", "SDfljMUKYmQ", "Ролик"), "")
+
+    def test_saved_video_not_uploaded_again_when_edit_page_stalls(self):
+        page = mock.MagicMock()
+        page.locator.return_value.count.return_value = 0
+        with mock.patch.object(youtube, "_list_row", return_value="42:22 Ролик Scheduled"), \
+                mock.patch.object(youtube, "goto"), self.assertRaisesRegex(youtube.StudioError, "повторно"):
+            youtube._open_previous(page, "https://youtu.be/SDfljMUKYmQ", mock.Mock(title="Ролик"), None, "UC1")
+
     def test_dead_row_without_link_is_found_by_title(self):
         page = self._page([("Другой ролик Scheduled", False),
                            ("🌙 ЭТА НОЧЬ СОЗДАНА ДЛЯ ОТДЫХА! Неспешный рассказ Processing abandoned Video failed to upload", False)])

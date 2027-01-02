@@ -24,6 +24,13 @@ PRICES = {"items": [
 
 
 class ChainTests(unittest.TestCase):
+    def test_cover_editors_use_full_model(self):
+        for label in ("cover_title", "cover_title_pick", "cover_strength", "cover_natural", "cover_fresh_text"):
+            self.assertEqual(llm_models.tier_of(label), "smart")
+        for label in ("cover_analyze", "cover_pick", "cover_portraits"):
+            self.assertEqual(llm_models.vision_tier(label), "smart")
+
+
     def setUp(self) -> None:
         env = mock.patch.dict(os.environ, {"STORY_VIDEO_LLM_OFFLINE": ""})
         env.start()

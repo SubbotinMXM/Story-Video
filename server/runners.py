@@ -502,6 +502,25 @@ def _publish_job(cfg: dict, params: dict, state: dict) -> tuple[str, Any]:
         from engine.publish.slides_materials import DONOR_GONE
 
         try:
+            if params.get("section") == "slides" and job.state.get("materials"):
+                from engine.core.chapters import has_chapters
+                from engine.publish.registry import normalize
+
+                # Старые задачи уже сохранили описание без глав. Заголовок и обложку повторять не нужно.
+                mat = job.state["materials"]
+                others = dict(job.state.get("materials_by_lang") or {})
+                for i, version in enumerate(req.all_versions()):
+                    lang = normalize(version.language)
+                    saved = others.get(lang) if i else mat
+                    if saved and any(not has_chapters((saved.get("descriptions") or {}).get(str(f), ""))
+                                     for f, _ in version.files):
+                        updated = req.prepare(version, mat if i else None, cancel=cancel, cached=saved)
+                        if i:
+                            others[lang] = updated
+                        else:
+                            mat = updated
+                if mat != job.state["materials"] or others != (job.state.get("materials_by_lang") or {}):
+                    job.save_state(materials=mat, materials_by_lang=others)
             res = run_publish(req, job.state, job.save_state, cancel=cancel, progress=progress)
             if isinstance(res, dict) and _redraws_cover(params):
                 res["warnings"] = [w + " Программа ещё сама попробует сделать и поставить её («Доделать ролик»)."
@@ -610,14 +629,15 @@ def _slides_materials(cfg: dict, params: dict):
     cover = _cover_settings(cfg, need_generator=False, wish=params.get("wish"))
     run_dir = Path(str(params.get("run_dir") or ""))
 
-    def run(version, base, *, cancel=None, progress=None) -> dict[str, Any]:
+    def run(version, base, *, cancel=None, progress=None, cached=None) -> dict[str, Any]:
         folder = version.folder
         # текст версии: у перевода — свой сценарий в его папке; у основной — из запуска
         paths = (folder / "сценарий.txt",) if base is not None else (run_dir / "script.txt", folder / "сценарий.txt")
         script = next((p for p in paths if p.is_file()), None)
         story = script.read_text(encoding="utf-8") if script else ""
         return prepare(folder=folder, files=version.files, source_url=str(params.get("source_url") or ""),
-                       language=version.language, story=story, cover=cover,
+                       language=version.language, story=story, cover=cover, cached=cached,
+                       run_dir=run_dir if params.get("run_dir") else None,
                        desc_cta=str(params.get("desc_cta") or ""), make_cover=make_cover, base=base,
                        cancel=cancel, progress=progress)
 

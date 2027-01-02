@@ -1367,6 +1367,7 @@ def _open_previous(page, url: str, job: UploadJob, cancel, channel_id: str = "")
     оборвалась и подать файл некуда (грузим заново); «gone» — видео нет."""
     from engine.publish.studio_kit import el
 
+    row = ""
     if channel_id:
         row = _list_row(page, channel_id, _video_id(url), job.title)
         if row and re.search(r"abandoned|failed to upload|upload failed|upload aborted", row, re.I):
@@ -1385,6 +1386,8 @@ def _open_previous(page, url: str, job: UploadJob, cancel, channel_id: str = "")
             state = "draft"
             break
     if state != "draft":
+        if not state and row and (_DURATION.search(row) or _SCHEDULED_WORDS.search(row)):
+            raise StudioError(f"ролик {url} уже в списке, но Studio не открыла его карточку — повторно не загружаю")
         return state or "gone"
     _act(cancel)
     human.click(page, page.locator(DRAFT_BANNER_BUTTON).first)  # «Edit draft» / «Редактировать черновик»
@@ -1737,17 +1740,27 @@ def _list_row(page, channel_id: str, vid: str, title: str) -> str:
         return ""
     page.wait_for_timeout(2500)
     rows = page.locator("ytcp-video-row")
+    # Старая пустая карточка может стоять выше двух роликов с тем же названием.
+    # Сначала ищем точный ID во всём списке. Заголовок не доказывает успешную загрузку.
     want = " ".join(title.split())[:40]
-    for i in range(min(rows.count(), 30)):
+    candidates = []
+    for i in range(rows.count()):
         row = rows.nth(i)
         try:
-            text = " ".join(row.inner_text(timeout=5000).split())
-            linked = bool(vid) and row.locator(f'a[href*="{vid}"]').count() > 0
+            if vid and row.locator(f'a[href*="/video/{vid}/"], a[href$="/video/{vid}"]').count():
+                return " ".join(row.inner_text(timeout=5000).split())
+            if want:
+                text = " ".join(row.inner_text(timeout=5000).split())
+                if want in text:
+                    candidates.append((text, bool(row.locator('a[href*="/video/"]').count())))
         except Exception:
-            continue
-        if linked or (want and want in text):  # у битого ролика ссылки на видео в строке нет — узнаём по названию
+            return ""
+    if len(candidates) == 1:
+        text, linked = candidates[0]
+        if not vid or (not linked and DEAD_ROW.search(text) and not _DURATION.search(text)):
             return text
     return ""
+
 
 
 _DURATION = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\b")
@@ -2435,10 +2448,26 @@ def _video_id(url: str) -> str:
     return url.rstrip("/").rsplit("/", 1)[-1].split("=")[-1] if url else ""
 
 
+def _fit_collab_save(page, save) -> None:
+    """У длинного списка приглашений нижняя панель Studio уходит за экран и не прокручивается."""
+    box = save.bounding_box(timeout=3000)
+    if not box:
+        return
+    width, height = page.evaluate("() => [window.innerWidth, window.innerHeight]")
+    bottom = box["y"] + box["height"]
+    if bottom > height or box["y"] < 0:
+        page.set_viewport_size({"width": width, "height": max(height + 240, int(bottom) + 100)})
+        page.wait_for_timeout(500)
+
+
 def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelToken | None = None) -> dict[str, str]:
     """На странице видео: «Invite a collaborator» → каждый соавтор по @адресу → «Create link» (ссылка-приглашение)
     → «Save» в окне и на странице. → {ключ соавтора: ссылка}. Ссылка становится рабочей после сохранения."""
     vid = _video_id(video_url)
+    if len(coauthors) > 5:
+        width, height = page.evaluate("() => [window.innerWidth, window.innerHeight]")
+        if height < 1180:
+            page.set_viewport_size({"width": max(width, 1280), "height": 1180})
     # Сразу после смены канала Studio иногда перенаправляет обратно на главную.
     for attempt in range(2):
         goto(page, f"{STUDIO}/video/{vid}/edit")
@@ -2478,15 +2507,19 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
                 raise StudioError("не открылось окно «Invite a collaborator»") from None
     links: dict[str, str] = {}
     changed = False
+    occurrences: dict[str, int] = {}
     for co in coauthors:
+        # Разные @адреса могут иметь одинаковое отображаемое имя («Гордость Нации»).
+        name = co.channel.name.strip()
+        occurrences[name] = occurrences.get(name, 0) + 1
+        number = occurrences[name]
         handle = co.channel.handle
-        if _collab_listed(page, co.channel):
+        if _collab_listed(page, co.channel, number):
             # уже в списке соавторов ролика (активный или ждущий) — второй раз не зовём
             log(f"Соавтор {handle} уже стоит в ролике — пропускаю")
             links[co.key] = ""
             continue
         _type_into(page, search, handle, cancel)
-        page.wait_for_timeout(4000)
         item = page.locator("#collaborators-dialog #channel-results-container tp-yt-paper-item:visible").filter(
             has_text=handle).first
         try:
@@ -2503,11 +2536,11 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
             if loc.count() and loc.is_visible():
                 create = el(page, "collab_create_link")
                 break
-            if _collab_listed(page, co.channel):
+            if _collab_listed(page, co.channel, number):
                 break
             page.wait_for_timeout(1000)
         if create is None:
-            if not _collab_listed(page, co.channel):
+            if not _collab_listed(page, co.channel, number):
                 raise StudioError(f"после выбора {handle} не появилось ни окна со ссылкой, ни соавтора в списке")
             log(f"Соавтор {handle} добавлен сразу (соавторство с каналом уже было) — ссылка не нужна")
             links[co.key] = ""
@@ -2515,7 +2548,8 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
             continue
         _act(cancel)
         human.click(page, create)
-        page.wait_for_timeout(4000)
+        page.locator(", ".join(SELECTORS["collab_link_close"])).first.wait_for(timeout=15000)
+        page.wait_for_timeout(500)
         found = page.evaluate("""() => { const t = [...document.querySelectorAll('input, textarea')].map(e => e.value || '').join(' ')
             + document.body.innerText; return t.match(/https:\\/\\/studio\\.youtube\\.com\\/channel\\/UC[\\w-]+\\/collaboration\\/UC[\\w-]+/g) || []; }""")
         link = next((u for u in found if f"/channel/{co.channel.id}/" in u), "")
@@ -2529,8 +2563,13 @@ def invite_coauthors(page, video_url: str, coauthors: list, *, cancel: CancelTok
     _act(cancel)
     save = page.locator(", ".join(SELECTORS["collab_save"])).first
     if changed and save.count() and _enabled(save):
+        _fit_collab_save(page, save)
         human.click(page, el(page, "collab_save"))
-        page.wait_for_timeout(2500)
+        # На длинном списке Studio блокирует кнопки и ещё несколько секунд сохраняет приглашения.
+        try:
+            save.wait_for(state="hidden", timeout=45000)
+        except Exception:
+            raise StudioError("окно соавторов осталось открытым после сохранения — проверю приглашения повторно") from None
     else:  # Studio уже сохранила сама (или нечего сохранять) — закрываем окно
         _close_collab_dialog(page)
     _act(cancel)
@@ -2554,13 +2593,13 @@ _COLLAB_ROWS_JS = """() => { const d = document.querySelector('#collaborators-di
     if (r && r.innerText) t = t.replace(r.innerText, ''); return t; }"""
 
 
-def _collab_listed(page, channel) -> bool:
+def _collab_listed(page, channel, number: int = 1) -> bool:
     """Канал уже стоит в списке соавторов окна «Invite a collaborator» (не в результатах поиска)."""
     try:
         lines = [x.strip() for x in (page.evaluate(_COLLAB_ROWS_JS) or "").splitlines()]
     except Exception:
         return False
-    return bool(channel.name) and channel.name.strip() in lines
+    return bool(channel.name) and lines.count(channel.name.strip()) >= number
 
 
 def _close_collab_dialog(page) -> None:
@@ -2667,7 +2706,7 @@ def accept_coauthor_links(cdp_url: str, channel, links: list[str], *,
 INVITE_OPENS = 3  # столько раз открываем ссылку-приглашение, если Studio прерывает загрузку
 
 
-def _accept_one(page, invite_link: str, cancel, skip: list[str] = ()) -> str | None:
+def _accept_one(page, invite_link: str, cancel, skip: list[str] = (), *, only_title: str = "") -> str | None:
     """Открыть ссылку и принять одно ждущее приглашение. → название ролика; None — ждущих больше нет.
     skip — уже принятые за этот заход: если Studio ещё показывает их в списке, не кликаем по кругу."""
     dialog = page.locator("ytcp-collaboration-acceptance-dialog tp-yt-paper-dialog:visible, "
@@ -2708,6 +2747,8 @@ def _accept_one(page, invite_link: str, cancel, skip: list[str] = ()) -> str | N
                 label = ""
             if label and label in skip:
                 continue
+            if only_title and label != only_title:
+                continue
             row, name = rows.nth(i), label
             break
         if row is None:
@@ -2728,6 +2769,8 @@ def _accept_one(page, invite_link: str, cancel, skip: list[str] = ()) -> str | N
         except Exception:
             name = ""
     _act(cancel)
+    if only_title and name != only_title and only_title not in dialog.inner_text():
+        raise StudioError("ссылка открыла приглашение к другому видео — не принимаю")
     page.wait_for_timeout(2000)  # Studio ещё разворачивает окно, первый клик иногда теряется
     _verify_gate(page)
     try:
